@@ -31,6 +31,8 @@ from pathlib import Path
 import inspect
 import math
 import time
+import math
+import time
 from typing import Any, Dict, List, Tuple
 import yaml
 
@@ -178,6 +180,37 @@ def _default_ai_features() -> Dict[str, Any]:
     return {
         "enabled": True,
     }
+
+
+# Shared pressure field definitions keep the Moscow, generic serial, and hybrid
+# fake templates aligned with their constructor parameters. These describe the
+# editor only; ports are opened later by build_devices(), never by the dialog.
+_PRESSURE_SENSOR_FIELDS = [
+    {"key": "readerSerial.port", "label": "Sensor reader port", "type": "str"},
+    {"key": "readerSerial.baudrate", "label": "Sensor reader baud", "type": "int"},
+    {"key": "readerSerial.timeout", "label": "Reader timeout (s)", "type": "float", "optional": True},
+    {"key": "readerSerial.boot_delay", "label": "Reader boot delay (s)", "type": "float", "optional": True},
+    {"key": "sensor_channel", "label": "Sensor channel ID", "type": "int", "optional": True},
+    {"key": "sensor_pin", "label": "Analog pin (e.g. A2; blank: firmware default)", "type": "str", "optional": True, "empty_value": None},
+    {"key": "sensor_offset", "label": "Sensor zero offset (ADC counts)", "type": "float", "optional": True},
+    {"key": "sensor_scale", "label": "Sensor scale (ADC counts/mbar)", "type": "float", "optional": True},
+    {"key": "serial_cmd_timeout", "label": "Command timeout (s)", "type": "float", "optional": True},
+]
+_PRESSURE_OUTPUT_FIELDS = [
+    {"key": "channel", "label": "Pressure output channel", "type": "int"},
+    {"key": "controllerSerial.port", "label": "Controller port", "type": "str"},
+    {"key": "controllerSerial.baudrate", "label": "Controller baud", "type": "int"},
+    {"key": "controllerSerial.timeout", "label": "Controller timeout (s)", "type": "float", "optional": True},
+]
+_GENERIC_PRESSURE_FIELDS = [
+    {"key": "native_zero", "label": "Output zero (DAC units)", "type": "float", "optional": True},
+    {"key": "native_per_mbar", "label": "Output scale (DAC units/mbar)", "type": "float", "optional": True},
+    {"key": "native_min", "label": "Minimum DAC value", "type": "int", "optional": True},
+    {"key": "native_max", "label": "Maximum DAC value (default: twice zero)", "type": "int", "optional": True},
+    {"key": "startup_pressure", "label": "Startup setpoint (mbar)", "type": "float", "optional": True},
+    {"key": "startup_atm", "label": "Startup atmosphere mode (true/false)", "type": "bool", "optional": True},
+    {"key": "initialize_output", "label": "Send startup commands (true/false)", "type": "bool", "optional": True},
+]
 
 
 # Available device options (used by the builder UI).
@@ -400,18 +433,53 @@ DEVICE_OPTIONS: Dict[str, List[Dict[str, Any]]] = {
             "params": {
                 "channel": 4,
                 "controllerSerial": {"port": "COM5", "baudrate": 9600, "timeout": 0},
-                "readerSerial": {"port": "COM9", "baudrate": 9600, "timeout": 0},
+                "readerSerial": {"port": "COM9", "baudrate": 9600, "timeout": 0, "boot_delay": 2},
+                "sensor_channel": 0,
+                "sensor_offset": 516.72,
+                "sensor_scale": 0.3923,
                 "serial_cmd_timeout": 1,
             },
+            "fields": [*_PRESSURE_OUTPUT_FIELDS, *_PRESSURE_SENSOR_FIELDS],
+        },
+        {
+            "label": "SerialPressureController (generic)",
+            "class": "patcherbot.devices.pressurecontroller.SerialPressureController.SerialPressureController",
+            "params": {
+                "channel": 4,
+                "controllerSerial": {"port": "COM5", "baudrate": 9600, "timeout": 0},
+                "readerSerial": {"port": "COM9", "baudrate": 9600, "timeout": 0, "boot_delay": 2},
+                "sensor_channel": 0,
+                "sensor_offset": 516.72,
+                "sensor_scale": 0.3923,
+                "serial_cmd_timeout": 1,
+                "native_zero": 1962,
+                "native_per_mbar": 3062 / 1100,
+                "native_min": 0,
+                "native_max": None,
+                "startup_pressure": 0,
+                "startup_atm": False,
+                "initialize_output": True,
+            },
+            "fields": [*_PRESSURE_OUTPUT_FIELDS, *_PRESSURE_SENSOR_FIELDS, *_GENERIC_PRESSURE_FIELDS],
+        },
+        {
+            "label": "SerialPressureController (output only, no sensor)",
+            "class": "patcherbot.devices.pressurecontroller.SerialPressureController.SerialPressureController",
+            "params": {
+                "channel": 4,
+                "controllerSerial": {"port": "COM5", "baudrate": 9600, "timeout": 0},
+                "serial_cmd_timeout": 1,
+                "native_zero": 1962,
+                "native_per_mbar": 3062 / 1100,
+                "native_min": 0,
+                "native_max": None,
+                "startup_pressure": 0,
+                "startup_atm": False,
+                "initialize_output": True,
+            },
             "fields": [
-                {"key": "channel", "label": "Channel", "type": "int"},
-                {"key": "controllerSerial.port", "label": "Controller Port", "type": "str"},
-                {"key": "controllerSerial.baudrate", "label": "Controller Baud", "type": "int"},
-                {"key": "controllerSerial.timeout", "label": "Controller Timeout", "type": "float", "optional": True},
-                {"key": "readerSerial.port", "label": "Reader Port", "type": "str"},
-                {"key": "readerSerial.baudrate", "label": "Reader Baud", "type": "int"},
-                {"key": "readerSerial.timeout", "label": "Reader Timeout", "type": "float", "optional": True},
-                {"key": "serial_cmd_timeout", "label": "Command Timeout", "type": "float", "optional": True},
+                *_PRESSURE_OUTPUT_FIELDS, *_GENERIC_PRESSURE_FIELDS,
+                {"key": "serial_cmd_timeout", "label": "Command timeout (s)", "type": "float", "optional": True},
             ],
         },
         {
@@ -623,6 +691,23 @@ class RigConfigManager:
         return self.build_devices(config, active_pipette_count=active_pipette_count)
 
     def build_devices(self, config: Dict[str, Any], active_pipette_count: int | None = None) -> Dict[str, Any]:
+        """Build a rig with its own shared serial cache and failure cleanup.
+
+        Repeated port dictionaries within this build inject the SAME serial object.
+        Conflicting settings fail rather than opening a port a second time. The
+        manager owns these connections; call close_devices() on application exit.
+        Earlier successful builds remain independent if this manager is reused.
+        """
+        resources = {'serial': {}, 'devices': []}
+        self._build_resources.append(resources)
+        try:
+            return self._build_devices(config, active_pipette_count, resources)
+        except BaseException:
+            self._close_resources(resources)
+            self._build_resources = [r for r in self._build_resources if r is not resources]
+            raise
+
+    def _build_devices(self, config, active_pipette_count, resources):
         """
         Instantiate all devices from configuration.
 
@@ -753,6 +838,38 @@ class RigConfigManager:
         all_devices.update(derived)
         LOGGER.info("Initialized devices: %s", ", ".join(sorted(all_devices.keys())))
         return all_devices
+
+    @staticmethod
+    def _close_resources(resources):
+        """Stop initialized acquisition before closing each owned port once.
+
+        Track each successful constructor immediately, including partial device
+        lists, so later constructor/post-attribute failures can be cleaned up.
+        Cleanup continues after individual stop/close failures.
+        """
+        seen = set()
+        for device in reversed(resources['devices']):
+            if id(device) in seen:
+                continue
+            seen.add(id(device))
+            try:
+                stop = getattr(device, 'stop_acquisition', None)
+                if callable(stop):
+                    stop()
+            except Exception:
+                LOGGER.exception('Failed stopping device during rig cleanup')
+        resources['devices'].clear()
+        for _, _, connection in resources['serial'].values():
+            try:
+                connection.close()
+            except Exception:
+                LOGGER.exception('Failed closing rig serial connection')
+        resources['serial'].clear()
+
+    def close_devices(self):
+        """Idempotently release rigs built by this manager, including shared ports."""
+        while self._build_resources:
+            self._close_resources(self._build_resources.pop())
 
     @staticmethod
     def _selected_pipette_keys(instances: Dict[str, Any]) -> List[str]:

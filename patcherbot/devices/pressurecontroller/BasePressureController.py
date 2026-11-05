@@ -245,10 +245,10 @@ class PressureAcquisitionThread(threading.Thread):
             try:
                 # Call the measure() method with no port parameter.
                 pressure = self.controller.measure()
-                # Ensure the measurement is an integer (as used in the GUI).
-                pressure = int(pressure)
-                # Publish the value and its acquisition time as one sample.
-                self._last_data_queue.append((pressure, time.monotonic()))
+                # Keep fractional pressure precision; display code can format it.
+                # Instead of creating a dictionary, just store the numeric measurement.
+                self._last_data_queue.append(pressure)
+                self._last_error = None
                 if self.callback:
                     self.callback(pressure)
             except Exception as e:
@@ -259,10 +259,23 @@ class PressureAcquisitionThread(threading.Thread):
                 if message != self._last_error:
                     self.controller.error("Error in PressureAcquisitionThread: " + message)
                     self._last_error = message
+                self._last_data_queue.append(None)  # Do not retain a failed reading.
+                # A shared fault affects both controllers. Report transitions,
+                # rather than flooding the GUI log with the same error at 20 Hz.
+                message = str(e)
+                if message != self._last_error:
+                    self.controller.error("Error in PressureAcquisitionThread: " + message)
+                    self._last_error = message
             time.sleep(self.interval)
 
     def get_last_data(self):
-        return self._last_data_queue[-1][0] if self._last_data_queue else None
+        """
+        Returns the most recent measurement.
+
+        Returns:
+            float or None: Last pressure measurement, or None if unavailable.
+        """
+        return self._last_data_queue[-1] if self._last_data_queue else None
 
     def stop(self):
         self.running = False
@@ -424,7 +437,7 @@ class PressureController(TaskController):
 
     def get_last_acquisition(self):
         """
-        Returns the most recent numeric pressure measurement.
+        Returns the most recent pressure measurement as a scalar.
         Returns None if no data is available.
 
         Returns:
