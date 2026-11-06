@@ -17,6 +17,7 @@ set_global_exception_hook()
 
 from patcherbot.utils.log_utils import setup_logging
 from patcherbot.utils.RecordingStateManager import RecordingStateManager
+from patcherbot.utils.pipette_keys import pipette_label
 from patcherbot.interface import AutoPatchInterface
 from patcherbot.interface.pipettes import PipetteInterface
 from patcherbot.interface.graph import GraphInterface
@@ -100,10 +101,9 @@ def _run_gui(manager):
 
     try:
         config_data = manager.load_config(config_path)
-
         rig_devices = manager.build_devices(
             config_data,
-            active_pipette_count=active_pipette_count,
+            active_pipette_count=selector.selected_pipette_count,
         )
     except RigConfigError as exc:
         QMessageBox.critical(None, "Rig configuration error", str(exc))
@@ -115,113 +115,79 @@ def _run_gui(manager):
     stage = rig_devices["stage"]
     microscope = rig_devices["microscope"]
     camera = rig_devices["camera"]
+
+    def primary_device(device_or_devices):
+        """Return the first selected device for legacy single-device GUI APIs."""
+        if isinstance(device_or_devices, dict):
+            return next(iter(device_or_devices.values()))
+        return device_or_devices
+
     # Ensure camera has refs if it needs them
     if isinstance(camera, FakeCalCamera):
         camera.stageManip = rig_devices["stage_controller"]
-        camera.pipetteManip = rig_devices["pipette_controller"]
+        camera.set_pipette_manipulators(rig_devices["pipette_controller"])
         camera.cellSorterManip = rig_devices["cell_sorter_manipulator"]
-    pipette_camera = rig_devices["pipette_camera"]
+    pipette_camera = primary_device(rig_devices["pipette_camera"])
     unit = rig_devices["pipette_unit"]
     cellSorterManip = rig_devices["cell_sorter_manipulator"]
     cellSorterController = rig_devices["cell_sorter_controller"]
-    amplifier = rig_devices["amplifier"]
+    amplifiers = rig_devices["amplifier"]
     daq = rig_devices["daq"]
-    pressure = rig_devices["pressure"]
+    pressures = rig_devices["pressure"]
     lamp = rig_devices["lamp"]
     laser = rig_devices["laser"]
 
     recording_state_manager = RecordingStateManager()
 
-    rig_recorder = FileLogger(
+    pipette_controller = PipetteInterface(
+        stage,
+        microscope,
+        camera,
+        unit,
+        cellSorterManip,
+        cellSorterController,
+        calibration_data=calibration_data,
+    )
+    patch_controller = AutoPatchInterface(
+        amplifiers,
+        daq,
+        pressures,
+        pipette_controller,
         recording_state_manager,
         folder_path="experiments/Data/rig_recorder_data/",
         recorder_filename="rig_recording",
     )
-
-    movement_recorder = FileLogger(
-        recording_state_manager,
-        folder_path="experiments/Data/rig_recorder_data/",
-        recorder_filename="movement_recording",
-    )
-
-    camera_recording_session = CameraRecordingSession(
-        recording_state_manager=recording_state_manager,
-        main_camera=camera,
-        pipette_cameras=pipette_camera,
-    )
-
-    calibration_data = config_data.get("calibration") if isinstance(config_data, dict) else None
-    patch_data = config_data.get("patch") if isinstance(config_data, dict) else None
-    protocol_data = config_data.get("protocol") if isinstance(config_data, dict) else None
-    
-
-
-    if isinstance(unit, dict):
-        patch_controllers = {}
-        pipette_controllers = {}
-        graph_interface = {}
-        protocol_graphs = {}
-
-        for i, id in enumerate(unit.keys()):
-
-            curr_amplifier = list(amplifier.values())[i]
-            curr_daq = list(daq.values())[i]
-            curr_pressure = list(pressure.values())[i]
-
-            pipette_controllers[id] = PipetteInterface(
-                stage, microscope, camera, unit[id], cellSorterManip, cellSorterController,
-                calibration_data=calibration_data,
-            )
-
-            patch_controllers[id] = AutoPatchInterface(
-                curr_amplifier, curr_daq, curr_pressure, pipette_controllers[id], recording_state_manager, lamp, laser,
-                config_data=patch_data,
-                protocol_data=protocol_data,
-            )
-
-            graph_interface[id] = GraphInterface(curr_amplifier, curr_daq, curr_pressure, recording_state_manager, laser)
-
-            protocol_graphs[id] = create_protocol_graphs(graph_interface[id], recording_state_manager)
-
-            # graph_recorders[id] = FileLogger(
-            #     recording_state_manager,
-            #     folder_path="experiments/Data/rig_recorder_data/",
-            #     recorder_filename=f"graph_recording_{id}",
-            # )
-
-        graph_recorder = GraphRecorder(
-                        recording_state_manager,
-                        pipette_ids=graph_interface.keys(),
-                    )
-    else:
-        graph_recorder = GraphRecorder(
+    # One GraphInterface per pipette: that pipette's DAQ view, amplifier and
+    # pressure controller (as already paired up by AutoPatchInterface).
+    pipette_graph_interfaces = {
+        pipette_label(pipette_key): GraphInterface(
+            autopatcher.amplifier,
+            patch_controller.protocol_daQs[pipette_key],
+            autopatcher.pressure,
             recording_state_manager,
-            pipette_ids=["pipette_0"],
+            laser=laser,
         )
-        pipette_controllers = PipetteInterface(
-            stage, microscope, camera, unit, cellSorterManip, cellSorterController,
-            calibration_data=calibration_data,
-            )
-        
-        patch_controllers = AutoPatchInterface(
-                amplifier, daq, pressure, pipette_controllers, recording_state_manager, lamp, laser,
-                config_data=patch_data,
-                protocol_data=protocol_data,
-            )
-        
-        graph_interface = GraphInterface(amplifier, daq, pressure, recording_state_manager, laser)
-
-        protocol_graphs = create_protocol_graphs(graph_interface, recording_state_manager)
-
-        graph_recorder = GraphRecorder(
-            recording_state_manager,
-            pipette_ids=["pipette_0"]
-        )
-
-    gui = PatchGui(camera, pipette_camera, pipette_controllers, patch_controllers, recording_state_manager, camera_recording_session, movement_recorder, rig_recorder, graph_recorder)
-    graphs = EPhysGUI(graph_interface, recording_state_manager, graph_recorder)
+        for pipette_key, autopatcher in patch_controller.autopatchers.items()
+    }
+    gui = PatchGui(camera, pipette_camera, pipette_controller, patch_controller, recording_state_manager)
+    # The Electrophysiology window shows every pipette side by side.
+    graphs = EPhysGraph(pipette_graph_interfaces, recording_state_manager)
     # graphs.location_on_the_screen()
     graphs.show()
+
+    protocol_graph_types = (
+        CurrentProtocolGraph,
+        VoltageProtocolGraph,
+        LeakSubtractionGraph,
+        HoldingProtocolGraph,
+        OptogeneticStimProtocolGraph,
+        OptogeneticWavelengthProtocolGraph,
+    )
+    protocol_graphs = [
+        graph_type(graph_interface, recording_state_manager, pipette_name=pipette_name)
+        for pipette_name, graph_interface in pipette_graph_interfaces.items()
+        for graph_type in protocol_graph_types
+    ]
 
 
     gui.initialize()

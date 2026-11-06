@@ -10,22 +10,21 @@ Should this be in devices/ ? Maybe in a separate calibration folder
 """
 from __future__ import print_function
 from __future__ import absolute_import
-from typing import List
 from .manipulatorunit import *
-from numpy import (array, zeros, dot, arange, vstack, sign, pi, arcsin,
-                   mean, std, isnan)
+from numpy import array, zeros, dot, isnan
 import cv2
 import numpy as np
 import time
 import math
 from patcherbot.devices.manipulator import *
 
-from numpy.linalg import inv, pinv, norm
-from threading import Thread
+from numpy.linalg import pinv, norm
+from .helpers.ActionHelper import ActionHelper
 from .CalibrationConfig import CalibrationConfig
-from .StageCalHelper import FocusHelper, StageCalHelper
-from .StageScanHelper import StageScanHelper
-from .PipetteCalHelper import PipetteCalHelper, PipetteFocusHelper
+from .helpers.StageCalHelper import FocusHelper, StageCalHelper
+from .helpers.StageScanHelper import StageScanHelper
+from .helpers.PipetteCalHelper import PipetteCalHelper, PipetteFocusHelper
+from .helpers.CellDetectHelper import CellDetectHelper
 
 __all__ = ['CalibratedUnit', 'CalibrationError', 'CalibratedStage']
 
@@ -87,6 +86,7 @@ class CalibratedUnit(ManipulatorUnit):
         self.camera = camera
 
         self.calibrated = False
+        self.z_calibration = None
         self.must_be_recalibrated = False
         self.up_direction = [-1 for _ in range(len(unit.axes))] # Default up direction, determined during calibration
         self.abort_requested = False
@@ -101,12 +101,63 @@ class CalibratedUnit(ManipulatorUnit):
         self.r0 = zeros(3) # offset for px -> um conversion
         self.r0_inv = zeros(3) # offset for um -> px conversion
         self.unit = unit
+        self.actionHelper = ActionHelper()
 
         self.emperical_offset = np.zeros(3) # offset for pipette position in px based on deep learning model
 
         #setup pipette calibration helper class
         self.pipetteCalHelper = PipetteCalHelper(unit, self.microscope, camera, stage, config=self.config)
-        self.pipetteFocusHelper = PipetteFocusHelper(unit, camera, config=self.config)
+        self.pipetteFocusHelper = PipetteFocusHelper(
+            unit, camera, config=self.config, detector=self.pipetteCalHelper.pipetteDetector
+        )
+
+
+    def detect_pipette(self, observer=None):
+        evidence = None
+        if observer is None:
+            frame = self.camera.last_raw_frame_data()
+            if frame is None or frame[2] is None:
+                self.camera.show_circles([])
+                return None
+            point = self.pipetteCalHelper.pipetteDetector.detect_pipette(frame[2])
+        else:
+            anchor = getattr(self, '_tip_reference', None)
+            evidence = observer.infer_frame(["pipette_image_xy"], frame_context={
+                "pipette_expected_xy": lambda: (self.reference_position(anchor=anchor)[:2] if anchor is not None
+                    else np.array([self.camera.width / 2., self.camera.height / 2.])),
+                "pipette_xyz": self.position, "stage_xy": self.stage.position},
+                confirmation={"confidence_threshold": lambda: 0.5})
+            point = evidence.get("confirmed_tip_xy")
+            if point is None:
+                point = evidence.get("pipette_position")
+        if point is None:
+            self.camera.show_circles([])
+            return None
+        point = np.asarray(point, dtype=float).reshape(-1)
+        if point.size < 2 or not np.all(np.isfinite(point[:2])):
+            self.camera.show_circles([])
+            return None
+        point = tuple(np.rint(point[:2]).astype(int))
+        if evidence is not None and evidence.get("confirmed_tip_xy") is not None:
+            source = evidence["source_positions"]
+            self.set_tip_reference(evidence["confirmed_tip_xy"], source["pipette_xyz"], source["stage_xy"])
+        self.camera.show_circle(point)
+        return point
+
+
+
+    def set_tip_reference(self, tip, position=None, stage_position=None, trusted=True):
+        """Anchor image XY to supplied sampling positions, or current positions."""
+        if position is None:
+            position = self.position()
+        if stage_position is None:
+            stage_position = self.stage.position()
+        self._tip_reference = (np.asarray(tip, dtype=float)[:2].copy(),
+                                np.asarray(position, dtype=float).copy(),
+                                np.asarray(stage_position, dtype=float).copy())
+        if trusted:
+            self._trusted_tip_reference = tuple(value.copy() for value in self._tip_reference)
+
 
     def save_state(self):
         """Save the current position of the manipulator, stage, and microscope."""
@@ -164,6 +215,7 @@ class CalibratedUnit(ManipulatorUnit):
             return np.array([xy[0], xy[1], 0])
         else: #3x3 pipette movement
             return dot(self.Minv, pos_pixels)
+
     
     def um_to_pixels(self, pos_microns):
         '''
@@ -190,7 +242,9 @@ class CalibratedUnit(ManipulatorUnit):
         return dot(self.M, pos_microns)
     
 
-    def reference_position(self, include_offset = True):
+
+
+    def reference_position(self, include_offset=True, *, anchor=None):
         '''
         Position of the pipette in pixels (camera coordinate frame)
 
@@ -208,6 +262,12 @@ class CalibratedUnit(ManipulatorUnit):
             pos_pixels = self.um_to_pixels(pos_um) + self.stage.reference_position() + self.emperical_offset
         else:
             pos_pixels = self.um_to_pixels(pos_um) + self.stage.reference_position()
+        if anchor is not None:
+            tip, position, stage_position = anchor
+            pos_pixels = np.asarray(pos_pixels, dtype=float).copy()
+            pos_pixels[:2] = (np.asarray(tip, dtype=float)[:2]
+                + self.um_to_pixels_relative(pos_um - position)[:2]
+                + self.stage.um_to_pixels_relative(self.stage.position() - stage_position)[:2])
         return pos_pixels # position vector (pixels) in camera system
 
     def reference_move(self, pos_pixels):
@@ -390,20 +450,22 @@ class CalibratedUnit(ManipulatorUnit):
         self.wait_until_still()
 
 
-    def center_pipette(self):
+    def center_pipette(self, speed=None, detected_px=None, expected_px=None, max_deviation_um=None):
         """
         Moves the pipette so that its detected position in the camera image is centered.
         """
-        self.direct_pipette()
+        options = {} if detected_px is None else {"detected_px": detected_px}
+        if max_deviation_um is not None:
+            options.update(expected_px=expected_px, max_deviation_um=max_deviation_um)
+        return self.direct_pipette(speed=speed, **options)
 
-    def direct_pipette(self, desired_px=None):
+    def direct_pipette(self, desired_px=None, speed=None, detected_px=None, expected_px=None, max_deviation_um=None):
         """
         Moves the pipette so that its detected position matches the requested image coordinates.
         If no coordinates are provided, the pipette is centered in the camera view.
-        
-        Args:
-            desired_px (array-like, optional): Target pixel position. Defaults to image center.
+        An explicit speed (um/s) uses velocity control to support slow centering.
         """
+        self.last_pipette_move_failure = None
         self.abort_if_requested()
         # (1) Retrieve an image from the raw frame queue.
         _, _, _, img = self.camera.raw_frame_queue[0]
@@ -411,11 +473,35 @@ class CalibratedUnit(ManipulatorUnit):
         # self.debug("DEBUG: Camera image dimensions: width =", w, "height =", h)
         
         # (2) Get the detected pipette position (in pixels) from the deep-learning detector.
-        detected_px = self.pipetteCalHelper.pipetteDetector.detect_pipette(img)
+        supplied_detection = detected_px is not None
+        # Sample beside image retrieval, before inference can delay the anchor.
+        # These are cached device positions, not camera exposure timestamps.
+        reference_position = np.asarray(self.position(), dtype=float).copy()
+        reference_stage_position = np.asarray(self.stage.position(), dtype=float).copy()
+        if not supplied_detection:
+            detected_px = self.pipetteCalHelper.pipetteDetector.detect_pipette(img)
         if detected_px is None:
-            self.error("No pipette detected in the current frame.")
-            return
+            self.last_pipette_move_failure = "No pipette detected in the current frame."
+            self.error(self.last_pipette_move_failure)
+            return False
         detected_px = np.array(detected_px)
+        if detected_px.shape not in ((2,), (3,)) or not np.isfinite(detected_px).all():
+            self.last_pipette_move_failure = 'Invalid confirmed pipette XY'
+            return False
+        if max_deviation_um is not None:
+            expected = np.asarray(expected_px, dtype=float)
+            if (expected.shape != (2,) or not np.isfinite(expected).all()
+                    or not np.isfinite(max_deviation_um) or max_deviation_um <= 0):
+                self.last_pipette_move_failure = 'Missing valid calibrated pipette reference; SHIFT cancelled'
+                self.warning(self.last_pipette_move_failure)
+                return False
+            if not np.linalg.norm(self.stage.pixels_to_um_relative(np.r_[detected_px[:2] - expected, 0.])[:2]) <= max_deviation_um:
+                self.last_pipette_move_failure = 'Pipette detection disagrees with calibrated position; SHIFT cancelled'
+                self.warning(f'{self.last_pipette_move_failure}; detected_xy={detected_px[:2]}; '
+                             f'expected_xy={expected}; tolerance_um={max_deviation_um}')
+                return False
+        self.set_tip_reference(detected_px[:2], position=reference_position,
+                               stage_position=reference_stage_position, trusted=not supplied_detection)
         # Ensure the detected position is expressed as a 3D vector.
         if detected_px.size == 2:
             detected_px = np.append(detected_px, 0)
@@ -426,7 +512,8 @@ class CalibratedUnit(ManipulatorUnit):
             # Default to the image center when no target coordinates are supplied.
             desired_px = np.array([w / 2.0, h / 2.0, 0])
         else:
-            self.unit.set_max_speed(500)
+            if speed is None:
+                self.unit.set_max_speed(500)
             desired_px = np.array(desired_px)
             if desired_px.size == 2:
                 desired_px = np.append(desired_px, 0)
@@ -444,6 +531,12 @@ class CalibratedUnit(ManipulatorUnit):
         # (5) Convert the pixel error into a correction (in microns).
         # pixels_to_um_relative() expects a 3-element vector.
         error_um = self.pixels_to_um_relative(error_px)
+        self.info(f'Pipette XY correction: detected={detected_px[:2]}; desired={desired_px[:2]}; '
+                  f'displacement_um={error_um}; source={"confirmed scan" if supplied_detection else "fresh detector"}')
+        if speed is not None:
+            if not np.isfinite(speed) or speed <= 0:
+                raise ValueError("Pipette centering speed must be finite and positive.")
+            return self._velocity_move_by_displacement(error_um, speed)
         # self.debug("DEBUG: Correction in microns (from pixel error):", error_um)
         
         # (6) Get the current manipulator (pipette) position (in microns) and compute the target.
@@ -466,7 +559,7 @@ class CalibratedUnit(ManipulatorUnit):
         #(1) get image from raw frame queue
         _, _, _, img = self.camera.raw_frame_queue[0]
         #(2) get detected pipette position from deep learning detector
-        detected_px = np.array(self.pipetteCalHelper.pipetteDetector.detect_pipette(img))
+        detected_px = self.pipetteCalHelper.pipetteDetector.detect_pipette(img)
         #(3) extract planar values from desired_px3D
         if detected_px is None:
             self.error("No pipette detected in the current frame.")
@@ -657,51 +750,64 @@ class CalibratedUnit(ManipulatorUnit):
         This is used for low-speed motion where firmware clamps can prevent
         `relative_move` from honoring requested speeds.
         """
+        self.last_pipette_move_failure = None
         movement_vector = np.asarray(movement_vector, dtype=float)
         distance = float(norm(movement_vector))
         if distance == 0:
-            return
+            return True
 
         speed = abs(float(speed))
         if speed == 0:
             raise ValueError("Speed must be non-zero for velocity moves.")
 
+        # Allow Scientifica's 0.1 um readback resolution; short moves still require positive progress.
+        position_tolerance = min(0.1, distance * 0.1)
         direction = movement_vector / distance
-        velocity = self.velocity_position_control(movement_vector, speed)
+        # Match FindPipettePhase's displacement-to-velocity convention: the
+        # velocity command has the opposite sign to positional displacement.
+        velocity = (-np.asarray(self.velocity_position_control(movement_vector, speed), dtype=float)).tolist()
         start_pos = np.asarray(self.position(), dtype=float)
         expected_time = distance / speed
-        timeout = max(2.0, expected_time * 5.0)
+        # VJ command magnitude is not a measured encoder speed. The short
+        # watchdog limits time without forward progress, not total move time.
+        progress_timeout = max(2.0, expected_time * 5.0)
+        overall_timeout = max(10.0, expected_time * 20.0)
         start_time = time.perf_counter()
-        opposite_direction_warned = False
+        self.info(f"Pipette velocity move: target={distance:.2f} um; velocity_command={velocity}; "
+                  f"no_progress_timeout_s={progress_timeout:.2f}; overall_timeout_s={overall_timeout:.2f}")
+
+        def sample(expired):
+            curr_pos = np.asarray(self.position(), dtype=float)
+            traveled = float(np.dot(curr_pos - start_pos, direction))
+            return traveled, traveled, time.perf_counter()
 
         self.absolute_move_group_velocity(velocity)
         try:
-            while not self.abort_requested:
-                curr_pos = np.asarray(self.position(), dtype=float)
-                signed_traveled = float(np.dot(curr_pos - start_pos, direction))
-                # Use absolute progress (same spirit as hunt_cell's abs z-distance check)
-                # so axis sign conventions do not stall the move.
-                traveled = abs(signed_traveled)
-                if traveled >= distance:
-                    break
-                if (signed_traveled < 0) and (not opposite_direction_warned):
-                    self.warning(
-                        "Velocity move is progressing opposite commanded direction; "
-                        "using absolute displacement criterion."
-                    )
-                    opposite_direction_warned = True
-                if (time.perf_counter() - start_time) > timeout:
-                    self.warning(
-                        f"Velocity move timeout after {timeout:.2f}s "
-                        f"(target {distance:.2f} um, traveled {signed_traveled:.2f} um signed)."
-                    )
-                    break
-                self.sleep(poll_interval)
+            result = self.actionHelper.monitor(sample, endpoint=distance - position_tolerance,
+                tolerance=position_tolerance, start_time=start_time,
+                deadline=overall_timeout,
+                cancelled=lambda: self.abort_requested, pause=lambda: self.sleep(poll_interval),
+                reversed=lambda progress: progress <= -distance,
+                report_drift=lambda progress: self.warning(
+                    "Velocity move is progressing away from the target position."),
+                progress_timeout=progress_timeout)
+            completed, signed_traveled, elapsed = result.reached, result.traveled, result.elapsed
+            self.last_pipette_move_failure = (
+                "Pipette moved away from its target" if result.failure == 'reverse' else result.failure)
         finally:
             self.stop()
             self.wait_until_still()
+        if not completed:
+            reason = self.last_pipette_move_failure or "Pipette movement aborted"
+            self.last_pipette_move_failure = (
+                f"{reason}; target={distance:.2f} um; traveled={signed_traveled:.2f} um; elapsed={elapsed:.2f}s")
+            self.warning(self.last_pipette_move_failure)
+        else:
+            self.info(f"Pipette velocity move finished: target={distance:.2f} um; "
+                      f"traveled={signed_traveled:.2f} um; elapsed={elapsed:.2f}s")
+        return completed
 
-    def move_pipette_random_velocity(self, movement = 100, speed = 200):
+    def move_pipette_random_velocity(self, movement = 500, speed = 200):
         '''
         Moves the pipette randomly in xy plane, method used for testing/calibration/data collection.
         For speeds below 1000 um/s, this uses velocity commands instead of
@@ -768,13 +874,80 @@ class CalibratedUnit(ManipulatorUnit):
             self.info("Finished random pipette movement.")
 
 
-    def move_pipette_random(self, movement=100):
+    def move_pipette_random(self, movement=500):
         '''
         Moves pipette randomly in xyz. This is used for testing find_pipette.
         '''
         movement_vector = np.array([movement * (np.random.rand() - 0.5), movement * (np.random.rand() - 0.5), (movement/5) * (np.random.rand() - 0.5)])
         self.relative_move_group(movement_vector)
         self.wait_until_still()
+
+    @staticmethod
+    def _validate_z_calibration(model, matrix):
+        """Validate a legacy model or the complete distance bundle before publishing it."""
+        def header(record, version, kind):
+            if (not isinstance(record, dict) or type(record.get('version')) is not int
+                    or record['version'] != version or record.get('mode') != 'group'
+                    or record.get('model_kind') != kind or record.get('accepted') is not True
+                    or record.get('status') != 'validated'):
+                raise ValueError('Unsupported or unaccepted pipette Z calibration')
+            jxy = np.asarray(record.get('jxy'), dtype=float)
+            if jxy.shape != (2, 2) or not np.isfinite(jxy).all():
+                raise ValueError('Invalid pipette Z calibration jxy')
+            if not np.allclose(jxy, matrix[:2, :2], rtol=1e-9, atol=1e-9):
+                raise ValueError('Pipette Z calibration does not match the XY calibration')
+
+        def single(record):
+            header(record, 2, 'group_z_innovations')
+            arrays = {}
+            for name, shape in (('means_px', (2, 2)), ('gain', (2, 2)),
+                                ('innovation_covariance_px2', (2, 2)),
+                                ('training_end_state', (2,))):
+                value = np.asarray(record.get(name), dtype=float)
+                if value.shape != shape or not np.isfinite(value).all():
+                    raise ValueError('Invalid pipette Z calibration ' + name)
+                arrays[name] = value
+            rho = record.get('rho')
+            if (isinstance(rho, (bool, np.bool_))
+                    or not isinstance(rho, (int, float, np.integer, np.floating))
+                    or not math.isfinite(rho) or abs(rho) >= 1):
+                raise ValueError('Invalid pipette Z calibration rho')
+            gain = arrays['gain']
+            if not np.allclose(gain, np.diag(np.diag(gain)), rtol=0, atol=1e-12):
+                raise ValueError('Pipette Z calibration gain must be diagonal')
+            if np.max(np.abs(np.linalg.eigvals(rho * np.eye(2) - gain))) >= 1:
+                raise ValueError('Unstable pipette Z calibration')
+            covariance = arrays['innovation_covariance_px2']
+            if not np.allclose(covariance, covariance.T, rtol=1e-9, atol=1e-12):
+                raise ValueError('Pipette Z innovation covariance must be symmetric')
+            try:
+                np.linalg.cholesky(covariance)
+            except np.linalg.LinAlgError as error:
+                raise ValueError('Pipette Z innovation covariance must be positive definite') from error
+
+        if isinstance(model, dict) and model.get('version') == 3:
+            header(model, 3, 'group_z_innovations_by_distance')
+            children = model.get('models_by_distance')
+            legacy_steps = {'100', '200', '300'}
+            full_steps = legacy_steps | {'400', '500', '600'}
+            if not isinstance(children, dict) or set(children) not in (legacy_steps, full_steps):
+                raise ValueError('Pipette Z calibration requires a complete three- or six-distance bundle')
+            if 'requested_steps_um' in model:
+                requested = np.asarray(model['requested_steps_um'], dtype=float)
+                if (requested.ndim != 1 or not np.isfinite(requested).all()
+                        or requested.size != len(children) or np.unique(requested).size != requested.size
+                        or set(requested.tolist()) != {float(step) for step in children}):
+                    raise ValueError('Pipette Z calibration distance manifest does not match its models')
+            for step, child in children.items():
+                single(child)
+                if 'requested_step_um' in child:
+                    distance = child['requested_step_um']
+                    if (isinstance(distance, (bool, np.bool_))
+                            or not isinstance(distance, (int, float, np.integer, np.floating))
+                            or not math.isfinite(distance) or distance != float(step)):
+                        raise ValueError('Pipette Z calibration child distance does not match its key')
+        else:
+            single(model)
 
     def save_configuration(self):
         '''
@@ -783,23 +956,41 @@ class CalibratedUnit(ManipulatorUnit):
         Returns:
             dict: Calibration parameters.
         '''
+        import copy
+
         config = {'up_direction' : self.up_direction,
                   'M' : self.M,
                   'r0' : self.r0}
-
+        if self.M.shape == (3, 3):
+            model = getattr(self, 'z_calibration', None)
+            compatible = False
+            if model is not None:
+                try:
+                    self._validate_z_calibration(model, self.M)
+                    compatible = True
+                except (TypeError, ValueError, np.linalg.LinAlgError):
+                    pass
+            config['z_calibration'] = copy.deepcopy(model) if compatible else None
         return config
     
 
     def load_configuration(self, config):
         '''
         Loads configuration from dictionary config.
-        Variables not present in the dictionary are untouched.
-        
-        Args:
-            config (dict): Configuration dictionary.
+        Missing Z metadata clears a previous model; validate before updating state.
         '''
-        self.M = config.get('M', self.M)
-        self.Minv = pinv(self.M)
+        import copy
+
+        matrix = np.asarray(config.get('M', self.M), dtype=float)
+        model = None
+        if matrix.shape == (3, 3):
+            model = copy.deepcopy(config.get('z_calibration'))
+            if model is not None:
+                self._validate_z_calibration(model, matrix)
+        inverse = pinv(matrix)
+        self.M = matrix
+        self.Minv = inverse
+        self.z_calibration = model
         self.r0 = np.zeros(self.M.shape[0])
         self.r0_inv = np.zeros(self.M.shape[0])
         if self.M.shape[0] == 3:
@@ -842,9 +1033,10 @@ class CalibratedStage(CalibratedUnit):
         self.focusHelper = FocusHelper(microscope, camera)
         self.stageCalHelper = StageCalHelper(unit, camera, self.config.frame_lag)
         self.stageScanHelper = StageScanHelper(camera, config=self.config)
+        self.cellDetectHelper = CellDetectHelper(camera)
         self.cellTrackHelper = None
         if self.config.use_ai_features:
-            from .CellTrackHelper import CellTrackHelper
+            from .helpers.CellTrackHelper import CellTrackHelper
             self.cellTrackHelper = CellTrackHelper(self, camera)
         self.pipette_cal_position = np.zeros(2)
         self.unit = unit
@@ -853,13 +1045,16 @@ class CalibratedStage(CalibratedUnit):
         if len(self.axes) != 2:
             raise CalibrationError('The unit should have exactly two axes for horizontal calibration.')
 
+    def detect_cells(self):
+        return self.cellDetectHelper.detect_cells()
+
     def _ensure_cell_track_helper(self):
         if not self.config.use_ai_features:
             raise NotImplementedError(
                 "Cell tracking is disabled. Set calibration.use_ai_features to true before use."
             )
         if self.cellTrackHelper is None:
-            from .CellTrackHelper import CellTrackHelper
+            from .helpers.CellTrackHelper import CellTrackHelper
             self.cellTrackHelper = CellTrackHelper(self, self.camera)
         return self.cellTrackHelper
 
@@ -1039,10 +1234,11 @@ class CalibratedStage(CalibratedUnit):
         return big_image
     
 
-    def center_on_cell(self, cell, check_same_cell=False, use_centroid = True):
+    def center_on_cell(self, cell, check_same_cell=False, use_centroid = True, max_error_px=None, reference_point=None, detected_px=None):
         """
         Find the cell centroid in pixel space and nudge the stage so the centroid
         is centred in the camera view.
+        max_error_px limits each axis; None retains the camera-width / 20 limit.
 
         Returns `self.wait_until_still` (callable) so the GUI's `execute([...])`
         pipeline keeps working.
@@ -1066,17 +1262,19 @@ class CalibratedStage(CalibratedUnit):
 
         # reference thumbnails are cropped around the cell, so default to the crop centre
         ref_h, ref_w = reference_image.shape[:2]
-        template_prompt = np.array([ref_w / 2.0, ref_h / 2.0], dtype=np.float32)
+        template_prompt = (np.array([ref_w / 2.0, ref_h / 2.0], dtype=np.float32)
+                           if reference_point is None else np.asarray(reference_point, dtype=np.float32))
 
         self.info(f"Centering on cell at approx. {expected_px} px")
-        cell_track_helper = self._ensure_cell_track_helper()
-        centroid = cell_track_helper.find_centroid(
-            reference_image,
-            image,
-            use_centroid=use_centroid,
-            prompt_point=template_prompt,
-            expected_point=expected_px,
-        )
+        if detected_px is None:
+            cell_track_helper = self._ensure_cell_track_helper()
+            centroid = cell_track_helper.find_centroid(
+                reference_image, image, use_centroid=use_centroid,
+                prompt_point=template_prompt, expected_point=expected_px)
+        else:
+            centroid = np.asarray(detected_px, dtype=float)
+            if centroid.shape != (2,) or not np.isfinite(centroid).all():
+                raise ValueError("Supplied cell position must be finite XY coordinates.")
         if centroid is None:
             return self.wait_until_still        # keep call chain consistent
 
@@ -1086,7 +1284,7 @@ class CalibratedStage(CalibratedUnit):
                             self.camera.height / 2])[:n_axes]
 
         # ------------------------------------------------------------------
-        # Pixel error  → stage move (same sign).  
+        # Pixel error -> stage move (same sign).
         # (Stage motion and image motion are opposite, so this cancels the error.)
         # ------------------------------------------------------------------
         error_px = desired_px - centroid[:n_axes] 
@@ -1099,7 +1297,10 @@ class CalibratedStage(CalibratedUnit):
 
         # ------------------------------------------------------------------
         # Clamp extreme pixel errors so we do not command huge stage jumps.
-        max_error_px = self.camera.width / 20 # max 1/20 of image width
+        if max_error_px is None:
+            max_error_px = self.camera.width / 20
+        if not np.isfinite(max_error_px) or max_error_px <= 0:
+            raise ValueError("Cell centering limit must be finite and positive.")
         if np.any(np.abs(error_px) > max_error_px):
             self.warning(f"Clamping extreme pixel error (>{max_error_px} px).")
             error_px = np.clip(error_px, -max_error_px, max_error_px)

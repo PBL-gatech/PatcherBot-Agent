@@ -1,5 +1,6 @@
-# coding=utf-8
+﻿# coding=utf-8
 from types import MethodType
+import logging
 import time
 
 from PyQt5 import QtCore, QtGui, QtWidgets
@@ -12,7 +13,7 @@ from patcherbot.interface.pipettes import PipetteInterface
 from patcherbot.utils.RecordingStateManager import RecordingStateManager
 from patcherbot.controller import TaskController
 from patcherbot.gui import CameraGui
-from patcherbot.interface import command, blocking_command
+from patcherbot.interface import command
 from patcherbot.devices.manipulator.calibratedunit import CalibrationError
 import datetime
 import cv2
@@ -50,29 +51,17 @@ class ManipulatorGui(CameraGui):
         
         self.setWindowTitle("Pipette GUI")
         self.microscope_camera = camera
-        self.pipette_cameras = pipette_cameras
-        self.interfaces = pipette_interfaces
-        if not isinstance(self.interfaces, dict):
-            self.control_threads["pipette"] = QtCore.QThread()
-            self.interfaces.moveToThread(self.control_threads["pipette"])
-            self.control_threads["pipette"].start()
-
-            self.interface_signals[self.interfaces] = (self.pipette_command_signal,
-                                                        self.pipette_reset_signal)
-            self.active_pipette = self.interfaces
-        else:
-            for id, interface in self.interfaces.items():
-                thread = QtCore.QThread()
-                self.control_threads[id] = thread
-                interface.moveToThread(thread)
-                thread.start()
-
-                signals = PipetteSignals()
-                self._unique_pipette_signals[id] = signals
-                self.interface_signals[interface] = (signals.command, signals.reset)
-
-        self.active_pipette = list(self.interfaces.values())[0] if isinstance(self.interfaces, dict) else self.interfaces
-
+        self.pipette_camera = aux_camera
+        self.interface = pipette_interface
+        for video in (self.main_video, self.aux_video):
+            if video is not None:
+                video.recording_config = self.interface.calibration_config
+        self.control_thread = QtCore.QThread()
+        self.control_thread.setObjectName('PipetteControlThread')
+        self.interface.moveToThread(self.control_thread)
+        self.control_thread.start()
+        self.interface_signals[self.interface] = (self.pipette_command_signal,
+                                                  self.pipette_reset_signal)
         self.display_edit_funcs.append(self.draw_scale_bar)
         self.display_edit_funcs.append(self.display_manipulator)
         self.display_edit_funcs.append(self.show_tip)
@@ -90,7 +79,6 @@ class ManipulatorGui(CameraGui):
         self.recording_state_manager = recording_state_manager
         if recording_state_manager is None:
             raise ValueError("RecordingStateManager must be provided")
-
 
     def display_manipulator(self, pixmap):
         '''
@@ -161,7 +149,7 @@ class ManipulatorGui(CameraGui):
             painter.drawLine(int(c_x), c_y,
                              int(c_x + round(length_in_um*scaled_length)), c_y)
             if text:
-                painter.drawText(c_x, c_y - 10, '{}µm'.format(length_in_um))
+                painter.drawText(c_x, c_y - 10, '{}Âµm'.format(length_in_um))
             painter.end()
 
     def register_commands(self, manipulator_keys = True):
@@ -186,7 +174,7 @@ class ManipulatorGui(CameraGui):
                                                     '/'.join(QtGui.QKeySequence(mod).toString()
                                                                  if mod is not Qt.NoModifier else 'No modifier'
                                                              for mod in modifiers),
-                                                    'Move stage by ' + '/'.join(str(x) for x in distances) + ' µm')
+                                                    'Move stage by ' + '/'.join(str(x) for x in distances) + ' Âµm')
             self.help_window.register_custom_action('Manipulators', 'A/S/W/D',
                                                     'Move pipette by in x/y direction')
             self.help_window.register_custom_action('Manipulators', 'Q/E',
@@ -195,7 +183,7 @@ class ManipulatorGui(CameraGui):
                                                     '/'.join(QtGui.QKeySequence(mod).toString()
                                                                  if mod is not Qt.NoModifier else 'No modifier'
                                                              for mod in modifiers),
-                                                    'Move pipette by ' + '/'.join(str(x) for x in distances) + ' µm')
+                                                    'Move pipette by ' + '/'.join(str(x) for x in distances) + ' Âµm')
 
             for modifier, distance in zip(modifiers, distances):
                 self.register_key_action(Qt.Key_Up, modifier,
@@ -263,7 +251,7 @@ class ManipulatorGui(CameraGui):
         key_string = (QtGui.QKeySequence(Qt.Key_PageUp).toString() + '/' +
                       QtGui.QKeySequence(Qt.Key_PageDown).toString())
         self.help_window.register_custom_action('Microscope', key_string,
-                                                'Move microscope up/down by 10µm')
+                                                'Move microscope up/down by 10Âµm')
         self.register_key_action(Qt.Key_F, None,
                                  self.active_pipette.set_floor)
         self.register_key_action(Qt.Key_G, None,
@@ -293,38 +281,52 @@ class ManipulatorGui(CameraGui):
         except CalibrationError:  # not yet calibrated
             return
 
-    def show_tip(self, pixmap):
-        """
-        Display the pipette tip on the provided pixmap if show_tip_on is True.
+    def display_edit(self, pixmap, *, camera=None):
+        if camera is self.main_camera and camera is not self.active_camera:
+            # Cell overlays also belong in microscope recordings while the
+            # operator views the auxiliary camera; pipette UI stays view-local.
+            self.show_tip(pixmap, camera=camera, cell_only=True)
+            return
+        super().display_edit(pixmap, camera=camera)
 
-        Args:
-            pixmap (QPixmap): Image to draw the tip on.
-        """
-        # Show the tip of the electrode
-        if self.show_tip_on:
+    def show_tip(self, pixmap, *, camera=None, cell_only=False):
+        """Render interface-supplied cell/pipette positions and the temporary tip."""
+        if camera is None:
             if getattr(self, 'active_camera_role', 'main') != 'main':
                 return
-            active_pipette = self.active_pipette
-            scale = 1.0 * self.camera.width / pixmap.size().width()
-            pixel_per_um = getattr(self.camera, 'pixel_per_um', None)
-            if pixel_per_um is None:
-                pixel_per_um = active_pipette.calibrated_unit.stage.pixel_per_um()[0]
-            painter = QtGui.QPainter(pixmap)
-            pen = QtGui.QPen(QtGui.QColor(0, 0, 200, 125))
-            pen.setWidth(3)
-            painter.setPen(pen)
-
-            x, y = self.tip_x, self.tip_y
-            painter.translate(x / scale, y / scale)
-
-            if x is not None:
-                painter.drawRect(-10, -10, 10, 10)
+            camera = self.camera
+        if not getattr(self, 'show_overlay', True):
+            return
+        width, height = camera.width, camera.height
+        painter = QtGui.QPainter(pixmap)
+        try:
+            painter.scale(pixmap.width() / width, pixmap.height() / height)
+            positions = getattr(self.interface, "display_positions", None)
+            indicator_active = bool(positions and positions.get("alignment_active", False))
+            if (positions is not None
+                    and positions["image_shape"] == (height, width)
+                    and 0 <= time.monotonic() - positions["at"] <= 1.):
+                self.draw_position_markers(painter, positions['markers'], camera, cell_only=cell_only)
+            self._draw_temporary_tip(painter, pixmap, camera,
+                indicator_active=indicator_active, cell_only=cell_only)
+        finally:
             painter.end()
 
-            # Display for just one second
-            if time.time()>self.tip_t0+1.:
+    def _draw_temporary_tip(self, painter, pixmap, camera, *, indicator_active, cell_only):
+        width = camera.width
+        if self.show_tip_on and not indicator_active and not cell_only:
+            if self.tip_x is not None and self.tip_y is not None:
+                x = width - 1 - self.tip_x if camera.flipped else self.tip_x
+                pen = QtGui.QPen(QtGui.QColor(0, 0, 200, 125), 3)
+                pen.setCosmetic(True)
+                painter.setPen(pen)
+                scale = width / pixmap.width()
+                painter.drawRect(QtCore.QRectF(x - 10 * scale, self.tip_y - 10 * scale,
+                                              10 * scale, 10 * scale))
+            if time.time() > self.tip_t0 + 1.:
                 self.show_tip_on = False
-    
+
+
     @command(category='Camera',
              description='Save the current image to the outputs folder')
     def save_image(self):

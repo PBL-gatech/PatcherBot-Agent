@@ -3,19 +3,20 @@
 Control of automatic patch clamp algorithm
 '''
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 
 from patcherbot.interface import TaskInterface, command, blocking_command
 from patcherbot.controller import AutoPatcher
 from patcherbot.utils import EPhysLogger, RecordingStateManager
+from patcherbot.utils.pipette_keys import pipette_key_for
 from patcherbot.devices.pressurecontroller.BasePressureController import PressureController
 from patcherbot.devices.amplifier.amplifier import Amplifier
 from patcherbot.interface.pipettes import PipetteInterface
-from patcherbot.devices.amplifier.DAQ import DAQ
+from patcherbot.devices.amplifier.DAQ import DAQ, PipetteDAQView
 from patcherbot.devices.lamp import Lamp
-from patcherbot.devices.laser import Laser
-from .patchConfig import PatchConfig
-from .experimentBookConfig import ExperimentBookConfig
-from .protocolConfig import ProtocolConfig
+from patcherbot.configs.PatchConfig import PatchConfig
+from patcherbot.configs.ExperimentBookConfig import ExperimentBookConfig
+from patcherbot.configs.ProtocolConfig import ProtocolConfig
 from PyQt5 import QtCore
 import time
 
@@ -25,22 +26,21 @@ class AutoPatchInterface(TaskInterface):
     '''
     A class to run automatic patch-clamp
     '''
-    def __init__(self, amplifier: Amplifier, daq: DAQ, pressure: PressureController, pipette_interface: PipetteInterface,
-                 recording_state_manager: RecordingStateManager, lamp: Lamp, laser: Laser, config_data=None, protocol_data=None):
-        """
-        Initialize the AutoPatchInterface with hardware devices and configuration data.
+    state_press_tally_changed = QtCore.pyqtSignal(object)
+    origin_saved = QtCore.pyqtSignal(object, object)
 
-        Args:
-            amplifier (Amplifier): Amplifier device.
-            daq (DAQ): Data acquisition device.
-            pressure (PressureController): Pressure controller.
-            pipette_interfaces (PipetteInterface): Pipette control interfaces.
-            recording_state_manager (RecordingStateManager): Recording state manager.
-            lamp (Lamp): Lamp device for illumination control.
-            laser (Laser): Laser device for optogenetics.
-            config_data (dict, optional): Configuration values for patching.
-            protocol_data (dict, optional): Configuration values for protocols.
-        """
+    def __init__(
+        self,
+        amplifier: Amplifier,
+        daq: DAQ,
+        pressure: PressureController,
+        pipette_interface: PipetteInterface,
+        recording_state_manager: RecordingStateManager,
+        lamp: Lamp,
+        laser=None,
+        config_data=None,
+        protocol_data=None,
+    ):
         super().__init__()
         self.config = PatchConfig(name='Patch')
         if config_data:
@@ -50,36 +50,222 @@ class AutoPatchInterface(TaskInterface):
         if protocol_data:
             cleaned = {k: v for k, v in protocol_data.items() if v is not None}
             self.protocol_config.from_dict(cleaned)
-        self.amplifier = amplifier
+        self.experiment_book_config = ExperimentBookConfig(name='Experiment Book')
+        # Per-pipette devices are keyed pipette_<n>; a single device serves pipette_0.
+        self.amplifiers = amplifier if isinstance(amplifier, dict) else {pipette_key_for(0): amplifier}
+        self.amplifier = next(iter(self.amplifiers.values()))
         self.daq = daq
-        self.pressure = pressure
+        self.pressures = pressure if isinstance(pressure, dict) else {pipette_key_for(0): pressure}
+        self.pressure = next(iter(self.pressures.values()))
         self.pipette_controller = pipette_interface
         self.recording_state_manager = recording_state_manager
         self.lamp = lamp
         self.laser = laser
         self.ephys_logger = EPhysLogger(recording_state_manager=self.recording_state_manager, ephys_filename="CellMetadata")
-        self.autopatcher = AutoPatcher(amplifier, daq, pressure, self.pipette_controller.calibrated_unit,
-                                    self.pipette_controller.calibrated_unit.microscope,
-                                    calibrated_stage=self.pipette_controller.calibrated_stage,
-                                    lamp=self.lamp,
-                                    laser=self.laser,
-                                    config=self.config,
-                                    protocol_config=self.protocol_config)
+        # One DAQ for the whole rig; each pipette gets a view onto it (no copies).
+        self.protocol_daQs = {}
+        self.autopatchers = {}
+        for key, calibrated_unit in self.pipette_controller.calibrated_units.items():
+            pipette_amplifier = self._device_for_pipette(self.amplifiers, key)
+            pipette_pressure = self._device_for_pipette(self.pressures, key)
+            protocol_daq = PipetteDAQView(daq, self._daq_key_for_pipette(daq, key))
+            self.protocol_daQs[key] = protocol_daq
+            self.autopatchers[key] = AutoPatcher(
+                pipette_amplifier,
+                protocol_daq,
+                pipette_pressure,
+                calibrated_unit,
+                calibrated_unit.microscope,
+                calibrated_stage=self.pipette_controller.calibrated_stage,
+                lamp=self.lamp,
+                laser=self.laser,
+                config=self.config,
+                protocol_config=self.protocol_config,
+            )
+        self.current_autopatcher = next(iter(self.autopatchers.values()))
+        self.protocol_selections = {
+            pipette_key: {
+                protocol_name: bool(getattr(self.protocol_config, protocol_name))
+                for protocol_name in self._PROTOCOL_RUNNERS
+            }
+            for pipette_key in self.autopatchers
+        }
 
         self.is_selecting_cells = False
         self.is_selecting_corners = False
         self.cells_to_patch = []
+        self.origins = {"x": None, "y": None}
         self.movement_file_path = ''
 
-        self._last_status_msg = None
-        self._last_error_msg = None
-        self._last_warning_msg = None
-        self.last_log_time = 0
+    # Protocol selection names, in run order -> AutoPatcher prepare_/finish_ suffix
+    _PROTOCOL_RUNNERS = {
+        "voltage_protocol": "voltage_protocol",
+        "current_protocol": "current_protocol",
+        "voltage_sweep_protocol": "voltage_sweep_protocol",
+        "holding_protocol": "holding_protocol",
+        "opto_random_wavelength_protocol": "optogenetic_protocol",
+        "opto_random_power_protocol": "optogenetic_protocol",
+    }
 
-        #call update_camera_cell_list every 0.05 seconds using a QTimer
-        self.timer = QtCore.QTimer()
-        self.timer.timeout.connect(self.update_camera_cell_list)
-        self.timer.start(50)
+    def _daq_key_for_pipette(self, daq, pipette_key):
+        """Match a pipette to its DAQ channel set.
+
+        The rig builder gives the DAQ the same pipette keys, so this is
+        normally ``pipette_key``. A DAQ wired for fewer pipettes than were
+        selected shares its first channel set.
+        """
+        if pipette_key in daq.channel_map:
+            return pipette_key
+        shared = daq.primary_pipette_key
+        self.warning(f"DAQ has no channels for {pipette_key}; it will share {shared}'s channels")
+        return shared
+
+    @staticmethod
+    def _device_for_pipette(devices, key):
+        """The device for pipette ``key``; a single device serves every pipette."""
+        if key in devices:
+            return devices[key]
+        if len(devices) == 1:
+            return next(iter(devices.values()))
+        raise KeyError(f"No device configured for {key}; available: {list(devices)}")
+
+    def set_protocol_selection(self, pipette_key, protocol_name, selected):
+        self.protocol_selections[pipette_key][protocol_name] = bool(selected)
+
+    @staticmethod
+    def _opto_params(protocol_name, config):
+        if protocol_name == "opto_random_wavelength_protocol":
+            opto_params = {
+                "randomize_target": "wavelength",
+                "wavelengths": ["red", "green", "cyan", "uv", "blue", "infrared"],
+                "powers": [float(config.opto_wavelength_power)],
+            }
+        else:
+            opto_params = {
+                "randomize_target": "power",
+                "wavelengths": [config.opto_power_wavelength],
+                "powers": list(range(0, 101, 20)),
+            }
+        opto_params.update({
+            "stabilize_time": float(config.opto_stabilize_time),
+            "off_time": float(config.opto_off_time),
+            "on_time": float(config.opto_on_time),
+            "replicates": int(config.opto_replicates),
+            "randomize": True,
+        })
+        return opto_params
+
+    def _prepare_protocol(self, pipette_key, protocol_name):
+        """Amplifier setup for one pipette; returns its DAQ steps."""
+        autopatcher = self.autopatchers[pipette_key]
+        runner = self._PROTOCOL_RUNNERS[protocol_name]
+        if protocol_name == "current_protocol":
+            autopatcher.iholding = autopatcher.getHolding()
+        if runner == "optogenetic_protocol":
+            return autopatcher.prepare_optogenetic_protocol(
+                self._opto_params(protocol_name, autopatcher.protocol_config))
+        return getattr(autopatcher, f"prepare_{runner}")()
+
+    def _finish_protocol(self, pipette_key, protocol_name):
+        runner = self._PROTOCOL_RUNNERS[protocol_name]
+        getattr(self.autopatchers[pipette_key], f"finish_{runner}")()
+
+    def _merge_protocol_steps(self, protocol_name, steps_by_pipette):
+        """One list of DAQ steps for all pipettes.
+
+        Settings come from the shared protocol config, so the pipettes should
+        agree; if not, the first pipette's settings are used. Opto sequences
+        are randomized per pipette, but the laser is shared, so the first
+        pipette's sequence drives one stimulus run recorded on every pipette.
+        """
+        reference_key, reference = next(iter(steps_by_pipette.items()))
+        methods = [method for method, _ in reference]
+        for pipette_key, steps in steps_by_pipette.items():
+            if [method for method, _ in steps] != methods:
+                raise ValueError(
+                    f"{protocol_name}: {pipette_key} needs different DAQ steps than {reference_key}"
+                )
+            if self._PROTOCOL_RUNNERS[protocol_name] != "optogenetic_protocol" and steps != reference:
+                self.warning(f"{protocol_name}: {pipette_key} settings differ from {reference_key}; "
+                             f"using {reference_key}'s for the shared acquisition")
+        return reference
+
+    def _run_amplifier_workers(self, selected, operation):
+        """Run shared-amplifier operations in order, separate amplifiers in parallel."""
+        groups = {}
+        for key in selected:
+            amplifier = self.autopatchers[key].amplifier
+            groups.setdefault(id(amplifier), []).append(key)
+        if not groups:
+            return {}
+
+        def run_group(keys):
+            return {key: operation(key) for key in keys}
+
+        results = {}
+        with ThreadPoolExecutor(max_workers=len(groups)) as executor:
+            for group_results in executor.map(run_group, groups.values()):
+                results.update(group_results)
+        return {key: results[key] for key in selected}
+
+    def _run_protocol_matrix(self, task_controller):
+        """Run each selected protocol for all its pipettes at once:
+        prepare their amplifiers, ONE DAQ acquisition per step covering
+        all of them, then finish without overlapping shared amplifier calls."""
+        for protocol_name in self._PROTOCOL_RUNNERS:
+            task_controller.abort_if_requested()
+            task_controller.success_if_requested()
+            selected = [
+                pipette_key for pipette_key, selections in self.protocol_selections.items()
+                if selections.get(protocol_name, False)
+            ]
+            if not selected:
+                continue
+
+            prepared = self._run_amplifier_workers(
+                selected, lambda key: self._prepare_protocol(key, protocol_name))
+            try:
+                steps = self._merge_protocol_steps(protocol_name, prepared)
+                daq_keys = list(dict.fromkeys(
+                    self.protocol_daQs[key].pipette_key for key in selected))
+                for index, (method_name, kwargs) in enumerate(steps):
+                    if index:
+                        time.sleep(0.25)
+                    getattr(self.daq, method_name)(pipettes=daq_keys, **kwargs)
+            finally:
+                self._run_amplifier_workers(
+                    selected, lambda key: self._finish_protocol(key, protocol_name))
+
+
+    @blocking_command(category='Calibration', description='Save X origin',
+                      task_description='Saving X origin and microscope image')
+    def save_x_origin(self, request):
+        self._save_origin("x", request)
+
+    @blocking_command(category='Calibration', description='Save Y origin',
+                      task_description='Saving Y origin and microscope image')
+    def save_y_origin(self, request):
+        self._save_origin("y", request)
+
+    def _save_origin(self, axis, request):
+        if (self._current_controller is not None
+                or self.pipette_controller._current_controller is not None):
+            raise ValueError("Wait for the current movement/task to finish.")
+        capture = dict(request)
+        capture.update(
+            axis=axis, origins_um=dict(self.origins),
+            movement_busy=lambda: self.pipette_controller._current_controller is not None,
+            completed=self.origin_saved.emit)
+        self.execute(self.current_autopatcher.save_origin, argument=capture)
+
+    def accept_origin(self, record):
+        """Commit a successful save after the GUI confirms its experiment."""
+        self.origins = dict(record["origins_um"])
+
+    def _record_state_press(self, state):
+        counts = self.recording_state_manager.increment_state_press(state)
+        self.state_press_tally_changed.emit(counts)
+        return counts
 
     def _microscope_z_um(self) -> float:
         """
@@ -101,13 +287,22 @@ class AutoPatchInterface(TaskInterface):
         voltage_hold = float("nan")
         current_hold = float("nan")
 
-        if getattr(protocol_config, "voltage_protocol", False):
+        voltage_selected = any(
+            selection.get("voltage_protocol", False)
+            for selection in self.protocol_selections.values()
+        )
+        current_selected = any(
+            selection.get("current_protocol", False)
+            for selection in self.protocol_selections.values()
+        )
+
+        if voltage_selected:
             try:
                 voltage_hold = float(protocol_config.vclamp_hold) * 1e3
             except (TypeError, ValueError):
                 voltage_hold = float("nan")
 
-        if getattr(protocol_config, "current_protocol", False):
+        if current_selected:
             try:
                 current_hold = float(protocol_config.cclamp_hold)
             except (TypeError, ValueError):
@@ -148,20 +343,26 @@ class AutoPatchInterface(TaskInterface):
                       task_description='Breaking into the cell')
     
     def break_in(self):
-        """Perform membrane break-in for a patched cell."""
+        self._record_state_press("break_in")
         self.recording_state_manager.increment_sample_number()
         self.execute(self.autopatcher.break_in)
 
     @blocking_command(category='Patch', description='GigaSeal the cell',
                       task_description='GigaSealing the cell')
     def gigaseal(self):
-        """Attempt to form a gigaohm seal with the cell membrane."""
+        self._record_state_press("gigaseal")
         self.recording_state_manager.increment_sample_number()
         self.execute(self.autopatcher.gigaseal)
 
     def start_selecting_cells(self):
         """Enable cell selection mode for adding cells to the patch queue."""
         self.is_selecting_cells = True
+
+    @blocking_command(category='Patch',
+                      description='Detect cells',
+                      task_description='Detecting cells')
+    def detect_cells(self):
+        self.execute(self.pipette_controller.calibrated_stage.detect_cells)
 
     def start_selecting_corners(self):
         self.is_selecting_corners = True
@@ -196,17 +397,35 @@ class AutoPatchInterface(TaskInterface):
             return
         self.execute(self.pipette_controller.move_stage, argument=position)
 
+    def _invalidate_cell_reference(self, cell):
+        for phase in (self.current_autopatcher.approach_cell_phase,
+                      self.current_autopatcher.hunt_cell_phase):
+            phase.invalidate_cell_reference(cell)
+
     def remove_last_cell(self):
         """Remove the most recently added cell from the patch queue."""
         if self.cells_to_patch:
             last_cell = self.cells_to_patch[-1]
+            self._invalidate_cell_reference(last_cell[0])
             self.info(
                 f"removing last cell {last_cell}... {self.is_selecting_cells}, at {self.cells_to_patch}"
             )
             self.cells_to_patch = self.cells_to_patch[:-1]
+            self.update_camera_cell_list()
         else:
             self.info("remove_last_cell called but there are no cells to remove")
 
+
+    def _remove_first_cell(self) -> None:
+        """Remove the first queued cell after escape or automatic cleanup."""
+        if self.cells_to_patch:
+            first_cell = self.cells_to_patch[0]
+            self._invalidate_cell_reference(first_cell[0])
+            self.info(f"Removing first queued cell {first_cell}")
+            self.cells_to_patch = self.cells_to_patch[1:]
+            self.update_camera_cell_list()
+        else:
+            self.info("_remove_first_cell called but there are no cells to remove")
 
     @blocking_command(category='Cell Sorter',
             description='Move the cell sorter to a cell',
@@ -251,7 +470,10 @@ class AutoPatchInterface(TaskInterface):
                 voltage_hold=voltage_hold,
                 current_hold=current_hold,
             )
-        self.execute(self.autopatcher.run_protocols)
+        self.execute(
+            self.current_autopatcher.run_protocol_matrix,
+            argument=self._run_protocol_matrix,
+        )
 
     @blocking_command(category='DAQ',
             description='Run Optogenetic Protocol',
@@ -334,14 +556,138 @@ class AutoPatchInterface(TaskInterface):
             self.cells_to_patch.append((np.array(stage_pos_pixels), img, stage_pos_um, img_fluo))
             self.is_selecting_cells = False
 
-    # Update the cell list to store both cell coordinates and image.
-    def update_camera_cell_list(self) -> None:
-        """Update the camera's internal list of detected cells for display."""
-        self.autopatcher.calibrated_unit.camera.cell_list = []
-        for cell, img, pos, _img_fluo in self.cells_to_patch:
-            camera_pos = -cell + self.autopatcher.calibrated_stage.reference_position()
-            self.autopatcher.calibrated_unit.camera.cell_list.append((camera_pos[0:2].astype(int), img,pos))
-            
+    def update_camera_cell_list(self):
+        """Choose display evidence and project its saved anchors into camera pixels.
+
+        Read one completed phase snapshot. Model, calibrated, tracked, and
+        confirmed tip coordinates remain distinct until presentation selection.
+        """
+        self.pipette_controller.display_positions = None
+        controller = self.current_autopatcher
+        warning = self.warning
+        unit, stage = controller.calibrated_unit, controller.calibrated_stage
+        unit.camera.cell_list = []
+        if not stage.calibrated or getattr(stage, 'must_be_recalibrated', False):
+            return None
+        try:
+            stage_pixels = np.asarray(stage.reference_position(), dtype=float)
+            if not np.isfinite(stage_pixels).all():
+                return None
+            owner = controller.alignment_phase
+            snapshot = None if owner is None else owner.alignment_snapshot
+            snapshot = snapshot or {}
+            reference = snapshot.get('cell_reference')
+            source = snapshot.get('source_positions', {})
+            stage_anchor = source.get('stage_xy')
+            if stage_anchor is None and snapshot.get('stage_position') is not None:
+                stage_anchor = np.asarray(snapshot['stage_position'])[:2]
+            pipette_anchor = source.get('pipette_xyz')
+            if pipette_anchor is None:
+                pipette_anchor = snapshot.get('manipulator_position')
+            evidence = {}
+            if snapshot.get('accepted_cell') is not None:
+                evidence['cell'] = snapshot['accepted_cell']
+            cell = snapshot.get('cell_detection')
+            if cell is not None and not snapshot.get('stale', True):
+                evidence['cell'] = dict(xy=np.asarray(cell)[:2], stage_xy=stage_anchor)
+            # Scan prefers confirmation, then its saved best sample, then calibration.
+            # Descent can use a tracked trajectory; other frames use detection.
+            tip = None
+            if owner is not None and snapshot.get('operation') == owner.scan:
+                tip = snapshot.get('confirmed_tip_xy')
+                saved_tip = snapshot.get('saved_tip_evidence')
+                if tip is None and saved_tip is not None:
+                    tip = saved_tip['xy']
+                    stage_anchor = saved_tip['stage_xy']
+                    pipette_anchor = saved_tip['pipette_xyz']
+                if tip is None:
+                    tip = snapshot.get('calibrated_tip_xy')
+            elif (owner is not None and snapshot.get('operation') == owner.spear
+                  and snapshot.get('spear_start_z') is not None):
+                tip = snapshot.get('tracked_tip_xy')
+                if tip is None:
+                    tip = snapshot.get('calibrated_tip_xy')
+            if tip is None and not snapshot.get('stale', True):
+                tip = snapshot.get('detected_tip_xy')
+            if tip is not None:
+                evidence['pipette'] = dict(xy=tip, stage_xy=stage_anchor, pipette_xyz=pipette_anchor)
+            if getattr(self, '_display_owner', None) is not owner:
+                self._display_owner, self._display_errors = owner, set()
+            if not hasattr(self, '_display_errors'):
+                self._display_errors = set()
+            captured_at, markers, pipette_shown = time.monotonic(), [], False
+            selected = [(cell, (stage_pixels - cell)[:2].copy()) for cell, _, _, _ in tuple(self.cells_to_patch)]
+            for key in ('cell', 'pipette', 'fallback'):
+                name, marker = ('pipette' if key == 'fallback' else key), evidence.get(key)
+                if ((marker is None and key != 'fallback') or (name == 'pipette' and pipette_shown)
+                        or (name == 'cell' and not any(cell is reference for cell, _ in selected))):
+                    continue
+                try:
+                    if marker is None:
+                        if not unit.calibrated:
+                            continue
+                        needs_offset_refresh = getattr(unit, 'must_be_recalibrated', False)
+                        trusted_anchor = getattr(unit, '_trusted_tip_reference', None)
+                        if needs_offset_refresh and trusted_anchor is None:
+                            continue
+                        homes = np.asarray([controller.home_position, controller.home_stage_position], dtype=float)
+                        if homes.shape != (2, 3) or not np.isfinite(homes).all():
+                            continue
+                        anchor = trusted_anchor if needs_offset_refresh else (getattr(unit, '_tip_reference', None)
+                                  or getattr(unit, '_trusted_tip_reference', None)
+                                  or (np.array([unit.camera.width / 2., unit.camera.height / 2.]), homes[0], homes[1][:2]))
+                        point = unit.reference_position(anchor=anchor)[:2]
+                        point = np.asarray(point, dtype=float).copy()
+                    else:
+                        point, anchor = np.asarray(marker['xy'], dtype=float).copy(), np.asarray(marker['stage_xy'], dtype=float)
+                        if (point.shape != (2,) or anchor.shape != (2,)
+                                or not np.isfinite(point).all() or not np.isfinite(anchor).all()):
+                            raise ValueError('Marker needs finite image and stage XY coordinates')
+                        point += stage.um_to_pixels_relative(stage.position() - anchor)[:2]
+                        if name == 'pipette':
+                            anchor = np.asarray(marker['pipette_xyz'], dtype=float)
+                            if anchor.shape != (3,) or not np.isfinite(anchor).all():
+                                raise ValueError('Pipette marker needs finite XYZ coordinates')
+                            point += unit.um_to_pixels_relative(unit.position() - anchor)[:2]
+                    if point is None:
+                        continue
+                    direction = None
+                    if name == 'pipette':
+                        direction = np.asarray(unit.M, dtype=float)[:2, 0].copy()
+                        length = np.linalg.norm(direction)
+                        if direction.shape != (2,) or not np.isfinite(direction).all() or length == 0:
+                            raise ValueError('Pipette marker needs a calibrated direction')
+                        if not np.isfinite(length):
+                            if point.shape != (2,) or not np.isfinite(point).all():
+                                raise ValueError('Marker position is unavailable')
+                            pipette_shown = True
+                            continue
+                        direction /= length
+                    if point.shape != (2,) or not np.isfinite(point).all():
+                        raise ValueError('Marker position is unavailable')
+                    markers.append((name, point, direction))
+                    pipette_shown = name == 'pipette'
+                except Exception as error:
+                    if marker is None:
+                        if not isinstance(error, (RuntimeError, ValueError, TypeError, OSError)):
+                            raise
+                        continue
+                    message = f'Could not display {name} detection marker: {error}. Patching continues.'
+                    if message not in self._display_errors:
+                        self._display_errors.add(message)
+                        try:
+                            warning(message, extra={'detection_overlay': True})
+                        except Exception:
+                            pass
+            markers = [('selected', point, None) for _, point in selected
+                       if point.shape == (2,) and np.isfinite(point).all()] + [
+                marker for marker in markers if marker[0] != 'cell'
+                or any(cell is reference for cell, _ in selected)]
+            self.pipette_controller.display_positions = dict(alignment_active=owner is not None, at=captured_at,
+                        image_shape=(unit.camera.height, unit.camera.width), markers=tuple(markers))
+        except (RuntimeError, ValueError, TypeError, OSError):
+            return None
+
     @command(category='Test', 
              description='Send movement file to the autopatcher', 
              success_message='Path sent')
@@ -371,7 +717,7 @@ class AutoPatchInterface(TaskInterface):
     @blocking_command(category='Patch', description='Move to cell and patch it',
                       task_description='Moving to cell and patching it')
     def patch(self) -> None:
-        """Execute the full patching procedure on the first queued cell."""
+        self._record_state_press("patch")
         if not self.cells_to_patch:
             self.warning("No cells queued for patching; skipping patch command")
             return
@@ -401,12 +747,12 @@ class AutoPatchInterface(TaskInterface):
             self.info("Patch command completed successfully, but auto escape not enabled; leaving cell in of queue for manual follow-up.")
         elif not success and self.autopatcher.config.auto_clean_pipette:
             self.error("Patch command did not complete successfully; cleaning pipette and escaping cell")
-            self.remove_last_cell()
-        elif not success and not self.autopatcher.config.auto_clean_pipette:
+            self._remove_first_cell()
+        elif not success and not self.current_autopatcher.config.auto_clean_pipette:
              self.error("Patch command did not complete and auto escape not enabled; leaving cell in queue for manual follow-up.")
         else:
             self.info("Patch command completed successfully; escaping cell and cleaning pipette")
-            self.remove_last_cell()
+            self._remove_first_cell()
 
     @blocking_command(
         category='Patch',
@@ -443,24 +789,35 @@ class AutoPatchInterface(TaskInterface):
             self.info("Whole-cell command completed successfully, but auto escape not enabled; leaving cell in queue for manual follow-up.")
         elif not success and self.autopatcher.config.auto_clean_pipette:
             self.error("Whole-cell command did not complete successfully; cleaning pipette and escaping cell")
-            self.remove_last_cell()
-        elif not success and not self.autopatcher.config.auto_clean_pipette:
+            self._remove_first_cell()
+        elif not success and not self.current_autopatcher.config.auto_clean_pipette:
             self.error("Whole-cell command did not complete and auto escape not enabled; leaving cell in queue for manual follow-up.")
         else:
             self.info("Whole-cell command completed successfully; escaping cell and cleaning pipette")
-            self.remove_last_cell()
+            self._remove_first_cell()
 
     @blocking_command(category='Patch',
                         description='Locate the cell',
                         task_description='Moving to the cell')
     def locate_cell(self):
-        """Move the system to locate the selected cell."""
+        self._record_state_press("locate_cell")
         cell, img, pos, img_fluo = self.cells_to_patch[0]
         self.recording_state_manager.increment_sample_number()
         self.execute(self.autopatcher.locate_cell,
                       argument = (cell, img, pos))
         time.sleep(2)
  
+    @blocking_command(category='Patch',
+                      description='Approach the cell',
+                      task_description='Approaching the cell')
+    def approach_cell(self):
+        self._record_state_press("approach_cell")
+        cell, img, pos, img_fluo = self.cells_to_patch[0]
+        self.recording_state_manager.increment_sample_number()
+        self.execute(self.current_autopatcher.approach_cell,
+                     argument=(cell, img, pos))
+        time.sleep(2)
+
     @blocking_command(category='Stage',
                      description = 'Center the stage on cell',
                       task_description='Centering the stage on cell')
@@ -497,7 +854,7 @@ class AutoPatchInterface(TaskInterface):
                         description='Hunt the cell',
                         task_description='Moving to the cell and detecting it ')
     def hunt_cell(self):
-        """Move toward the cell and attempt detection."""
+        self._record_state_press("hunt_cell")
         cell, img, pos, img_fluo = self.cells_to_patch[0]
         self.recording_state_manager.increment_sample_number()
         self.execute(self.autopatcher.hunt_cell,
@@ -509,11 +866,10 @@ class AutoPatchInterface(TaskInterface):
                         description='escape the cell',
                         task_description='Moving away from the cell, cleaning pipette and moving to home space')
     def escape_cell(self):
-        """Move away from the cell and perform cleanup actions."""
-        self.execute(self.autopatcher.escape)
+        self._record_state_press("escape")
+        self.execute(self.current_autopatcher.escape)
         time.sleep(2)
-        # self.cells_to_patch = self.cells_to_patch[1:]
-        self.remove_last_cell()
+        self._remove_first_cell()
 
     @blocking_command(category='Patch',
                         description='find the pipette',
@@ -528,9 +884,9 @@ class AutoPatchInterface(TaskInterface):
              description='Store the position of the washing bath',
              success_message='Cleaning path position stored')
     def store_cleaning_position(self) -> None:
-        """Store the current position as the cleaning bath location."""
-        self.autopatcher.cleaning_bath_position = self.pipette_controller.calibrated_unit.position()
-        self.autopatcher.calibrated_unit.config.bath_position = tuple(self.autopatcher.cleaning_bath_position)
+        self.current_autopatcher.cleaning_bath_position = self.pipette_controller.calibrated_unit.position()
+        self.current_autopatcher.calibrated_unit.config.bath_position = tuple(self.current_autopatcher.cleaning_bath_position)
+        self.pipette_controller.cleaning_bath_position = self.current_autopatcher.cleaning_bath_position.copy()
         # save calibration to file
         self.pipette_controller.write_calibration()
 
@@ -599,18 +955,25 @@ class AutoPatchInterface(TaskInterface):
     
 
     @command(category='Patch',
-             description='read the calibratoin values from file',
-                success_message='Calibration values read from file')
-    def read_calibration(self) -> None:
-        """Load calibration positions from file and update internal state."""
-        self.pipette_controller.read_calibration()
-        self.autopatcher.home_position = self.pipette_controller.home_position
-        self.autopatcher.safe_position = self.pipette_controller.safe_position
-        self.autopatcher.home_stage_position = self.pipette_controller.home_stage_position
-        self.autopatcher.safe_stage_position = self.pipette_controller.safe_stage_position
-        self.autopatcher.cleaning_bath_position = self.pipette_controller.cleaning_bath_position
-        self.autopatcher.rinsing_bath_position = self.pipette_controller.rinsing_bath_position
-        self.info(f'Calibration values read from file: {self.autopatcher.home_position}, {self.autopatcher.safe_position}, {self.autopatcher.home_stage_position}, {self.autopatcher.safe_stage_position}, {self.autopatcher.cleaning_bath_position}, {self.autopatcher.rinsing_bath_position}')
+             description='Read calibration and saved positions from file',
+             success_message='Calibration and saved positions loaded')
+    def read_calibration(self, config_filename='calibration.pickle') -> None:
+        self.pipette_controller.read_calibration(config_filename)
+        self.current_autopatcher.home_position = self.pipette_controller.home_position.copy()
+        self.current_autopatcher.safe_position = self.pipette_controller.safe_position.copy()
+        self.current_autopatcher.home_stage_position = self.pipette_controller.home_stage_position.copy()
+        self.current_autopatcher.safe_stage_position = self.pipette_controller.safe_stage_position.copy()
+        self.current_autopatcher.cleaning_bath_position = self.pipette_controller.cleaning_bath_position
+        self.current_autopatcher.rinsing_bath_position = self.pipette_controller.rinsing_bath_position
+        config = self.pipette_controller.calibration_config
+        config.home_position = tuple(self.current_autopatcher.home_position)
+        config.safe_position = tuple(self.current_autopatcher.safe_position)
+        config.home_position_stage = tuple(self.current_autopatcher.home_stage_position)
+        config.safe_position_stage = tuple(self.current_autopatcher.safe_stage_position)
+        config.bath_position = (tuple(self.current_autopatcher.cleaning_bath_position)
+                                if self.current_autopatcher.cleaning_bath_position is not None
+                                else (0.0, 0.0, 0.0))
+        self.info(f'Calibration values read from file: {self.current_autopatcher.home_position}, {self.current_autopatcher.safe_position}, {self.current_autopatcher.home_stage_position}, {self.current_autopatcher.safe_stage_position}, {self.current_autopatcher.cleaning_bath_position}, {self.current_autopatcher.rinsing_bath_position}')
 
 
     @command(category='Patch',
@@ -632,12 +995,12 @@ class AutoPatchInterface(TaskInterface):
         self.autopatcher.home_stage_position = None
         self.autopatcher.safe_stage_position = None
         # set tuple to None in the config
-        self.autopatcher.calibrated_unit.config.home_position = None
-        self.autopatcher.calibrated_unit.config.safe_position = None
-        self.autopatcher.calibrated_stage.config.home_position_stage = None
-        self.autopatcher.calibrated_stage.config.safe_position_stage = None
-        self.autopatcher.calibrated_unit.config.cleaning_bath_position = None
-        # self.autopatcher.calibrated_unit.config.rinsing_bath_position = None    
+        self.current_autopatcher.calibrated_unit.config.home_position = (0., 0., 0.)
+        self.current_autopatcher.calibrated_unit.config.safe_position = (0., 0., 0.)
+        self.current_autopatcher.calibrated_stage.config.home_position_stage = (0., 0., 0.)
+        self.current_autopatcher.calibrated_stage.config.safe_position_stage = (0., 0., 0.)
+        self.current_autopatcher.calibrated_unit.config.bath_position = (0., 0., 0.)
+        # self.current_autopatcher.calibrated_unit.config.rinsing_bath_position = None    
         self.info('All positions cleared')
 
 
@@ -661,6 +1024,13 @@ class AutoPatchInterface(TaskInterface):
     def move_to_home_space(self):
         """Move the system to the predefined home position."""
         self.execute(self.autopatcher.move_to_home_space)
+
+    @blocking_command(category='Testing',
+                      description='Test Pipette Planar Drift',
+                      task_description='Testing pipette planar drift during Z movement')
+    def test_pipette_planar_drift(self):
+        self.execute(self.current_autopatcher.test_pipette_planar_drift,
+                     argument=self.pipette_controller.folder_path)
 
     @blocking_command(category='Patch',
                         description='Move the group down',

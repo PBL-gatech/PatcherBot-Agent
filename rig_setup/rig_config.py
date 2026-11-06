@@ -34,6 +34,8 @@ import time
 from typing import Any, Dict, List, Tuple
 import yaml
 
+from patcherbot.utils.pipette_keys import pipette_key_for
+
 LOGGER = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
@@ -51,6 +53,21 @@ SHARED_DEVICE_SLOTS: List[str] = [
     "cell_sorter_manipulator",
     "lamp",
     "laser",
+    # One DAQ serves every pipette; pipettes map to its channels. It is built
+    # after the pipette slots so it can be given the selected pipette keys.
+    "daq",
+]
+
+PIPETTE_DEVICE_SLOTS: List[str] = [
+    "pipette_controller",
+    "pipette_camera",
+    "pressure",
+    "amplifier",
+]
+
+DEVICE_SLOTS: List[str] = [
+    *PIPETTE_DEVICE_SLOTS,
+    *SHARED_DEVICE_SLOTS,
 ]
 
 PIPETTE_DEVICE_SLOTS: List[str] = [
@@ -161,37 +178,6 @@ def _default_ai_features() -> Dict[str, Any]:
     return {
         "enabled": True,
     }
-
-
-# Shared pressure field definitions keep the Moscow, generic serial, and hybrid
-# fake templates aligned with their constructor parameters. These describe the
-# editor only; ports are opened later by build_devices(), never by the dialog.
-_PRESSURE_SENSOR_FIELDS = [
-    {"key": "readerSerial.port", "label": "Sensor reader port", "type": "str"},
-    {"key": "readerSerial.baudrate", "label": "Sensor reader baud", "type": "int"},
-    {"key": "readerSerial.timeout", "label": "Reader timeout (s)", "type": "float", "optional": True},
-    {"key": "readerSerial.boot_delay", "label": "Reader boot delay (s)", "type": "float", "optional": True},
-    {"key": "sensor_channel", "label": "Sensor channel ID", "type": "int", "optional": True},
-    {"key": "sensor_pin", "label": "Analog pin (e.g. A2; blank: firmware default)", "type": "str", "optional": True, "empty_value": None},
-    {"key": "sensor_offset", "label": "Sensor zero offset (ADC counts)", "type": "float", "optional": True},
-    {"key": "sensor_scale", "label": "Sensor scale (ADC counts/mbar)", "type": "float", "optional": True},
-    {"key": "serial_cmd_timeout", "label": "Command timeout (s)", "type": "float", "optional": True},
-]
-_PRESSURE_OUTPUT_FIELDS = [
-    {"key": "channel", "label": "Pressure output channel", "type": "int"},
-    {"key": "controllerSerial.port", "label": "Controller port", "type": "str"},
-    {"key": "controllerSerial.baudrate", "label": "Controller baud", "type": "int"},
-    {"key": "controllerSerial.timeout", "label": "Controller timeout (s)", "type": "float", "optional": True},
-]
-_GENERIC_PRESSURE_FIELDS = [
-    {"key": "native_zero", "label": "Output zero (DAC units)", "type": "float", "optional": True},
-    {"key": "native_per_mbar", "label": "Output scale (DAC units/mbar)", "type": "float", "optional": True},
-    {"key": "native_min", "label": "Minimum DAC value", "type": "int", "optional": True},
-    {"key": "native_max", "label": "Maximum DAC value (default: twice zero)", "type": "int", "optional": True},
-    {"key": "startup_pressure", "label": "Startup setpoint (mbar)", "type": "float", "optional": True},
-    {"key": "startup_atm", "label": "Startup atmosphere mode (true/false)", "type": "bool", "optional": True},
-    {"key": "initialize_output", "label": "Send startup commands (true/false)", "type": "bool", "optional": True},
-]
 
 
 # Available device options (used by the builder UI).
@@ -414,53 +400,18 @@ DEVICE_OPTIONS: Dict[str, List[Dict[str, Any]]] = {
             "params": {
                 "channel": 4,
                 "controllerSerial": {"port": "COM5", "baudrate": 9600, "timeout": 0},
-                "readerSerial": {"port": "COM9", "baudrate": 9600, "timeout": 0, "boot_delay": 2},
-                "sensor_channel": 0,
-                "sensor_offset": 516.72,
-                "sensor_scale": 0.3923,
+                "readerSerial": {"port": "COM9", "baudrate": 9600, "timeout": 0},
                 "serial_cmd_timeout": 1,
-            },
-            "fields": [*_PRESSURE_OUTPUT_FIELDS, *_PRESSURE_SENSOR_FIELDS],
-        },
-        {
-            "label": "SerialPressureController (generic)",
-            "class": "patcherbot.devices.pressurecontroller.SerialPressureController.SerialPressureController",
-            "params": {
-                "channel": 4,
-                "controllerSerial": {"port": "COM5", "baudrate": 9600, "timeout": 0},
-                "readerSerial": {"port": "COM9", "baudrate": 9600, "timeout": 0, "boot_delay": 2},
-                "sensor_channel": 0,
-                "sensor_offset": 516.72,
-                "sensor_scale": 0.3923,
-                "serial_cmd_timeout": 1,
-                "native_zero": 1962,
-                "native_per_mbar": 3062 / 1100,
-                "native_min": 0,
-                "native_max": None,
-                "startup_pressure": 0,
-                "startup_atm": False,
-                "initialize_output": True,
-            },
-            "fields": [*_PRESSURE_OUTPUT_FIELDS, *_PRESSURE_SENSOR_FIELDS, *_GENERIC_PRESSURE_FIELDS],
-        },
-        {
-            "label": "SerialPressureController (output only, no sensor)",
-            "class": "patcherbot.devices.pressurecontroller.SerialPressureController.SerialPressureController",
-            "params": {
-                "channel": 4,
-                "controllerSerial": {"port": "COM5", "baudrate": 9600, "timeout": 0},
-                "serial_cmd_timeout": 1,
-                "native_zero": 1962,
-                "native_per_mbar": 3062 / 1100,
-                "native_min": 0,
-                "native_max": None,
-                "startup_pressure": 0,
-                "startup_atm": False,
-                "initialize_output": True,
             },
             "fields": [
-                *_PRESSURE_OUTPUT_FIELDS, *_GENERIC_PRESSURE_FIELDS,
-                {"key": "serial_cmd_timeout", "label": "Command timeout (s)", "type": "float", "optional": True},
+                {"key": "channel", "label": "Channel", "type": "int"},
+                {"key": "controllerSerial.port", "label": "Controller Port", "type": "str"},
+                {"key": "controllerSerial.baudrate", "label": "Controller Baud", "type": "int"},
+                {"key": "controllerSerial.timeout", "label": "Controller Timeout", "type": "float", "optional": True},
+                {"key": "readerSerial.port", "label": "Reader Port", "type": "str"},
+                {"key": "readerSerial.baudrate", "label": "Reader Baud", "type": "int"},
+                {"key": "readerSerial.timeout", "label": "Reader Timeout", "type": "float", "optional": True},
+                {"key": "serial_cmd_timeout", "label": "Command Timeout", "type": "float", "optional": True},
             ],
         },
         {
@@ -672,23 +623,6 @@ class RigConfigManager:
         return self.build_devices(config, active_pipette_count=active_pipette_count)
 
     def build_devices(self, config: Dict[str, Any], active_pipette_count: int | None = None) -> Dict[str, Any]:
-        """Build a rig with its own shared serial cache and failure cleanup.
-
-        Repeated port dictionaries within this build inject the SAME serial object.
-        Conflicting settings fail rather than opening a port a second time. The
-        manager owns these connections; call close_devices() on application exit.
-        Earlier successful builds remain independent if this manager is reused.
-        """
-        resources = {'serial': {}, 'devices': []}
-        self._build_resources.append(resources)
-        try:
-            return self._build_devices(config, active_pipette_count, resources)
-        except BaseException:
-            self._close_resources(resources)
-            self._build_resources = [r for r in self._build_resources if r is not resources]
-            raise
-
-    def _build_devices(self, config, active_pipette_count, resources):
         """
         Instantiate all devices from configuration.
 
@@ -722,7 +656,13 @@ class RigConfigManager:
             
             if isinstance(curr_device, list):
                 if slot not in PIPETTE_DEVICE_SLOTS:
-                    raise RigConfigError(f"Shared device slot '{slot}' cannot contain multiple devices.")
+                    hint = (
+                        " Configure one DAQ for the rig; each pipette maps to its channels."
+                        if slot == "daq" else ""
+                    )
+                    raise RigConfigError(
+                        f"Shared device slot '{slot}' cannot contain multiple devices.{hint}"
+                    )
                 if not curr_device:
                     raise RigConfigError(f"Device slot '{slot}' contains an empty device list.")
                 devices_to_initialize = curr_device[:active_pipette_count]
@@ -735,24 +675,30 @@ class RigConfigManager:
                             "Expected a device mapping."
                         )
 
-                    instance_key = f"{slot}_{i}"
-
+                    # Every pipette slot is keyed by the global pipette key;
+                    # the slot-specific name is only used in log messages.
                     instance = self._instantiate_slot(
-                        instance_key,
+                        f"{slot}_{i}",
                         dev_cfg,
                         base_instances,
                     )
 
-                    instance_dict[instance_key] = instance
+                    instance_dict[pipette_key_for(i)] = instance
 
                 base_instances[slot] = instance_dict
 
             # Single-instance device slot.
             elif isinstance(curr_device, dict):
+                default_kwargs = None
+                if slot == "daq":
+                    # The single DAQ needs to know which pipettes it serves so
+                    # it can key channels/data by the same pipette names.
+                    default_kwargs = {"pipette_keys": self._selected_pipette_keys(base_instances)}
                 base_instances[slot] = self._instantiate_slot(
                     slot,
                     curr_device,
                     base_instances,
+                    default_kwargs=default_kwargs,
                 )
             else:
                 raise RigConfigError(
@@ -792,10 +738,7 @@ class RigConfigManager:
             if hasattr(camera, "stageManip"):
                 camera.stageManip = stage_controller
             if hasattr(camera, "pipetteManip"):
-                if isinstance(pipette_controllers, dict):
-                    camera.pipetteManip = list(pipette_controllers.values())[0]
-                else:
-                    camera.pipetteManip = pipette_controllers
+                camera.pipetteManip = pipette_controllers
             if hasattr(camera, "cellSorterManip") and "cell_sorter_manipulator" in base_instances:
                 camera.cellSorterManip = base_instances["cell_sorter_manipulator"]
             calibration_cfg = config.get("_resolved_calibration")
@@ -812,38 +755,15 @@ class RigConfigManager:
         return all_devices
 
     @staticmethod
-    def _close_resources(resources):
-        """Stop initialized acquisition before closing each owned port once.
+    def _selected_pipette_keys(instances: Dict[str, Any]) -> List[str]:
+        """Pipette keys in rig order, matching the keys used for pipette units."""
+        controllers = instances.get("pipette_controller")
+        if isinstance(controllers, dict):
+            return list(controllers)
+        return [pipette_key_for(0)]   # single-device config; PipetteInterface uses this key
 
-        Track each successful constructor immediately, including partial device
-        lists, so later constructor/post-attribute failures can be cleaned up.
-        Cleanup continues after individual stop/close failures.
-        """
-        seen = set()
-        for device in reversed(resources['devices']):
-            if id(device) in seen:
-                continue
-            seen.add(id(device))
-            try:
-                stop = getattr(device, 'stop_acquisition', None)
-                if callable(stop):
-                    stop()
-            except Exception:
-                LOGGER.exception('Failed stopping device during rig cleanup')
-        resources['devices'].clear()
-        for _, _, connection in resources['serial'].values():
-            try:
-                connection.close()
-            except Exception:
-                LOGGER.exception('Failed closing rig serial connection')
-        resources['serial'].clear()
-
-    def close_devices(self):
-        """Idempotently release rigs built by this manager, including shared ports."""
-        while self._build_resources:
-            self._close_resources(self._build_resources.pop())
-
-    def _instantiate_slot(self, slot: str, cfg: Dict[str, Any], instances: Dict[str, Any]) -> Any:
+    def _instantiate_slot(self, slot: str, cfg: Dict[str, Any], instances: Dict[str, Any],
+                          default_kwargs: Dict[str, Any] | None = None) -> Any:
         """
         Instantiate a device for a given slot.
 
@@ -851,6 +771,9 @@ class RigConfigManager:
             slot (str): Device slot name.
             cfg (Dict[str, Any]): Slot configuration.
             instances (Dict[str, Any]): Existing instances for reference resolution.
+            default_kwargs (Dict[str, Any] | None): Constructor arguments supplied by
+                the builder. Each is passed only if the constructor names it
+                explicitly and the config doesn't set it.
 
         Returns:
             Any: Instantiated device.
@@ -870,6 +793,11 @@ class RigConfigManager:
 
         params_cfg = cfg.get("params", {}) or {}
         ctor_kwargs, post_attrs = self._split_ctor_params(cls, params_cfg, instances)
+        if default_kwargs:
+            ctor_params = inspect.signature(cls.__init__).parameters
+            for key, value in default_kwargs.items():
+                if key in ctor_params and key not in ctor_kwargs:
+                    ctor_kwargs[key] = value
         try:
             instance = cls(**ctor_kwargs)
         except Exception as exc:
@@ -1080,18 +1008,25 @@ class RigConfigManager:
                 )
             if slot in PIPETTE_DEVICE_SLOTS:
                 spec = devices[slot]
-                if pipette_count > 1:
+                # A single amplifier mapping explicitly shares one control
+                # handle across all pipettes; lists still select one per pipette.
+                if pipette_count > 1 and not (slot == "amplifier" and isinstance(spec, dict)):
                     if not isinstance(spec, list):
                         raise RigConfigError(
                             f"'{slot}' must contain {pipette_count} "
                             "device configurations."
                         )
-
                     if len(spec) != pipette_count:
                         raise RigConfigError(
                             f"'{slot}' contains {len(spec)} devices, "
                             f"but this rig declares {pipette_count} pipettes."
                         )
+            elif isinstance(devices[slot], list):
+                hint = (
+                    " Configure one DAQ for the rig; each pipette maps to its channels."
+                    if slot == "daq" else ""
+                )
+                raise RigConfigError(f"'{slot}' is shared by all pipettes and must be a single device.{hint}")
 
     def make_config_path(self, name: str) -> Path:
         """
@@ -1144,14 +1079,14 @@ class RigConfigManager:
 
         PatchConfig = None
         try:
-            from patcherbot.interface.patchConfig import PatchConfig as PatchConfigType
+            from patcherbot.configs.PatchConfig import PatchConfig as PatchConfigType
             PatchConfig = PatchConfigType
         except Exception as exc:
             LOGGER.warning("Patch overlay disabled because imports failed: %s", exc)
 
         ProtocolConfig = None
         try:
-            from patcherbot.interface.protocolConfig import ProtocolConfig as ProtocolConfigType
+            from patcherbot.configs.ProtocolConfig import ProtocolConfig as ProtocolConfigType
             ProtocolConfig = ProtocolConfigType
         except Exception as exc:
             LOGGER.warning("Protocol overlay disabled because imports failed: %s", exc)
@@ -1184,7 +1119,7 @@ class RigConfigManager:
                 calibration_fallback.update(cleaned)
             if any(
                 key in cleaned
-                for key in ("native_zero", "native_per_mbar", "reader_offset", "reader_scale")
+                for key in (*self._PRESSURE_CALIBRATION_KEYS, "pressure_calibrations")
             ):
                 has_pressure_overrides = True
 
@@ -1249,7 +1184,16 @@ class RigConfigManager:
         config.pop("ai_features", None)
         config["_has_pressure_calibration_overrides"] = has_pressure_overrides
 
+    _PRESSURE_CALIBRATION_KEYS = ("native_zero", "native_per_mbar", "reader_offset", "reader_scale")
+
     def _apply_pressure_calibration(self, config: Dict[str, Any], devices_cfg: Dict[str, Any]) -> None:
+        """Copy pressure calibration into each real pressure controller's params.
+
+        ``devices.pressure`` may be one device or a per-pipette list (a single
+        device counts as entry 0). Every real controller gets the top-level
+        calibration values; ``pressure_calibrations[i]`` (optional) overrides
+        them for ``pressure[i]``. Fake controllers are skipped.
+        """
         if not bool(config.get("_has_pressure_calibration_overrides", False)):
             return
         calibration = config.get("_resolved_calibration")
@@ -1258,25 +1202,33 @@ class RigConfigManager:
         if not isinstance(calibration, dict):
             return
         pressure_cfg = devices_cfg.get("pressure")
-        if not isinstance(pressure_cfg, dict):
-            return
-        params = pressure_cfg.get("params") or {}
-        if not isinstance(params, dict):
-            params = {}
-        class_path = pressure_cfg.get("class") or pressure_cfg.get("class_path") or ""
+        entries = pressure_cfg if isinstance(pressure_cfg, list) else [pressure_cfg]
+        per_pipette = calibration.get("pressure_calibrations") or []
 
-        updates: Dict[str, Any] = {}
-        if calibration.get("native_zero") is not None:
-            updates["native_zero"] = calibration["native_zero"]
-        if calibration.get("native_per_mbar") is not None:
-            updates["native_per_mbar"] = calibration["native_per_mbar"]
-        if "IBBPressureController" not in str(class_path):
-            if calibration.get("reader_offset") is not None:
-                updates["sensor_offset"] = calibration["reader_offset"]
-            if calibration.get("reader_scale") is not None:
-                updates["sensor_scale"] = calibration["reader_scale"]
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            class_path = str(entry.get("class") or entry.get("class_path") or "")
+            if class_path.endswith("FakePressureController"):
+                continue
+            values = {key: calibration.get(key) for key in self._PRESSURE_CALIBRATION_KEYS}
+            override = per_pipette[index] if index < len(per_pipette) else None
+            if isinstance(override, dict):
+                values.update({k: v for k, v in override.items() if k in self._PRESSURE_CALIBRATION_KEYS})
 
-        if updates:
-            merged = dict(params)
-            merged.update(updates)
-            pressure_cfg["params"] = merged
+            updates: Dict[str, Any] = {}
+            if values["native_zero"] is not None:
+                updates["native_zero"] = values["native_zero"]
+            if values["native_per_mbar"] is not None:
+                updates["native_per_mbar"] = values["native_per_mbar"]
+            if "IBBPressureController" not in class_path:
+                if values["reader_offset"] is not None:
+                    updates["sensor_offset"] = values["reader_offset"]
+                if values["reader_scale"] is not None:
+                    updates["sensor_scale"] = values["reader_scale"]
+
+            if updates:
+                params = entry.get("params") or {}
+                merged = dict(params) if isinstance(params, dict) else {}
+                merged.update(updates)
+                entry["params"] = merged

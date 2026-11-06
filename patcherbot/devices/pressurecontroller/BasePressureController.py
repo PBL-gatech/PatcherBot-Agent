@@ -245,10 +245,10 @@ class PressureAcquisitionThread(threading.Thread):
             try:
                 # Call the measure() method with no port parameter.
                 pressure = self.controller.measure()
-                # Keep fractional pressure precision; display code can format it.
-                # Instead of creating a dictionary, just store the numeric measurement.
-                self._last_data_queue.append(pressure)
-                self._last_error = None
+                # Ensure the measurement is an integer (as used in the GUI).
+                pressure = int(pressure)
+                # Publish the value and its acquisition time as one sample.
+                self._last_data_queue.append((pressure, time.monotonic()))
                 if self.callback:
                     self.callback(pressure)
             except Exception as e:
@@ -262,13 +262,7 @@ class PressureAcquisitionThread(threading.Thread):
             time.sleep(self.interval)
 
     def get_last_data(self):
-        """
-        Returns the most recent measurement.
-
-        Returns:
-            float or None: Last pressure measurement, or None if unavailable.
-        """
-        return self._last_data_queue[-1] if self._last_data_queue else None
+        return self._last_data_queue[-1][0] if self._last_data_queue else None
 
     def stop(self):
         self.running = False
@@ -279,6 +273,8 @@ class PressureController(TaskController):
     Base class for pressure controllers with built-in acquisition capabilities.
     """
     _sensor_binding_lock = threading.Lock()
+
+    simulated = False  # True for controllers that drive no real pressure line
 
     def __init__(self):
         """
@@ -428,7 +424,7 @@ class PressureController(TaskController):
 
     def get_last_acquisition(self):
         """
-        Returns the most recent pressure measurement as a scalar.
+        Returns the most recent numeric pressure measurement.
         Returns None if no data is available.
 
         Returns:
@@ -446,6 +442,13 @@ class PressureController(TaskController):
                     return None
             return self._pressure_acq_thread.get_last_data()
         return None
+
+    def get_last_acquisition_sample(self):
+        """Return an atomic (measured pressure, acquisition time) pair."""
+        thread = self._pressure_acq_thread
+        if thread is not None and thread._last_data_queue:
+            return thread._last_data_queue[-1]
+        return None, None
 
     def stop_acquisition(self):
         """

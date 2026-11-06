@@ -32,6 +32,8 @@ experiments/Datasets
 /patcherbot/deepLearning/cellModel
 /patcherbot/deepLearning/patchModel/models
 /patcherbot/deepLearning/patchModel/test_data
+/patcherbot/deepLearning/pipetteModel/*
+!/patcherbot/deepLearning/pipetteModel/PDModelFactory.py
 /experiments/Analysis/Results
 /patcherbot/deepLearning/patchModel/PipetteFinder/models
 /patcherbot/deepLearning/patchModel/PipetteFinder/models
@@ -91,3 +93,10 @@ patcherbot/deepLearning/patchModel/PipetteFinder/models/bc_PipetteFinder_v0_003.
 /experiments/Analysis/neuron_z_stack_results
 *.hdf5
 experiments/Datasets/temp_dataset.hdf5
+/patcherbot/devices/amplifier/amplifier_utils
+!/tests/
+/tests/*
+!/tests/test_fake_pipette_geometry.py
+!/tests/test_parallel_protocol_selection.py
+!/tests/test_norwich_pipette_detector.py
+!/tests/test_shared_amplifier.py

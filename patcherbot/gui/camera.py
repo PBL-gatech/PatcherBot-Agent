@@ -28,7 +28,7 @@ import qtawesome as qta
 
 from patcherbot.interface.camera import CameraInterface
 from patcherbot.controller import TaskController
-from patcherbot.utils.config import NumberWithUnit
+from patcherbot.configs.Config import NumberWithUnit
 from patcherbot.interface.base import command
 from .livefeed import LiveFeedQt
 
@@ -453,11 +453,12 @@ class LogNotifyHandler(logging.Handler):
         """
         self.format(record)
         if record.exc_info is None:
-            message = record.msg
+            message = record.message
         else:
             _, exc, _ = record.exc_info
-            message = '{} ({})'.format(record.msg, str(exc))
+            message = '{} ({})'.format(record.message, str(exc))
         self.signal.emit(message)
+
 
 class RecordingDialog(QDialog):
     """
@@ -760,6 +761,12 @@ class CameraGui(QtWidgets.QMainWindow):
         self.log_button.setCheckable(True)
         self.log_button.setToolTip('Toggle log window display')
 
+        self.overlay_button = QtWidgets.QToolButton(clicked=self.toggle_overlay)
+        self.overlay_button.setIcon(qta.icon('fa.bullseye'))
+        self.overlay_button.setCheckable(True)
+        self.overlay_button.setChecked(self.show_overlay)
+        self.overlay_button.setToolTip('Show/hide overlays (does not enable overlay recording)')
+
         self.record_button = QtWidgets.QToolButton(clicked=self.toggle_recording)
         self.record_button.setIcon(qta.icon('fa.video-camera'))
         self.record_button.setCheckable(True)
@@ -806,8 +813,9 @@ class CameraGui(QtWidgets.QMainWindow):
         self.setexposure_edit.setPlaceholderText('Exposure time (ms)')
         self.status_bar.addPermanentWidget(self.setexposure_edit)
         self.status_bar.addPermanentWidget(self.help_button)
-        # self.status_bar.addPermanentWidget(self.log_button)
-        # self.status_bar.addPermanentWidget(self.record_button)
+        self.status_bar.addPermanentWidget(self.log_button)
+        self.status_bar.addPermanentWidget(self.overlay_button)
+        self.status_bar.addPermanentWidget(self.record_button)
         self.status_bar.addPermanentWidget(self.snap_image_button)
         self.status_bar.addPermanentWidget(self.autoexposure_button)
         self.status_bar.addPermanentWidget(self.unnormalize_button)
@@ -867,14 +875,14 @@ class CameraGui(QtWidgets.QMainWindow):
         if self.main_camera is not None:
             self.main_video = LiveFeedQt(self.main_camera,
                                          image_edit=self.image_edit,
-                                         display_edit=self.display_edit,
+                                         display_edit=functools.partial(self.display_edit, camera=self.main_camera),
                                          mouse_handler=self.video_mouse_press,
                                          )
         self.pipette_video = None
         if self.selected_pipette_camera is not None:
             self.pipette_video = LiveFeedQt(self.selected_pipette_camera,
                                         image_edit=self.image_edit,
-                                        display_edit=self.display_edit,
+                                        display_edit=functools.partial(self.display_edit, camera=self.aux_camera),
                                         mouse_handler=self.video_mouse_press,
                                         )
 
@@ -925,9 +933,10 @@ class CameraGui(QtWidgets.QMainWindow):
 
         # Display error messages directly in the status bar
         handler = LogNotifyHandler(self.log_signal)
-        handler.setLevel(logging.ERROR)
+        handler.setLevel(logging.WARNING)
+        handler.addFilter(lambda record: record.levelno >= logging.ERROR or bool(getattr(record, "detection_overlay", False)))
         logging.getLogger('patcherbot').addHandler(handler)
-        self.log_signal.connect(self.error_status)
+        self.log_signal.connect(self.error_status, Qt.QueuedConnection)
 
         self.status_timer = QTimer(self)
         self.status_timer.setSingleShot(True)
@@ -1156,7 +1165,9 @@ class CameraGui(QtWidgets.QMainWindow):
         painter.drawEllipse(c_x - 15, c_y - 15, 30, 30)
         painter.end()
 
-    def display_edit(self, pixmap):
+
+
+    def display_edit(self, pixmap, *, camera=None):
         '''
         Applies the functions stored in `~.CameraGui.display_edit_funcs` to the
         video image pixmap.
@@ -1164,6 +1175,8 @@ class CameraGui(QtWidgets.QMainWindow):
         Args:
             pixmap (QPixmap): The pixmap to draw on.
         '''
+        if camera is not None and camera is not self.active_camera:
+            return
         if self.show_overlay:
             for func in self.display_edit_funcs:
                 func(pixmap)
@@ -1453,6 +1466,37 @@ class CameraGui(QtWidgets.QMainWindow):
             else:
                 self.status_label.setStyleSheet('QLabel{color: black;}')
 
+
+    def draw_position_markers(self, painter, markers, camera, *, cell_only=False):
+        """Render supplied image geometry with shared overlay styles and flipping."""
+        width, height = camera.width, camera.height
+        styles = {"selected": (5, "#00ff00"), "cell": (4, "#0000ff"), "pipette": (0, "#ff0000")}
+        for kind, coordinates, calibrated_direction in markers:
+            if kind == "pipette" and cell_only:
+                continue
+            point = coordinates.copy()
+            if camera.flipped:
+                point[0] = width - 1 - point[0]
+            if not (0 <= point[0] < width and 0 <= point[1] < height):
+                continue
+            radius, color = styles[kind]
+            pen = QtGui.QPen(QtGui.QColor(color), 1)
+            pen.setCosmetic(True)
+            painter.setPen(Qt.NoPen if kind == "cell" else pen)
+            painter.setBrush(Qt.NoBrush if kind == "selected" else QtGui.QColor(color))
+            if kind != "pipette":
+                painter.drawEllipse(QtCore.QPointF(*point), radius, radius)
+                continue
+            direction = calibrated_direction.copy()
+            if camera.flipped:
+                direction[0] = -direction[0]
+            side = (-direction[1], direction[0])
+            painter.drawPolygon(QtGui.QPolygonF([
+                QtCore.QPointF(*point),
+                QtCore.QPointF(*(point[i] - 12 * direction[i] + 5 * side[i] for i in (0, 1))),
+                QtCore.QPointF(*(point[i] - 12 * direction[i] - 5 * side[i] for i in (0, 1)))]))
+
+
     @QtCore.pyqtSlot('QString')
     def error_status(self, message):
         """
@@ -1711,24 +1755,22 @@ class CameraGui(QtWidgets.QMainWindow):
             config (Config): Configuration object.
         """
         logging.debug('Adding config GUI for {}'.format(config.name))
-        config_gui = ConfigGui(config) if gui_class is None else gui_class(config)
-        config_tab.addTab(config_gui, config.name)
+        config_gui = ParamConfig(config) if gui_class is None else gui_class(config)
+        self.add_tab(config_gui, config.name)
         logging.debug('Config GUI added')
         return config_gui
 
-    def add_tab(self, tab, name, config_tab, index=None):
-        """
-        Adds a new tab to the configuration panel.
-
-        Args:
-            tab (QWidget): Tab widget to add.
-            name (str): Tab label.
-            index (int, optional): Position to insert the tab.
-        """
+    def add_tab(self, tab, name, index=None):
+        scroll = QtWidgets.QScrollArea()
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setWidget(tab)
         if index is None:
-            config_tab.addTab(tab, name)
+            self.config_tab.addTab(scroll, name)
         else:
-            config_tab.insertTab(index, tab, name)
+            self.config_tab.insertTab(index, scroll, name)
 
     @command(category='General',
              description='Show/hide the configuration pane')
@@ -1738,9 +1780,9 @@ class CameraGui(QtWidgets.QMainWindow):
 
     @command(category='General',
              description='Show/hide the overlay information on the image')
-    def toggle_overlay(self):
-        """Toggles overlay display on the camera image."""
+    def toggle_overlay(self, checked=None):
         self.show_overlay = not self.show_overlay
+        self.overlay_button.setChecked(self.show_overlay)
 
     def toggle_configuration_display(self):
         """Shows or hides the configuration panel by adjusting splitter sizes."""
@@ -1827,292 +1869,7 @@ class CameraGui(QtWidgets.QMainWindow):
             self.active_pipette_camera_id
         )
 
-class ElidedLabel(QtWidgets.QLabel):
-    """
-    A QLabel subclass that truncates text with an ellipsis if it exceeds
-    the available display width.
+# Compatibility exports for existing camera-module imports.
+from .ParamConfig import ParamConfig, ElidedLabel
 
-    Ensures long text strings fit within constrained UI layouts.
-    """
-    def __init__(self, text, minimum_width=200, *args, **kwds):
-        """
-        Initializes an ElidedLabel with text truncation behavior.
-
-        Args:
-            text (str): Full label text.
-            minimum_width (int, optional): Minimum width before eliding.
-            *args: Additional positional arguments.
-            **kwds: Additional keyword arguments.
-        """
-        self.minimum_width = minimum_width
-        self.text = text
-        super(ElidedLabel, self).__init__(*args, **kwds)
-
-    def minimumSizeHint(self):
-        """
-        Provides the minimum size hint for the label.
-
-        Returns:
-            QSize: Minimum size hint.
-        """
-        return QtCore.QSize(self.minimum_width,
-                            super(ElidedLabel, self).minimumSizeHint().height())
-
-    def resizeEvent(self, event):
-        """
-        Handles resizing and updates displayed text with elision if needed.
-
-        Args:
-            event (QResizeEvent): Resize event.
-        """
-        metric = QtGui.QFontMetrics(self.font())
-        elidedText = metric.elidedText(self.text, QtCore.Qt.ElideRight,
-                                       self.width())
-        self.setText(elidedText)
-
-
-class ConfigGui(QtWidgets.QWidget):
-    """
-    A graphical user interface for displaying and interacting with camera feeds.
-
-    Supports multiple cameras, live video display, recording, user input
-    handling (keyboard/mouse), and integration with camera control interfaces.
-    """
-    value_changed_signal = QtCore.pyqtSignal('QString', object)
-
-    def __init__(self, config, show_name=False):
-        """
-        Initializes the configuration GUI with editable parameter widgets.
-
-        Args:
-            config (Config): Configuration object.
-            show_name (bool, optional): Whether to display config name.
-        """
-        super(ConfigGui, self).__init__()
-        self.config = config
-        self.config._value_changed = self.value_changed
-        self.value_changed_signal.connect(self.display_changed_value)
-        layout = QtWidgets.QVBoxLayout()
-        layout.setAlignment(Qt.AlignTop)
-        top_row = QtWidgets.QHBoxLayout()
-        if show_name:
-            self.title = QtWidgets.QLabel(config.name)
-            self.title.setStyleSheet('font-weight: bold;')
-            top_row.addWidget(self.title)
-        else:
-            top_row.setAlignment(Qt.AlignRight)
-        self.load_button = QtWidgets.QToolButton(clicked=self.load_config)
-        self.load_button.setIcon(qta.icon('fa.upload'))
-        top_row.addWidget(self.load_button)
-        self.save_button = QtWidgets.QToolButton(clicked=self.save_config)
-        self.save_button.setIcon(qta.icon('fa.download'))
-        top_row.addWidget(self.save_button)
-        layout.addLayout(top_row)
-        all_params = config.param
-        self.value_widgets = {}
-        for category, params in config.categories:
-            box = QtWidgets.QGroupBox(category)
-            rows = QtWidgets.QVBoxLayout()
-            for param_name in params:
-                param_obj = all_params[param_name]
-                row = QtWidgets.QHBoxLayout()
-                label = ElidedLabel(param_obj.doc)
-                label.setToolTip(param_obj.doc)
-                if isinstance(param_obj, param.Number):
-                    value_widget = QtWidgets.QDoubleSpinBox()
-                    value_widget.setMinimum(param_obj.bounds[0])
-                    value_widget.setMaximum(param_obj.bounds[1])
-                    value_widget.setValue(getattr(config, param_name))
-                    value_widget.valueChanged.connect(
-                        functools.partial(self.set_numerical_value, param_name))
-                if isinstance(param_obj, NumberWithUnit):
-                    value_widget = QtWidgets.QDoubleSpinBox()
-                    magnitude = param_obj.magnitude
-                    value_widget.setMinimum(param_obj.bounds[0] / magnitude)
-                    value_widget.setMaximum(param_obj.bounds[1] / magnitude)
-                    value_widget.setValue(getattr(config, param_name) / magnitude)
-                    value_widget.valueChanged.connect(
-                        functools.partial(self.set_numerical_value_with_unit, param_name, magnitude))
-                elif isinstance(param_obj, param.Boolean):
-                    value_widget = QtWidgets.QCheckBox()
-                    value_widget.setChecked(getattr(config, param_name))
-                    value_widget.stateChanged.connect(
-                        functools.partial(self.set_boolean_value, param_name, value_widget))
-                elif isinstance(param_obj, (param.Selector)):
-                    value_widget = QtWidgets.QComboBox()
-                    value_widget.addItems([str(o) for o in param_obj.objects])
-                    current = getattr(config, param_name)
-                    if current in param_obj.objects:
-                        value_widget.setCurrentIndex(param_obj.objects.index(current))
-                    value_widget.currentIndexChanged.connect(
-                        functools.partial(self.set_selector_value, param_name, param_obj.objects))
-                elif isinstance(param_obj, param.String):
-                    value_widget = QtWidgets.QLineEdit()
-                    value_widget.setText(str(getattr(config, param_name)))
-                    value_widget.textChanged.connect(
-                        functools.partial(self.set_string_value, param_name))
-                elif isinstance(param_obj, param.Tuple):         
-                    value_widget = QtWidgets.QLineEdit()          
-                    value_widget.setReadOnly(True)                
-                    value_widget.setEnabled(False)               
-                    value_widget.setText(str(getattr(config, param_name))) 
-                value_widget.setToolTip(param_obj.doc)
-                value_widget.setObjectName(param_name)
-                self.value_widgets[param_name] = value_widget
-                row.addWidget(label, stretch=1)
-                row.addWidget(value_widget)
-                if isinstance(param_obj, NumberWithUnit):
-                    unit_label = QtWidgets.QLabel(param_obj.unit)
-                    row.addWidget(unit_label)
-                rows.addLayout(row)
-            box.setLayout(rows)
-            layout.addWidget(box)
-        self.setLayout(layout)
-
-    def value_changed(self, key, value):
-        """Relay parameter updates coming from the Config object.
-        Numeric parameters are scaled by their unit magnitude; non‑numeric
-        (e.g. Selector / Boolean) are forwarded unchanged.
-        
-        Args:
-            key (str): Parameter name.
-            value (object): Updated value.
-        """
-        if key not in self.value_widgets:
-            return
-
-        param_obj  = self.config.param[key]
-        magnitude  = getattr(param_obj, 'magnitude', 1)
-
-        # Only scale numeric values; leave strings / bools intact
-        if isinstance(value, (int, float)):
-            self.value_changed_signal.emit(key, value / magnitude)
-        else:
-            self.value_changed_signal.emit(key, value)
-
-    @QtCore.pyqtSlot('QString', object)
-    def display_changed_value(self, key, value):
-        """
-        Updates GUI widgets to reflect new parameter values.
-
-        Args:
-            key (str): Parameter name.
-            value (object): New value.
-        """
-        box = self.findChild(QtWidgets.QCheckBox, key)
-        if box is not None:
-            box.blockSignals(True)
-            box.setChecked(bool(value))
-            box.blockSignals(False)
-            return
-        combo = self.findChild(QtWidgets.QComboBox, key)
-        if combo is not None:
-            index = combo.findText(str(value))
-            if index >= 0:
-                combo.blockSignals(True)
-                combo.setCurrentIndex(index)
-                combo.blockSignals(False)
-            return
-        spin = self.findChild((QtWidgets.QDoubleSpinBox, QtWidgets.QSpinBox), key)
-        if spin is not None:
-            spin.blockSignals(True)
-            spin.setValue(value) 
-            spin.blockSignals(False)
-            return                                             # (unchanged)
-
-        line = self.findChild(QtWidgets.QLineEdit, key)        
-        if line is not None:             
-            line.blockSignals(True)                            
-            line.setText(str(value))                           
-            line.blockSignals(False)                           
-
-
-    def set_numerical_value(self, name, value):
-        """
-        Sets a numerical parameter value in the config.
-
-        Args:
-            name (str): Parameter name.
-            value (float): Value to set.
-        """
-        setattr(self.config, name, value)
-
-    def set_numerical_value_with_unit(self, name, magnitude, value):
-        """
-        Sets a numerical parameter value with unit scaling.
-
-        Args:
-            name (str): Parameter name.
-            magnitude (float): Unit scaling factor.
-            value (float): Value to set (pre-scaled).
-        """
-        setattr(self.config, name, value * magnitude)
-
-    def set_boolean_value(self, name, widget):
-        """
-        Sets a boolean parameter value based on widget state.
-
-        Args:
-            name (str): Parameter name.
-            widget (QCheckBox): Checkbox widget.
-        """
-        setattr(self.config, name, widget.isChecked())
-
-    def set_selector_value(self, name, options, index):
-        """
-        Sets a selector parameter value based on selected index.
-
-        Args:
-            name (str): Parameter name.
-            options (list): Available options.
-            index (int): Selected index.
-        """
-        if 0 <= index < len(options):
-            setattr(self.config, name, options[index])
-
-    def set_string_value(self, name, value):
-        """
-        Sets a string parameter value in the config.
-
-        Args:
-            name (str): Parameter name.
-            value (str): Value to set.
-        """
-        setattr(self.config, name, value)
-
-
-    def save_config(self):
-        """
-        Saves the current configuration to a file.
-
-        Raises:
-            Exception: If saving fails.
-        """
-        filename, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save configuration",
-                                                            filter='Configuration files (*.yaml)',
-                                                            options=QtWidgets.QFileDialog.DontUseNativeDialog)
-        if filename:
-            try:
-                self.config.to_file(filename)
-            except Exception as ex:
-                err = f'Could not save configuration to file "{filename}"'
-                logging.getLogger(__name__).exception(err)
-                QtWidgets.QMessageBox.warning(self, 'Saving failed', err + '\n' + str(ex), QtWidgets.QMessageBox.Ok)
-
-    def load_config(self):
-        """
-        Loads configuration values from a file.
-
-        Raises:
-            Exception: If loading fails.
-        """
-        filename, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load configuration",
-                                                            filter='Configuration files (*.yaml)',
-                                                            options=QtWidgets.QFileDialog.DontUseNativeDialog)
-        if filename:
-            try:
-                self.config.from_file(filename)
-            except Exception as ex:
-                err = f'Could not load configuration from file "{filename}"'
-                logging.getLogger(__name__).exception(err)
-                QtWidgets.QMessageBox.warning(self, 'Loading failed', err + '\n' + str(ex), QtWidgets.QMessageBox.Ok)
+ConfigGui = ParamConfig  # Compatibility for pre-extraction imports.

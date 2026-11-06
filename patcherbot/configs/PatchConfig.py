@@ -1,4 +1,4 @@
-﻿from patcherbot.utils.config import Config, NumberWithUnit, Number, Boolean ,Selector
+from .Config import Config, NumberWithUnit, Number, Boolean ,Selector
 import logging
 
 class PatchConfig(Config):
@@ -13,11 +13,45 @@ class PatchConfig(Config):
     max_R_increase = NumberWithUnit(1e6, bounds=(0, 500e6), doc='Increase in resistance over time', unit='MΩ', magnitude=1e6)
     cell_distance = NumberWithUnit(20, bounds=(0, 100), doc='Initial distance above target cell', unit='μm') # 50 for Neurons, 20 for HEK cells
     max_locate_speed = NumberWithUnit(1000, bounds=(0, 10000), doc='Maximum speed for cell locating', unit='μm/s')
+    search_speed = NumberWithUnit(100, bounds=(0, 10000), doc='Microscope Search/Scan speed for Adaptive Approach and Hunt', unit='\u03bcm/s')
+    search_z_radius_um = NumberWithUnit(5, bounds=(0.1, 1000), unit='\u03bcm',
+        doc='Search distance above and below the estimated cell plane in Adaptive Approach and Hunt; Hunt reacquisition uses measured travel plus hunt_search_margin')
+    search_xy_radius_um = NumberWithUnit(25, bounds=(0.1, 1000), unit='\u03bcm',
+        doc='Cell matching radius during Search in Adaptive Approach and Hunt; post-Spear Hunt reacquisition retains its 7 um limit')
+    scan_z_radius_um = NumberWithUnit(5, bounds=(0.1, 1000), unit='\u03bcm',
+        doc='Scan distance above and below the estimated pipette plane in Adaptive Approach and Hunt')
+    scan_confirm_defocus_um = NumberWithUnit(0.5, bounds=(0.01, 100), unit='\u03bcm',
+        doc='Maximum absolute predicted defocus on each settled Adaptive pipette Scan confirmation frame')
+    x1_focus_mode = Selector(default='Anchor', objects=['Anchor', 'Fixed'],
+        doc='X1 focus policy for new Adaptive Approach/Hunt runs: reference-derived or fixed cutoff')
+    x1_focus_score_threshold = Number(0.5, bounds=(0, 1),
+        doc='Minimum X1 focus score in Fixed mode; independent of box confidence and predicted defocus')
+    approach_cell_max_shift = NumberWithUnit(256, bounds=(1, 10000), doc='Maximum cell-centering shift per axis during approach', unit='px')
+    approach_pipette_speed = NumberWithUnit(20, bounds=(1, 10000), doc='Pipette-centering speed during approach', unit='μm/s')
     slice_start_distance = NumberWithUnit(75, bounds=(0, 100), doc='Initial distance above target cell in slice', unit='μm') # 20 um default
-    max_distance = NumberWithUnit(30, bounds=(0, 100), doc='Maximum movement during approach', unit='μm')
+    max_distance = NumberWithUnit(30, bounds=(0, 100), doc='Maximum movement during hunt', unit='μm')
+    hunt_limit_target_radius = Boolean(True, doc='Limit detection matching to the selected target radius')
+    hunt_timeout = NumberWithUnit(200, bounds=(1, 3600), unit='s',
+                                 doc='Overall time allowed for Adaptive Hunt')
+    hunt_target_radius = NumberWithUnit(50, bounds=(1, 1000), unit='μm',
+                                       doc='Maximum detection distance from the expected target when radius limiting is enabled')
+    hunt_contact_distance = NumberWithUnit(5, bounds=(0.1, 100), unit='μm',
+                                          doc='Maximum image-plane tip-to-cell distance for Adaptive contact success')
+    hunt_contact_plane_tolerance_um = NumberWithUnit(2, bounds=(0.1, 100), unit='\u03bcm',
+        doc='Maximum pipette-to-cell Z-plane difference for Adaptive contact confirmation')
+    hunt_resistance_band_percent = NumberWithUnit(8, bounds=(0, 99), unit='%',
+        doc='Band around the resistance-rise threshold for a half-gap contact advance; success still requires the threshold')
+    hunt_search_margin = NumberWithUnit(5, bounds=(0, 100),
+                                       doc='Extra microscope Search travel after preceding Spear descent', unit='\u03bcm')
+    hunt_progress_cycles = Number(4, bounds=(1, 100),
+                                  doc='Complete adaptive cycles between Z progress checks (whole number)')
+    hunt_min_progress_percent = NumberWithUnit(25, bounds=(0, 100), unit='%',
+                                               doc='Minimum pipette-to-cell Z gap reduction per cycle window')
     max_descent_speed = Number(-10,bounds=(-50,50),doc='Maximum descent speed for Neuron Hunting')
     max_clearing_speed = Number(-100,bounds=(-200,200),doc='Maximum speed for clearing Tissue during Neuron Hunting')
     use_centroid = Boolean(True, doc='Use centroid for pipette alignment during approach')
+    cell_shift_fusion = Boolean(True,
+        doc='Combine detector, calibration and template evidence for every Adaptive Approach/Hunt cell SHIFT; disable for template-based centering')
     track_cell = Boolean(False, doc='Track cell position during approach')
     tracking_mode = Selector(default='fast', objects=['fast', 'cellbody', 'hybrid'], doc='Cell tracking strategy during approach')
     track_max_fast_jump_px = Number(80, bounds=(1, 10000), doc='Maximum accepted fast-tracking jump in pixels')
@@ -57,11 +91,20 @@ class PatchConfig(Config):
     lamp = Selector(default= '2', objects = ['1', '2', '3','4','5','6'], doc='default fluorescence cube slot')
     auto_capture_fluo = Boolean(False, doc='Capture fluorescence image on cell selection')
     categories = [
-        ('Approach', ['min_R', 'max_R', 'pressure_near', 'cell_distance','slice_start_distance','max_distance', 'cell_R_increase','max_locate_speed','max_descent_speed','max_clearing_speed','use_centroid','track_cell','tracking_mode','track_max_fast_jump_px']),
+        ('Approach', ['min_R', 'max_R', 'pressure_near', 'cell_distance', 'slice_start_distance',
+                      'max_locate_speed', 'search_speed', 'search_z_radius_um', 'search_xy_radius_um',
+                      'scan_z_radius_um', 'scan_confirm_defocus_um', 'approach_cell_max_shift', 'approach_pipette_speed',
+                      'max_clearing_speed', 'use_centroid', 'cell_shift_fusion', 'track_cell',
+                      'tracking_mode', 'track_max_fast_jump_px']),
+        ('Hunt', ['max_distance', 'max_descent_speed', 'cell_R_increase', 'hunt_search_margin', 'hunt_timeout',
+                  'hunt_progress_cycles', 'hunt_min_progress_percent', 'hunt_limit_target_radius',
+                  'hunt_target_radius', 'hunt_contact_distance', 'hunt_contact_plane_tolerance_um',
+                  'hunt_resistance_band_percent']),
+        ('X1 focus', ['x1_focus_mode', 'x1_focus_score_threshold']),
         ('Sealing', ['pressure_sealing', 'gigaseal_R', 'gigaseal_min_delta_R', 'hold_switch', 'increase_slope_gate', 'constant_slope_gate', 'decrease_slope_gate', 'measurement_speed', 'Vramp_amplitude', 'seal_min_time', 'seal_deadline']),
         ('Break-in', ['zap', 'pressure_ramp_increment', 'pressure_ramp_max','pulse_pressure_break_in','pulse_pressure_duration', 'max_cell_R','max_access_R','min_cell_C']),
         ('AutoPatching', ['cell_type_toggle','cell_type', 'mode','auto_clean_pipette']),
         ('Fluorescence', ['lamp', 'auto_capture_fluo'])  
     ]
 
-    logging.info("PatchConfig initialized successfully.")
+    logging.getLogger().info("PatchConfig initialized successfully.")

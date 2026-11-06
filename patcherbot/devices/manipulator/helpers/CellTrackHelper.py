@@ -20,7 +20,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - allow standalone execution
     import sys
 
-    repo_root = Path(__file__).resolve().parents[3]
+    repo_root = Path(__file__).resolve().parents[4]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
@@ -97,6 +97,148 @@ class CellTrackHelper:
         self._fast_tracker: Optional[PointTracker1] = None
         self._last_tracked_point: Optional[np.ndarray] = None
         self.last_tracking_status: dict[str, object] = {"status": "idle", "method": None}
+        self.last_match_evidence = {"independent": False, "refined": False}
+
+    @staticmethod
+    def template_evidence(stage, observation, phase, expected, *, use_centroid, info):
+        """Refresh phase.cell_template_evidence on a stationary SEARCH frame.
+
+        Read the phase cell template and image-space prompt; record the matched
+        calibration-space reference without selecting or moving a motor.
+        """
+        phase.cell_template_evidence = None
+        image = observation.get('camera_image')
+        if image is None:
+            return
+        try:
+            helper = stage._ensure_cell_track_helper()
+            match = helper.find_centroid(phase.cell[1], image,
+                use_centroid=use_centroid,
+                prompt_point=phase.cell_template_point, expected_point=expected,
+                reference_stage_xy=lambda: np.asarray(observation['deep_learning'].get(
+                    'source_positions', {}).get('stage_xy', observation['stage_positions'][:2]))[:2])
+            point, phase.cell_template_evidence = (None, None) if match is None else match
+            evidence = getattr(helper, 'last_match_evidence', {})
+            info(f'Cell template: evidence={evidence}; xy={point}; '
+                                 'stage fallback is not counted as an independent template match')
+        except Exception as error:
+            info(f'Cell template unavailable: {error}; using calibration and detector evidence')
+
+
+    @staticmethod
+    def cell_shift_options(stage, observation, phase, *, use_centroid, info, warning):
+        """Return device centering options, or False while awaiting fresh evidence.
+
+        Read and update the phase cell reference, template, and recheck evidence.
+        Source-frame image pixels are projected to current-stage image pixels;
+        cell_focus_z retains the calibrated microscope micrometre convention.
+        """
+        detection, image = observation.get('cell_detection'), observation.get('camera_image')
+        options = {}
+        if detection is not None and image is not None:
+            source_xy = np.asarray(observation['deep_learning'].get('source_positions', {}).get(
+                'stage_xy', observation['stage_positions'][:2]))[:2]
+            anchored = getattr(phase, 'mode', None) == 'Adaptive' and hasattr(phase, 'bounded_cell_target')
+            expected = (phase.expected_cell_xy(source_xy) if anchored else
+                        (stage.M @ source_xy + stage.r0)[:2] - phase.cell[0][:2])
+            CellTrackHelper.template_evidence(stage, observation, phase, expected, use_centroid=use_centroid, info=info)
+            template = phase.cell_template_evidence
+            template_xy = None if template is None else (stage.M @ source_xy + stage.r0)[:2] - template
+            recheck = phase.cell_shift_recheck
+            phase.cell_shift_recheck = None
+            frame = observation['deep_learning'].get('source_frame', observation.get('observation_id'))
+            ambiguous = False
+            if template_xy is not None:
+                points = [np.asarray(detection[:2]), expected, template_xy]
+                gaps = [np.linalg.norm(stage.pixels_to_um_relative(points[i] - points[j])[:2])
+                        for i in range(3) for j in range(i)]
+                ambiguous = min(gaps) > stage.focusHelper.TIP_STABILITY_UM
+                if ambiguous and frame is not None and recheck is None:
+                    phase.cell_shift_recheck = (frame, np.asarray(detection[:2]).copy())
+                    info('Cell SHIFT: all three estimates disagree; requesting one fresh settled observation before motion')
+                    return False
+            _, fused = CellTrackHelper.fuse_candidates(stage, [detection], expected, template_xy)
+            if recheck is not None:
+                stable = np.linalg.norm(stage.pixels_to_um_relative(
+                    np.asarray(detection[:2]) - recheck[1])[:2]) <= stage.focusHelper.TIP_STABILITY_UM
+                if frame is None or frame == recheck[0] or observation['deep_learning'].get('stale', False) or not stable:
+                    fused = expected.copy()
+                    warning('Cell SHIFT: recheck lacks fresh stable evidence for the selected cell; retaining calibration estimate')
+            if ambiguous and not anchored:
+                correction = fused - expected
+                distance = np.linalg.norm(stage.pixels_to_um_relative(correction)[:2])
+                if distance > stage.focusHelper.TIP_STABILITY_UM:
+                    fused = expected + correction * (stage.focusHelper.TIP_STABILITY_UM / distance)
+                warning('Cell SHIFT: no agreeing pair; model correction limited to 5 um from calibration estimate')
+            if anchored:
+                fused = phase.bounded_cell_target(fused, source_xy)
+            reference = np.array(phase.cell[0], dtype=float, copy=True)
+            reference[:2] = (stage.M @ source_xy + stage.r0)[:2] - fused
+            reference[2] = phase.cell_focus_z
+            phase.cell = (reference, np.asarray(image).copy(), np.append(source_xy, phase.cell_focus_z))
+            phase.tracked_cell_reference = reference[:2].copy()
+            phase.cell_template_point = fused.copy()
+            current_xy = fused + (stage.M @ (np.asarray(stage.position())[:2] - source_xy))[:2]
+            options['detected_px'] = current_xy
+            info(f'Cell SHIFT consensus: prior_xy={expected}; template_xy={template_xy}; '
+                f'detector_xy={detection[:2]}; detector_confidence={detection[2]}; '
+                f'fused_source_xy={fused}; current_xy={current_xy}; z={reference[2]}; '
+                'weights=confidence and pairwise spatial support, not calibrated probabilities')
+        else:
+            recheck = phase.cell_shift_recheck
+            phase.cell_shift_recheck = None
+            if getattr(phase, 'mode', None) == 'Adaptive' and hasattr(phase, 'expected_cell_xy'):
+                options['detected_px'] = phase.expected_cell_xy(np.asarray(stage.position())[:2])
+                warning('Cell SHIFT: missing detector or source image; retaining original selected anchor')
+            elif recheck is not None:
+                options['detected_px'] = (stage.M @ np.asarray(stage.position())[:2] + stage.r0)[:2] - phase.cell[0][:2]
+                warning('Cell SHIFT: recheck missing detector or source image; retaining calibration estimate')
+            else:
+                info('Cell SHIFT consensus unavailable: missing detector or source image; using existing template centering')
+
+        return options
+
+
+    @staticmethod
+    def fuse_candidates(stage, candidates, expected_xy, template_xy=None, previous_xy=None):
+        """Select a detected soma and combine spatially supported XY estimates.
+
+        Reliability weights are heuristics, not calibrated probabilities. The
+        calibrated stage supplies image geometry and the shared stability scale.
+        """
+        scale_um = stage.focusHelper.TIP_STABILITY_UM
+        def support(point, reference):
+            try:
+                offset = np.subtract(np.asarray(point, dtype=float).reshape(-1)[:2],
+                                     np.asarray(reference, dtype=float).reshape(-1)[:2])
+                distance = np.linalg.norm(stage.pixels_to_um_relative(np.r_[offset, 0.])[:2])
+                return 1.0 / (1.0 + (distance / scale_um) ** 2) if np.isfinite(distance) else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
+        references = [(expected_xy, 0.35)]
+        if template_xy is not None:
+            references.append((template_xy, 1.0))
+
+        def rank(candidate):
+            xy = np.asarray(candidate[:2])
+            evidence = sum(weight * support(xy, point) for point, weight in references)
+            if previous_xy is not None:
+                evidence += 0.5 * support(xy, previous_xy)
+            return float(candidate[2]) * evidence
+
+        selected = max(candidates, key=rank, default=None)
+        if selected is None:
+            return None, None
+        xy = np.asarray(selected[:2], dtype=float)
+        confidence = max(float(selected[2]), 1e-6)
+        points = [xy] + [np.asarray(point, dtype=float) for point, _ in references]
+        reliability = [confidence] + [weight for _, weight in references]
+        # A confident source must still be supported by a different source.
+        weights = [quality * sum(support(point, other)
+                                 for j, other in enumerate(points) if j != i)
+                   for i, (point, quality) in enumerate(zip(points, reliability))]
+        return selected, np.average(points, axis=0, weights=weights)
 
     @classmethod
     def _matcher_key(cls, matcher_kwargs: dict[str, object]) -> Tuple[Tuple[str, str], ...]:
@@ -300,11 +442,12 @@ class CellTrackHelper:
         *,
         prompt_point: Optional[Tuple[float, float]] = None,
         expected_point: Optional[Tuple[float, float]] = None,
+        reference_stage_xy=None,
         load_conf: Optional[MatcherConfig] = None,
         offsets: Optional[Sequence[Tuple[float, float]]] = None,
         max_refine_distance: float = 120.0,
         **preprocess: object,
-    ) -> Optional[np.ndarray]:
+    ) -> Optional[np.ndarray | Tuple[np.ndarray, Optional[np.ndarray]]]:
         """
         Return the estimated cell centroid (in pixels) for *image*.
 
@@ -319,6 +462,8 @@ class CellTrackHelper:
             expected_point: Optional prediction (x, y) of the cell position in the
                 current frame, typically derived from stage bookkeeping. Used to
                 gate LightGlue outliers and as an extra seed for refinement.
+            reference_stage_xy: When supplied, return (point, independent reference)
+                using this lazy sampled-position reader; unsuccessful matches stay None.
             load_conf: Configuration forwarded to ``PatchMatcher``.
             offsets: Extra seed offsets (px) for the refinement segmentation step.
             max_refine_distance: Reject segmentation results that stray further than
@@ -328,6 +473,7 @@ class CellTrackHelper:
         if not self.use_ai_features:
             raise NotImplementedError("AI features disabled; LightGlue/SAM2 matching unavailable.")
         tmpl_np = self._ensure_numpy(reference_image)
+        self.last_match_evidence = {"independent": False, "refined": False}
         curr_np = self._ensure_numpy(image)
         if tmpl_np is None or curr_np is None:
             logging.error("CellTrackHelper: expected numpy arrays for matching.")
@@ -415,6 +561,7 @@ class CellTrackHelper:
                 return None
             coarse_point = np.asarray(target_point, dtype=np.float32) + ref_offset
         coarse_point = self._clamp_point(coarse_point, curr_width, curr_height)
+        independent_match = True
 
         offsets_to_use: Iterable[Tuple[float, float]] = (
             offsets if offsets is not None else self._DEFAULT_SEGMENTATION_OFFSETS
@@ -429,6 +576,7 @@ class CellTrackHelper:
                     delta_expected,
                 )
                 coarse_point = expected.copy()
+                independent_match = False
             else:
                 offset_vec = expected - coarse_point
                 if np.any(np.abs(offset_vec) > 1e-3):
@@ -447,7 +595,14 @@ class CellTrackHelper:
             final_point = refined if refined is not None else coarse_point
         else:
             final_point = coarse_point
-        return final_point.astype(np.float32)
+        self.last_match_evidence = {"independent": independent_match,
+                                   "refined": bool(use_centroid and refined is not None)}
+        point = final_point.astype(np.float32)
+        reference = None
+        if reference_stage_xy is not None and independent_match:
+            reference = (
+                self.stage.M @ reference_stage_xy() + self.stage.r0)[:2] - np.asarray(point[:2])
+        return point if reference_stage_xy is None else (point, reference)
 
     # ------------------------------------------------------------------ #
     def _ensure_matcher(self) -> PatchMatcher:
@@ -502,21 +657,7 @@ class CellTrackHelper:
         *,
         max_refine_distance: float,
     ) -> Optional[np.ndarray]:
-        """
-        Try segmentation with jittered seeds and keep the closest valid centroid.
-
-        Args:
-            image: Current image array.
-            coarse_point: Initial centroid estimate from LightGlue.
-            offsets: Sequence of (dx, dy) offsets applied to the coarse point as seeds.
-            max_refine_distance: Maximum allowed distance from coarse_point for valid refinement.
-
-        Returns:
-            Optional[np.ndarray]: Refined centroid if successful, otherwise None.
-
-        Raises:
-            NotImplementedError: If segmentation is unavailable.
-        """
+        """Return the closest valid centroid around the coarse prediction."""
         try:
             self._prime_segmentor(image)
         except NotImplementedError:
@@ -594,16 +735,7 @@ class CellTrackHelper:
         segmentor.set_image()
 
     def _segment_from_seed(self, seed_point: np.ndarray) -> Optional[np.ndarray]:
-        """
-        Run SAM2 with a single positive seed and return the centroid.
-        
-        Args:
-            seed_point: (x, y) seed location for segmentation.
-
-        Returns:
-            Optional[np.ndarray]: Centroid of the segmented region if successful, otherwise None.
-        """
-        segmentor = self._ensure_segmentor()
+        """Run SAM2 once and return its centroid."""
         point = np.asarray(seed_point, dtype=np.float32)
         if point.shape != (2,):
             point = point.reshape(2)

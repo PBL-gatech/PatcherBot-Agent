@@ -16,15 +16,15 @@
     "stage_controller": {
       "class": "patcherbot.devices.manipulator.fakemanipulator.FakeManipulator",
       "params": {
-        "max": [
-          -230000,
-          60000,
-          290000
-        ],
         "min": [
           -240000,
           50000,
           280000
+        ],
+        "max": [
+          -230000,
+          60000,
+          290000
         ],
         "x": [
           -235000,
@@ -63,21 +63,17 @@
       {
         "class": "patcherbot.devices.manipulator.fakemanipulator.FakeManipulator",
         "params": {
-          "max": [
-            4000,
-            20000,
-            20000
-          ],
           "min": [
             0,
             0,
             0
           ],
-          "x": [
-            200,
-            300,
-            400
-          ]
+          "max": [
+            4000,
+            20000,
+            20000
+          ],
+          "x": [560, 320, 100]
         }
       },
       {
@@ -93,11 +89,7 @@
             0,
             0
           ],
-          "x": [
-            500,
-            600,
-            700
-          ]
+          "x": [260, 320, 100]
         }
       },
       {
@@ -113,11 +105,7 @@
             0,
             0
           ],
-          "x": [
-            400,
-            300,
-            200
-          ]
+          "x": [260, 500, 100]
         }
       }
     ],
@@ -138,61 +126,21 @@
     "pressure": [
       {
         "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
-        "params": {
-          "readerSerial": {
-            "baudrate": 9600,
-            "boot_delay": 2.0,
-            "port": "COM4",
-            "timeout": 0.0
-          },
-          "sensor_channel": 0,
-          "sensor_offset": 516.72,
-          "sensor_scale": 0.3923,
-          "serial_cmd_timeout": 1.0,
-          "sensor_pin": "A0"
-        }
+        "params": {}
       },
       {
         "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
-        "params": {
-          "readerSerial": {
-            "baudrate": 9600,
-            "boot_delay": 2.0,
-            "port": "COM4",
-            "timeout": 0.0
-          },
-          "sensor_channel": 1,
-          "sensor_offset": 516.72,
-          "sensor_scale": 0.3923,
-          "serial_cmd_timeout": 1.0,
-          "sensor_pin": "A1"
-        }
+        "params": {}
       },
       {
         "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
         "params": {}
       }
     ],
-    "daq": [
-      {
-        "class": "patcherbot.devices.amplifier.DAQ.FakeDAQ",
-        "params": {
-          "pressureController": "$ref:pressure[0]"
-        }
-      },
-      {
-        "class": "patcherbot.devices.amplifier.DAQ.FakeDAQ",
-        "params": {
-          "pressureController": "$ref:pressure[1]"
-        }
-      },
-      {
-        "class": "patcherbot.devices.amplifier.DAQ.FakeDAQ",
-        "params": {
-          "pressureController": "$ref:pressure[2]"
-        }
-      }
-    ],
+    "daq": {
+      "class": "patcherbot.devices.amplifier.DAQ.FakeDAQ",
+      "params": {}
+    },
     "amplifier": [
       {
         "class": "patcherbot.devices.amplifier.amplifier.FakeAmplifier",

@@ -63,6 +63,10 @@ class GraphInterface(TaskInterface):
         """
         self.execute(self.pressure.set_pressure, argument=pressure)
 
+    def pressure_is_simulated(self):
+        """True when this pipette's pressure controller is a stand-in with no real pressure line."""
+        return bool(getattr(self.pressure, "simulated", False))
+
     @command(category='Pressure',
               description='get pressure setpoint')
     def get_pressure(self):
@@ -100,17 +104,10 @@ class GraphInterface(TaskInterface):
         
     @command(category='DAQ',
                 description='get last Data from DAQ')
-    def get_last_data(self):
-        """
-        Retrieve the most recent data acquisition result.
-
-        Returns:
-            object: Latest DAQ data or None if unavailable.
-        """
-        if self.daq.get_last_acquisition() is not None:
-            return self.daq.get_last_acquisition()
-        else:
-            return None
+    def get_last_data(self, pipette_key=None):
+        # With a PipetteDAQView this is that pipette's packet; with the DAQ
+        # itself it defaults to the first pipette.
+        return self.daq.get_last_acquisition(pipette_key)
 
     @command(category='DAQ',
                 description='compute noise metrics from DAQ response')
@@ -210,6 +207,15 @@ class GraphInterface(TaskInterface):
               description='get cached laser power percent')
     def get_laser_power(self):
         return self._laser_power
+
+    def adopt_laser_state(self, other):
+        """Take over another interface's cached laser settings.
+
+        The laser is shared by every pipette, so when the GUI switches to
+        another pipette's interface the cached power/wavelength must follow.
+        """
+        self._laser_power = other._laser_power
+        self._last_laser_wavelength = other._last_laser_wavelength
 
     @command(category='Laser',
               description='set laser power percent',

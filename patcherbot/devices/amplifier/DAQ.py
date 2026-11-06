@@ -1,9 +1,15 @@
+import collections
+import contextlib
+import csv
+import functools
+import logging
 import threading
 import time
+from dataclasses import dataclass
+from pathlib import Path
+
 import numpy as np
-import pandas as pd
 import scipy.optimize
-import scipy.signal as signal
 
 # Import your hardware libraries as needed
 import nidaqmx
@@ -11,15 +17,145 @@ import nidaqmx.constants
 import serial
 
 from patcherbot.controller.base import TaskController
-from patcherbot.devices.pressurecontroller.BasePressureController import PressureController
+from patcherbot.utils.pipette_keys import pipette_key_for
 
-__all__ = ['NiDAQ', 'ArduinoDAQ', 'FakeDAQ']
+__all__ = ['NiDAQ', 'ArduinoDAQ', 'FakeDAQ', 'PipetteChannels', 'PipetteDAQView',
+           'build_channel_map', 'enumerated_channels']
 
-import threading
-import numpy as np
-import scipy.optimize
-import collections
-import logging
+
+# ========================================================
+#  Channel model
+# ========================================================
+@dataclass(frozen=True)
+class PipetteChannels:
+    """Channel names used by one pipette.
+
+    read: analog input carrying the amplifier's command monitor
+    resp: analog input carrying the amplifier's response
+    cmd:  analog output that drives the amplifier's command input
+    """
+    read: str
+    resp: str
+    cmd: str
+
+    @classmethod
+    def from_spec(cls, spec):
+        if isinstance(spec, cls):
+            return spec
+        if not isinstance(spec, dict):
+            raise TypeError(f"Channel spec must be a mapping with read/resp/cmd, got {spec!r}")
+        missing = {"read", "resp", "cmd"} - set(spec)
+        if missing:
+            raise ValueError(f"Channel spec {spec!r} is missing {sorted(missing)}")
+        return cls(read=str(spec["read"]), resp=str(spec["resp"]), cmd=str(spec["cmd"]))
+
+
+def build_channel_map(pipette_keys=None, channels=None, default_channels=None):
+    """Return an ordered ``{pipette_key: PipetteChannels}`` mapping.
+
+    pipette_keys: pipette names in rig order (defaults to ``["pipette_0"]``).
+    channels: optional list of ``{"read", "resp", "cmd"}`` specs, one per pipette.
+    default_channels: ``f(index) -> PipetteChannels`` used when ``channels`` is None.
+    """
+    keys = [str(key) for key in pipette_keys] if pipette_keys else [pipette_key_for(0)]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"Duplicate pipette keys: {keys}")
+    if channels is not None:
+        specs = list(channels)
+        if len(specs) < len(keys):
+            raise ValueError(
+                f"{len(keys)} pipettes selected but only {len(specs)} channel sets configured"
+            )
+        specs = [PipetteChannels.from_spec(spec) for spec in specs[:len(keys)]]
+    elif default_channels is not None:
+        specs = [default_channels(index) for index in range(len(keys))]
+    else:
+        raise ValueError("Either channels or default_channels must be provided")
+
+    channel_map = collections.OrderedDict(zip(keys, specs))
+    names = [name for spec in specs for name in (spec.read, spec.resp, spec.cmd)]
+    duplicates = sorted(name for name, count in collections.Counter(names).items() if count > 1)
+    if duplicates:
+        raise ValueError(f"Channels assigned to more than one role/pipette: {duplicates}")
+    return channel_map
+
+
+def enumerated_channels(index):
+    """Default channel names for pipette ``index``: ai{2i} (read), ai{2i+1} (resp), ao{i} (cmd)."""
+    return PipetteChannels(f"ai{2 * index}", f"ai{2 * index + 1}", f"ao{index}")
+
+
+# State the DAQ keeps separately for each pipette. Reading or writing one of
+# these attributes on a DAQ goes to the "active" pipette (see DAQ.for_pipette),
+# so protocol code written for one pipette works unchanged for each pipette.
+_PER_PIPETTE_FIELDS = {
+    "cellMode": False,
+    "totalResistance": None,
+    "latestAccessResistance": None,
+    "latestMembraneResistance": None,
+    "latestMembraneCapacitance": None,
+    "holding_current": None,
+    "holding_voltage": None,
+    "pulses": None,
+    "pulseRange": None,
+    "current_protocol_data": None,
+    "voltage_protocol_data": None,
+    "voltage_command_data": None,
+    "voltage_membrane_test": None,
+    "voltageTotalResistance": None,
+    "voltageMembraneResistance": None,
+    "voltageAccessResistance": None,
+    "voltageMembraneCapacitance": None,
+    "vclamp_steps": None,
+    "vclamp_hold_value": None,
+    "leak_subtraction_data": None,
+    "leak_subtraction_meta": None,
+    "holding_protocol_data": None,
+    "optogenetic_protocol_data": None,
+    "optogenetic_stim_data": None,
+    "optogenetic_protocol_type": None,
+    "optogenetic_pulses": None,
+    "optogenetic_pulseRange": None,
+    "optogenetic_protocol_queue": collections.deque,  # factory: one queue per pipette
+}
+
+
+def _new_pipette_state():
+    return {
+        name: (default() if callable(default) else default)
+        for name, default in _PER_PIPETTE_FIELDS.items()
+    }
+
+
+def multi_pipette_protocol(method):
+    """Protocol that acquires every requested pipette in the same reads.
+
+    The decorated method is written as ``method(self, keys, **kwargs)`` and
+    returns ``{pipette_key: result}``. Callers pass ``pipettes=[...]``
+    (default: the active pipette only). Protocols use the shared hardware one
+    at a time.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, pipettes=None, **kwargs):
+        keys = self._resolve_pipettes(pipettes)
+        with self._protocol_lock:
+            return method(self, keys, *args, **kwargs)
+    return wrapper
+
+
+class _PerPipetteAttribute:
+    """Descriptor that stores a DAQ attribute per pipette."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        return obj._pipette_state()[self.name]
+
+    def __set__(self, obj, value):
+        obj._pipette_state()[self.name] = value
 
 
 class DAQAcquisitionThread(threading.Thread):
@@ -35,10 +171,9 @@ class DAQAcquisitionThread(threading.Thread):
       dutyCycle: Duty cycle for the square wave (between 0 and 1)
       amplitude: Amplitude of the square wave (in DAQ output units)
       recordingTime: Duration of each acquisition (seconds)
-      callback: Optional function to call with the acquired data.
-                The callback receives:
-                  totalResistance, accessResistance, membraneResistance,
-                  membraneCapacitance, respData, readData.
+      callback: Optional function called once per pipette per cycle with:
+                  pipette_key, totalResistance, accessResistance,
+                  membraneResistance, membraneCapacitance, respData, readData.
       interval: Time (seconds) to wait between acquisitions (default is recordingTime).
     """
     def __init__(self, daq, wave_freq=40, samplesPerSec=100000, dutyCycle=0.5,
@@ -84,66 +219,78 @@ class DAQAcquisitionThread(threading.Thread):
         self._fail_streak = 0            # counts consecutive bad fits
         self._fail_limit  = 3            # restart threshold
 
+        # REVIEW(pause): _idle_evt is clear only while this thread may touch
+        # the hardware (one square-wave cycle). DAQ._park_live_thread waits
+        # for it, so protocols never close/rebuild tasks mid-read.
+        self._idle_evt.set()
         while self.running:
             # ---------- wait until resumed ---------------------------------
             self._pause_evt.wait()
             if not self.running:
                 break
+            self._idle_evt.clear()
+            if not self._pause_evt.is_set():
+                # REVIEW(pause): a pause arrived between wait() and clear();
+                # step back without touching the hardware.
+                self._idle_evt.set()
+                continue
 
             cycle_start = time.perf_counter()
 
             try:
-                # ---------- one square-wave cycle --------------------------
-                data = self.daq.getDataFromSquareWave(
+                # ---------- one square-wave cycle, all pipettes at once ----
+                results = self.daq.getDataFromSquareWave(
                     self.wave_freq, self.samplesPerSec,
                     self.dutyCycle, self.amplitude,
-                    self.recordingTime
+                    self.recordingTime,
+                    pipettes=self.daq.pipette_keys,
                 )
-                if not data:                 # empty FIFO read → retry
+                if not results:              # empty FIFO read → retry
                     continue
 
-                (t_r, respData), (_, readData), totalR, memR, accR, memC = data
-                fit_ok = (totalR is not None)
+                packets = {}
+                any_fit_ok = False
+                for pipette_key, data in results.items():
+                    (t_r, respData), (_, readData), totalR, memR, accR, memC = data
+                    if totalR is None:
+                        totalR = accR = memR = memC = np.nan   # GUI-safe NaNs
+                    else:
+                        any_fit_ok = True
 
-                # ---------- handle failed fit ------------------------------
-                if not fit_ok:
+                    packets[pipette_key] = {
+                        "timeData":            t_r,
+                        "respData":            respData,
+                        "readData":            readData,
+                        "totalResistance":     totalR,
+                        "membraneResistance":  memR,
+                        "accessResistance":    accR,
+                        "membraneCapacitance": memC
+                    }
+
+                    # update live attributes even if NaN
+                    state = self.daq._pipette_state(pipette_key)
+                    state["totalResistance"]           = totalR
+                    state["latestMembraneResistance"]  = memR
+                    state["latestAccessResistance"]    = accR
+                    state["latestMembraneCapacitance"] = memC
+
+                    if self.callback:
+                        self.callback(pipette_key, totalR, accR, memR, memC,
+                                      respData, readData)
+
+                self._last_data_queue.append(packets)
+
+                # ---------- restart after repeated failed fits -------------
+                # Only when every pipette failed: one empty pipette (no cell,
+                # no amplifier connected) must not keep resetting the others.
+                if any_fit_ok:
+                    self._fail_streak = 0
+                else:
                     self._fail_streak += 1
-                    totalR = accR = memR = memC = np.nan   # GUI-safe NaNs
-
                     if self._fail_streak >= self._fail_limit:
                         with self.daq._deviceLock:
                             self.daq._restartAcquisition()
                         self._fail_streak = 0
-                else:
-                    self._fail_streak = 0     # reset on success
-
-                # ---------- enqueue for GUI / callback ---------------------
-                self._acquisition_id += 1
-                acquisition_timestamp = time.time()
-                packet = {
-                    "acquisition_id": self._acquisition_id,
-                    "timestamp": acquisition_timestamp,
-
-                    "timeData": t_r,
-                    "respData": respData,
-                    "readData": readData,
-
-                    "totalResistance": totalR,
-                    "membraneResistance": memR,
-                    "accessResistance": accR,
-                    "membraneCapacitance": memC,
-                }
-                self._last_data_queue.append(packet)
-
-                # update live attributes even if NaN
-                self.daq.totalResistance           = totalR
-                self.daq.latestMembraneResistance  = memR
-                self.daq.latestAccessResistance    = accR
-                self.daq.latestMembraneCapacitance = memC
-
-                if self.callback:
-                    self.callback(totalR, accR, memR, memC,
-                                respData, readData)
 
             except nidaqmx.errors.DaqError as e:
                 # common FIFO/buffer overruns
@@ -156,19 +303,23 @@ class DAQAcquisitionThread(threading.Thread):
             except Exception as e:
                 logging.warning(f"Error in DAQAcquisitionThread: {e}")
 
+            finally:
+                self._idle_evt.set()        # REVIEW(pause): hardware released
+
             # ---------- honour requested interval --------------------------
             elapsed       = time.perf_counter() - cycle_start
             time.sleep(max(0.0, self.interval - elapsed))
 
-    def get_last_data(self):
-        """
-        Return the most recent measurement or None if not available.
-        
-        returns:
-            dict | None: Latest data packet containing time series and computed
-            electrical properties, or None if no data is available.
-        """
-        return dict(self._last_data_queue[-1]) if self._last_data_queue else None
+    def get_last_data(self, pipette_key=None):
+        """Return the most recent packet for one pipette, or ``{pipette_key: packet}``
+        for every pipette when ``pipette_key`` is None. Returns None if no data yet."""
+        if not self._last_data_queue:
+            return None
+        packets = self._last_data_queue[-1]
+        if pipette_key is None:
+            return {key: dict(packet) for key, packet in packets.items()}
+        packet = packets.get(pipette_key)
+        return dict(packet) if packet is not None else None
 
     def stop(self):
         """Stop the acquisition thread."""
@@ -186,47 +337,134 @@ class DAQ(TaskController):
     V_CLAMP_VOLT_PER_VOLT = None
     V_CLAMP_VOLT_PER_AMP = None
 
-    def __init__(self):
+    def __init__(self, channel_map=None):
         """
-        Initialize the DAQ base class and internal state.
-
-        Sets up protocol storage, acquisition state variables, synchronization
-        primitives, and measurement tracking fields.
+        channel_map: ordered ``{pipette_key: PipetteChannels}`` from
+        build_channel_map (which validates it). One DAQ serves every pipette
+        on the rig; defaults to a single pipette on ai0/ai1/ao0.
         """
         super().__init__()
-        self.pulses = None
-        self.pulseRange = None
-        self.latest_protocol_data = None
-        self.current_protocol_data = None
-        self.voltage_protocol_data = None
-        self.voltage_membrane_test = None
-        self.vclamp_steps = None
-        self.vclamp_hold_value = None
-        self.leak_subtraction_data = None
-        self.leak_subtraction_meta = None
-        self.holding_protocol_data = None
-        self.optogenetic_protocol_data = None
-        self.optogenetic_stim_data = None
-        self.optogenetic_protocol_type = None
-        self.optogenetic_pulses = None
-        self.optogenetic_pulseRange = None
-        self.optogenetic_protocol_queue = collections.deque()
+        # Per-pipette state must exist before any per-pipette attribute is
+        # touched (see _PER_PIPETTE_FIELDS). cellMode, resistances, protocol
+        # results etc. all live here, one dict per pipette.
+        self._pipette_states = {}
+        self._active = threading.local()
+        if channel_map is None:
+            channel_map = build_channel_map(default_channels=enumerated_channels)
+        self.channel_map = collections.OrderedDict(channel_map)
+        for key in self.channel_map:
+            self._pipette_state(key)
+
         self._optogenetic_queue_lock = threading.Lock()
         self._deviceLock = threading.Lock()
-        self.isRunningProtocol = False
-        self.totalResistance = None
-        self.latestAccessResistance = None
-        self.latestMembraneResistance = None
-        self.latestMembraneCapacitance = None
-        self.equalizer = False
-        self.holding_current = None
-        self.holding_voltage = None
-        # False is for BATH mode, True for CELL mode
-        self.cellMode = False
+        # Protocols use the shared hardware one at a time.
+        self._protocol_lock = threading.RLock()
         self._pause_evt = threading.Event(); self._pause_evt.set()   # allow run
         self._idle_evt  = threading.Event(); self._idle_evt.set()    # initially idle
         self.sweep_clip = None
 
+    # --------------------------
+    # Channels and pipettes
+    # --------------------------
+    @property
+    def pipette_keys(self):
+        return list(self.channel_map)
+
+    @property
+    def primary_pipette_key(self):
+        return next(iter(self.channel_map))
+
+    @property
+    def active_pipette_key(self):
+        """Pipette that per-pipette attributes refer to in the calling thread."""
+        return getattr(self._active, "pipette_key", None) or self.primary_pipette_key
+
+    @property
+    def ai_channels(self):
+        """Every analog input name, in acquisition order (read, resp per pipette)."""
+        return [name for spec in self.channel_map.values() for name in (spec.read, spec.resp)]
+
+    @property
+    def ao_channels(self):
+        """Every analog output name, one command channel per pipette."""
+        return [spec.cmd for spec in self.channel_map.values()]
+
+    def channels_for(self, pipette_key=None):
+        """Return the PipetteChannels of one pipette (default: the active one)."""
+        key = self.active_pipette_key if pipette_key is None else pipette_key
+        try:
+            return self.channel_map[key]
+        except KeyError:
+            raise KeyError(f"No DAQ channels configured for pipette {key!r}; "
+                           f"known pipettes: {self.pipette_keys}") from None
+
+    @contextlib.contextmanager
+    def for_pipette(self, pipette_key):
+        """Make ``pipette_key`` the active pipette for this thread.
+
+        Per-pipette attributes (cellMode, totalResistance, protocol results…)
+        read and write that pipette's state inside the block.
+        """
+        self.channels_for(pipette_key)              # validate
+        previous = getattr(self._active, "pipette_key", None)
+        self._active.pipette_key = pipette_key
+        try:
+            yield pipette_key
+        finally:
+            self._active.pipette_key = previous
+
+    def _pipette_state(self, pipette_key=None):
+        key = self.active_pipette_key if pipette_key is None else pipette_key
+        state = self._pipette_states.get(key)
+        if state is None:
+            state = self._pipette_states.setdefault(key, _new_pipette_state())
+        return state
+
+    def _resolve_channels(self, channels=None):
+        """Normalize a ``channels`` argument to a list of AI channel names.
+
+        None means every configured AI channel.
+        """
+        available = self.ai_channels
+        if channels is None:
+            return available
+        names = [channels] if isinstance(channels, str) else list(channels)
+        unknown = [name for name in names if name not in available]
+        if unknown:
+            raise ValueError(f"Unknown analog input channel(s) {unknown}; configured: {available}")
+        return names
+
+    def _resolve_pipettes(self, pipettes=None):
+        """Normalize a ``pipettes`` argument to a validated list of pipette keys
+        (duplicates dropped, order kept). None means the active pipette only."""
+        if pipettes is None:
+            return [self.active_pipette_key]
+        keys = [pipettes] if isinstance(pipettes, str) else list(dict.fromkeys(pipettes))
+        for key in keys:
+            self.channels_for(key)
+        return keys
+
+    @staticmethod
+    def _rows_to_channel_dict(raw, channel_names):
+        """Turn a (channels x samples) block, rows in task order, into a keyed dict."""
+        rows = np.asarray(raw, dtype=float)
+        if rows.ndim == 1:
+            rows = rows.reshape(1, -1)
+        if rows.shape[0] != len(channel_names):
+            raise ValueError(f"Got {rows.shape[0]} rows of data for {len(channel_names)} channels")
+        return {name: rows[index].copy() for index, name in enumerate(channel_names)}
+
+    def _read_pipettes(self, keys, samplesPerSec, recordingTime):
+        """ONE read covering every listed pipette -> ``{key: (read, resp)}``.
+
+        All pipettes come from the same acquisition (one hardware task
+        holding all their channels), so they share one sample clock.
+        """
+        specs = [self.channels_for(key) for key in keys]
+        data = self._readAnalogInput(
+            samplesPerSec, recordingTime,
+            channels=[name for spec in specs for name in (spec.read, spec.resp)])
+        return {key: (data[spec.read], data[spec.resp]) for key, spec in zip(keys, specs)}
 
     def setCellMode(self, mode: bool) -> None:
         """
@@ -236,7 +474,7 @@ class DAQ(TaskController):
             mode: True for cell mode, False for bath mode.
         """
         self.cellMode = mode
-        self.info(f"Setting cell mode to {mode}")
+        self.info(f"Setting cell mode to {mode} ({self.active_pipette_key})")
 
     def getCellMode(self) -> bool:
         """
@@ -311,20 +549,24 @@ class DAQ(TaskController):
             )
             self._daq_acq_thread.start()
 
-    def get_last_acquisition(self):
+    def get_last_acquisition(self, pipette_key=None):
         """
-        Retrieve the most recent measurement from the acquisition thread.
-        Returns a dictionary with keys:
+        Retrieve the most recent live test-pulse packet for one pipette
+        (default: the active pipette). The packet has keys:
           "timeData", "respData", "readData", "totalResistance",
           "membraneResistance", "accessResistance", "membraneCapacitance"
-        or None if no data is available.
-
-        Returns:
-            Optional[dict]: Dictionary containing measurement data, or None if unavailable.
+        Returns None if no data is available yet.
         """
-        if hasattr(self, "_daq_acq_thread") and self._daq_acq_thread:
-            return self._daq_acq_thread.get_last_data()
-        return None
+        thread = getattr(self, "_daq_acq_thread", None)
+        if not thread:
+            return None
+        key = self.active_pipette_key if pipette_key is None else pipette_key
+        return thread.get_last_data(key)
+
+    def get_last_acquisition_all(self):
+        """Return ``{pipette_key: packet}`` from the latest live cycle (or None)."""
+        thread = getattr(self, "_daq_acq_thread", None)
+        return thread.get_last_data() if thread else None
 
     def compute_noise_metrics(self, timeData=None, respData=None,
                               window_start=0.004, window_end=0.010,
@@ -420,6 +662,20 @@ class DAQ(TaskController):
             self._daq_acq_thread.join()
             self._daq_acq_thread = None
             
+    def _park_live_thread(self, timeout: float = 2.0):
+        """Stop the live test pulse thread between cycles, leaving the tasks running.
+
+        REVIEW(pause): blocks until the thread has finished any cycle in
+        progress (see DAQAcquisitionThread.run). Undo with ``_pause_evt.set()``.
+        Returns False if the thread was already parked.
+        """
+        if not self._pause_evt.is_set():
+            return False
+        self._pause_evt.clear()                     # ask thread to park
+        if not self._idle_evt.wait(timeout):
+            raise TimeoutError("DAQ thread failed to become idle")
+        return True
+
     def pause_acquisition(self, timeout: float = 2.0):
         """
         Block until the acquisition thread is parked **and** both DAQmx tasks
@@ -431,11 +687,7 @@ class DAQ(TaskController):
         Raises:
             TimeoutError: If the acquisition thread does not become idle in time.
         """
-        if self._pause_evt.is_set():
-            self._pause_evt.clear()                 # ask thread to park
-            if not self._idle_evt.wait(timeout):
-                raise TimeoutError("DAQ thread failed to become idle")
-
+        if self._park_live_thread(timeout):
             # --- stop the streaming tasks ---------------------------------
             try:
                 if hasattr(self, "ai_task"): self.ai_task.stop()
@@ -452,29 +704,29 @@ class DAQ(TaskController):
             self._restartAcquisition()              # subclass implementation
             self._pause_evt.set()                   # let the thread continue
     
-    def getDataFromSquareWave(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
+    def getDataFromSquareWave(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime,
+                              pipettes=None):
         """
-        Single-cycle acquisition: fire the pre-made AO buffer, read back AI,
-        then process into (time/resp, time/read, totalR, memR, accR, memC).
-        
-        Args:
-            wave_freq: Frequency of the square wave in Hz.
-            samplesPerSec: Sampling rate in samples per second.
-            dutyCycle: Duty cycle of the square wave (0 to 1).
-            amplitude: Output amplitude of the square wave.
-            recordingTime: Duration of the acquisition in seconds.
+        Single-cycle acquisition for several pipettes at once: fire the AO
+        buffer, do ONE read of every requested pipette's AI channels, then
+        process each pipette.
 
-        Returns:
-            tuple: Processed data including time/response arrays and computed
-            resistance and capacitance values.
+        Returns ``{pipette_key: (time/resp, time/read, totalR, memR, accR, memC)}``.
+        ``pipettes`` defaults to the active pipette only.
         """
+        keys = self._resolve_pipettes(pipettes)
         with self._deviceLock:
-            # Device-specific wrappers (implemented in NiDAQ)
+            # Device-specific wrappers (implemented in subclasses)
             self._sendSquareWave(wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime)
-            raw = self._readAnalogInput(samplesPerSec, recordingTime)
+            traces = self._read_pipettes(keys, samplesPerSec, recordingTime)
 
-        # Process raw 2×N array -> six-tuple
-        return self._squareWaveProcessor(raw, samplesPerSec, amplitude,sweep_clip=None)
+        results = {}
+        for key, (read, resp) in traces.items():
+            # cellMode and conversions are per pipette
+            with self.for_pipette(key):
+                results[key] = self._squareWaveProcessor(
+                    np.vstack([read, resp]), samplesPerSec, amplitude, sweep_clip=None)
+        return results
       
     # --------------------------
     # ABSTRACT (DEVICE-SPECIFIC)
@@ -493,10 +745,13 @@ class DAQ(TaskController):
         """
         raise NotImplementedError("Subclasses must implement _restartAcquisition()")
 
-    def _readAnalogInput(self, samplesPerSec, recordingTime):
+    def _readAnalogInput(self, samplesPerSec, recordingTime, channels=None):
         """
-        Read analog input data from the device.
-        Subclasses must implement this method.
+        Read one buffer and return ``{channel_name: samples}``.
+
+        ``channels`` is any subset of ``self.ai_channels`` (None = all). All
+        returned channels come from the same acquisition, so they share one
+        sample clock. Subclasses must implement this method.
         """
         raise NotImplementedError("Subclasses must implement _readAnalogInput()")
 
@@ -535,12 +790,107 @@ class DAQ(TaskController):
         """
         raise NotImplementedError("Implement in subclass.")
 
-    def getDataFromVoltageProtocol(self, *args, **kwargs):
-        """Run the voltage-step protocol (V-clamp).
+    @multi_pipette_protocol
+    def getDataFromVoltageProtocol(
+            self,
+            keys,
+            *,                       # keyword-only
+            wave_freq: int = 40,
+            samplesPerSec: int = 50_000,   # 50 kS/s
+            dutyCycle: float = 0.5,
+            amplitude: float = 0.5,
+            recordingTime: float = 0.025,  # 25 ms period
+            max_attempts: int = 15,
+            membrane_hold: float | None = None
+    ):
+        """Membrane test on the live stream, every requested pipette at once.
 
-        Sub-classes **must** implement this.
+        Runs square-wave cycles until each pipette has 5 acceptable capacitance
+        fits (or ``max_attempts``). Each cycle is ONE read covering every
+        pipette still collecting. The live thread is parked meanwhile but the
+        tasks keep streaming. Returns ``{key: mean capacitance (pF) or None}``.
         """
-        raise NotImplementedError("Implement in subclass.")
+        for key in keys:
+            self._pipette_state(key)["voltage_membrane_test"] = None
+        capacitances = {key: [] for key in keys}
+        first_good = {}
+        first_any = {}
+        attempts = 0
+        parked = self._park_live_thread()
+        time.sleep(recordingTime * 2)        # let the stream move past the last cycle
+        try:
+            while attempts < max_attempts:
+                collecting = [key for key in keys if len(capacitances[key]) < 5]
+                if not collecting:
+                    break
+                attempts += 1
+                cycle = self.getDataFromSquareWave(
+                    wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime,
+                    pipettes=collecting,
+                )
+                for key, result in cycle.items():
+                    first_any.setdefault(key, result)
+                    membrane_capacitance = result[5]
+                    if (membrane_capacitance is not None
+                            and np.isfinite(membrane_capacitance)
+                            and 0 < membrane_capacitance < 250):   # pF, arbitrary upper limit
+                        first_good.setdefault(key, result)
+                        capacitances[key].append(membrane_capacitance)
+                    else:
+                        self.debug(f"Voltage step attempt {attempts} ({key}): unacceptable fit -> skipped")
+                time.sleep(recordingTime)    # so consecutive reads don't overlap in the FIFO
+        finally:
+            if parked:
+                self._pause_evt.set()
+
+        results = {}
+        for key in keys:
+            if len(capacitances[key]) < 5:
+                self.warning(f"Voltage protocol ({key}): {len(capacitances[key])} acceptable "
+                             f"traces (expected 5) within {attempts} attempts")
+            with self.for_pipette(key):
+                # Show the first acceptable trace; fall back to the first one.
+                results[key] = self._store_membrane_test(
+                    first_good.get(key, first_any.get(key)), capacitances[key],
+                    membrane_hold, amplitude)
+        return results
+
+    def _membrane_step_mV(self, command, amplitude):
+        """Size of the membrane-test command step, in mV."""
+        return float(amplitude * self.V_CLAMP_VOLT_PER_VOLT * 1e3)
+
+    def _store_membrane_test(self, first_result, capacitances, membrane_hold, amplitude):
+        """Store one pipette's membrane-test results (active pipette)."""
+        if first_result is None:
+            self.voltageMembraneCapacitance = None
+            return None
+
+        (self.voltage_protocol_data,
+         self.voltage_command_data,
+         self.voltageTotalResistance,
+         self.voltageMembraneResistance,
+         self.voltageAccessResistance,
+         _) = first_result
+        protocol_data, command_data = first_result[:2]
+        self.voltage_membrane_test = {
+            "time": protocol_data[0].copy(),
+            "response": protocol_data[1].copy(),
+            "command": command_data[1].copy(),
+            "step_mV": self._membrane_step_mV(command_data[1], amplitude),
+            "hold_mV": membrane_hold * 1e3 if membrane_hold is not None else None,
+            "color": "#000000",
+        }
+        self.voltageMembraneCapacitance = (
+            float(np.mean(capacitances)) if capacitances else None
+        )
+        self.latestMembraneCapacitance = self.voltageMembraneCapacitance
+        if self.voltageTotalResistance is not None:
+            self.totalResistance = self.voltageTotalResistance
+        if self.voltageMembraneResistance is not None:
+            self.latestMembraneResistance = self.voltageMembraneResistance
+        if self.voltageAccessResistance is not None:
+            self.latestAccessResistance = self.voltageAccessResistance
+        return self.voltageMembraneCapacitance
 
     def getVoltageClampSweep(self, *args, **kwargs):
         """Run the voltage-step protocol (V-clamp).
@@ -1047,48 +1397,117 @@ class DAQ(TaskController):
         C_m_pF = (tau * 1e-3) / (1 / (1 / (R_a_MOhms * 1e6) + 1 / (R_m_MOhms * 1e6))) * 1e12
         return R_a_MOhms, R_m_MOhms, C_m_pF
 
+# Per-pipette attributes are descriptors on DAQ so every subclass (NiDAQ,
+# FakeDAQ, ArduinoDAQ) stores them per pipette without code changes.
+for _field_name in _PER_PIPETTE_FIELDS:
+    setattr(DAQ, _field_name, _PerPipetteAttribute(_field_name))
+del _field_name
+
+
+class PipetteDAQView:
+    """One pipette's handle on the single shared DAQ.
+
+    Holds a reference (never a copy). Every call made through the view runs
+    with this pipette active, so ``view.resistance()``,
+    ``view.current_protocol_data``, ``view.setCellMode(...)`` and protocol
+    calls all use this pipette's channels and state. A protocol called through
+    a view covers only this pipette; call the DAQ itself with
+    ``pipettes=[...]`` to acquire several pipettes together.
+    """
+
+    def __init__(self, daq, pipette_key):
+        daq.channels_for(pipette_key)       # validate
+        object.__setattr__(self, "daq", daq)
+        object.__setattr__(self, "pipette_key", pipette_key)
+
+    def __getattr__(self, name):
+        daq = self.daq
+        if name in _PER_PIPETTE_FIELDS:
+            return daq._pipette_state(self.pipette_key)[name]
+        value = getattr(daq, name)
+        if not callable(value):
+            return value
+        key = self.pipette_key
+
+        def call_for_pipette(*args, **kwargs):
+            with daq.for_pipette(key):
+                return value(*args, **kwargs)
+
+        call_for_pipette.__name__ = name
+        # TaskInterface.execute() runs only methods of a TaskController and
+        # finds the owner through __self__, so expose the shared DAQ.
+        call_for_pipette.__self__ = daq
+        return call_for_pipette
+
+    def __setattr__(self, name, value):
+        if name in _PER_PIPETTE_FIELDS:
+            self.daq._pipette_state(self.pipette_key)[name] = value
+        else:
+            setattr(self.daq, name, value)
+
+    def __repr__(self):
+        return f"PipetteDAQView({type(self.daq).__name__}, {self.pipette_key!r})"
+
+
 # ========================================================
 #  NI-DAQ Subclass
 # ========================================================
 class NiDAQ(DAQ):
-    """
-    National Instruments DAQ implementation for patch-clamp acquisition.
+    """NI-DAQmx DAQ serving every pipette on the rig at once.
 
-    Provides hardware-specific implementations for analog input/output,
-    continuous acquisition, and protocol execution using NI-DAQmx.
+    All pipettes' AI channels (read + resp) live in ONE AI task and all their
+    command channels in ONE AO task, armed on the AI start trigger. Every
+    pipette is therefore sampled on the same clock and stimulated in the same
+    samples; each read returns every pipette's data together.
     """
     C_CLAMP_AMP_PER_VOLT = 400 * 1e-12  # 400 pA per V (DAQ output)
     C_CLAMP_VOLT_PER_VOLT = (10 * 1e-3) / (1e-3)  # 10 mV per V (DAQ input)
     V_CLAMP_VOLT_PER_VOLT = (20 * 1e-3)  # 20 mV per V (DAQ output)
     V_CLAMP_VOLT_PER_AMP = (2 * 1e-9)   # 2 mV per pA (DAQ input)
 
-    def __init__(self, readDev, readChannel, cmdDev, cmdChannel, respDev, respChannel):
+    def __init__(self, readDev=None, readChannel=None, cmdDev=None, cmdChannel=None,
+                 respDev=None, respChannel=None, pipette_keys=None, channels=None):
         """
-        Initialize the NI-DAQ device, configure acquisition tasks, and start background acquisition.
+        channels: list of ``{"read": "Dev1/ai17", "resp": "Dev1/ai19",
+            "cmd": "Dev1/ao0"}`` (full physical channel names), one per
+            pipette in rig order, so entry n belongs to pipette_<n>.
+        readDev ... respChannel: legacy single-pipette form. Gives one channel
+            set; any further pipettes share it (with a warning).
+        """
+        keys = list(pipette_keys) if pipette_keys else [pipette_key_for(0)]
+        legacy = (readDev, readChannel, cmdDev, cmdChannel, respDev, respChannel)
+        if channels is not None:
+            if any(value is not None for value in legacy):
+                raise ValueError("Give NiDAQ either 'channels' or the single-pipette "
+                                 "readDev/readChannel/... params, not both")
+            channel_map = build_channel_map(keys, channels=channels)
+        else:
+            if any(value is None for value in legacy):
+                raise ValueError("NiDAQ needs a 'channels' list or all of readDev, readChannel, "
+                                 "cmdDev, cmdChannel, respDev, respChannel")
+            channel_map = build_channel_map(
+                keys[:1],
+                channels=[{
+                    "read": f"{readDev}/{readChannel}",
+                    "resp": f"{respDev}/{respChannel}",
+                    "cmd": f"{cmdDev}/{cmdChannel}",
+                }],
+            )
+        super().__init__(channel_map=channel_map)
+        if channels is None and len(keys) > 1:
+            self.warning(
+                f"NiDAQ has channels for 1 pipette but {len(keys)} were selected; "
+                f"{keys[1:]} will share {keys[0]}'s channels."
+            )
+        self._check_single_task_devices()
+        for key, spec in self.channel_map.items():
+            self.info(f"{key}: read {spec.read}, response {spec.resp}, command {spec.cmd}")
 
-        args:
-            readDev (str): Device name for reading channel (e.g., "Dev1").
-            readChannel (str): Analog input channel for command readback.
-            cmdDev (str): Device name for command output.
-            cmdChannel (str): Analog output channel for command signal.
-            respDev (str): Device name for response input.
-            respChannel (str): Analog input channel for measured response.
-        """
-        super().__init__()
-        self.readDev = readDev
-        self.cmdDev = cmdDev
-        self.respDev = respDev
-        self.readChannel = readChannel
-        self.cmdChannel = cmdChannel
-        self.respChannel = respChannel
-        self.latestAccessResistance = None
-        self.totalResistance = None
-        self.latestMembraneResistance = None
-        self.latestMembraneCapacitance = None
-        self.cellMode = False
-        self.info(f'Using {self.readDev}/{self.readChannel} for reading; '
-                  f'{self.cmdDev}/{self.cmdChannel} for command; '
-                  f'and {self.respDev}/{self.respChannel} for response.')
+        # Channels (and pipettes) held by the current AI / AO tasks, in task order.
+        self._ai_task_keys = []
+        self._ai_task_channels = []
+        self._ao_task_keys = []
+
         # 1) Pre-generate the square wave buffer
         self.createSquareWave(
             wave_freq=40, samplesPerSec=50000,
@@ -1106,6 +1525,119 @@ class NiDAQ(DAQ):
             recordingTime=0.025,
             interval= 0.000  # 0 ms per cycle
         )
+
+    # --------------------------------------------------------------
+    # Task building: every task holds the channels of several pipettes
+    # --------------------------------------------------------------
+    @staticmethod
+    def _device_of(physical_channel):
+        return physical_channel.split("/")[0]
+
+    @staticmethod
+    def _routing_device(device):
+        # On cDAQ the routable trigger lines live on the CHASSIS, not the module.
+        return device.split("Mod")[0] if "Mod" in device else device
+
+    def _check_single_task_devices(self):
+        """Warn if the AI channels can't all go into one task."""
+        devices = {self._device_of(name) for name in self.ai_channels}
+        chassis = {self._routing_device(device).lower() for device in devices}
+        if len(chassis) > 1:
+            self.warning(f"AI channels span several devices {sorted(devices)}; one AI task "
+                         "can only hold them if the devices are synchronized for "
+                         "multi-device tasks.")
+
+    def _start_trigger_terminal(self):
+        """AI start-trigger terminal the AO task is armed on (LabVIEW
+        "Get Terminal with Device Prefix" -> "/<device>/ai/StartTrigger")."""
+        device = self._device_of(self.ai_channels[0])
+        return f"/{self._routing_device(device)}/ai/StartTrigger"
+
+    def _add_ai_channels(self, task, keys=None):
+        """Add each pipette's read + resp channel to ``task``; return the channel order."""
+        keys = self.pipette_keys if keys is None else list(keys)
+        names = [name for key in keys
+                 for name in (self.channel_map[key].read, self.channel_map[key].resp)]
+        for name in names:
+            task.ai_channels.add_ai_voltage_chan(
+                name,
+                terminal_config=nidaqmx.constants.TerminalConfiguration.DIFF,
+                min_val=-10.0, max_val=10.0,
+            )
+        return names
+
+    def _add_ao_channels(self, task, keys=None):
+        """Add each pipette's command channel to ``task``."""
+        keys = self.pipette_keys if keys is None else list(keys)
+        for key in keys:
+            task.ao_channels.add_ao_voltage_chan(self.channel_map[key].cmd)
+        return keys
+
+    def _new_ai_task(self, keys=None):
+        """Create ``self.ai_task`` holding ``keys``' channels and remember its layout."""
+        self.ai_task = nidaqmx.Task()
+        self._ai_task_keys = self.pipette_keys if keys is None else list(keys)
+        self._ai_task_channels = self._add_ai_channels(self.ai_task, self._ai_task_keys)
+        return self.ai_task
+
+    def _new_ao_task(self, keys=None):
+        """Create ``self.ao_task`` holding ``keys``' command channels."""
+        self.ao_task = nidaqmx.Task()
+        self._ao_task_keys = self._add_ao_channels(self.ao_task, keys)
+        return self.ao_task
+
+    def _ao_block(self, waves, keys=None):
+        """AO write data for ``keys`` (default: the AO task's pipettes).
+
+        ``waves`` is one wave sent to every pipette, or ``{key: wave}`` where
+        a missing/None entry means 0 V on that pipette. Returns a 1-D array
+        for one channel and a (channels x samples) array for several.
+        """
+        keys = self._ao_task_keys if keys is None else list(keys)
+        if isinstance(waves, dict):
+            rows = [waves.get(key) for key in keys]
+        else:
+            rows = [waves] * len(keys)
+        length = max((len(row) for row in rows if row is not None), default=0)
+        rows = [np.zeros(length) if row is None else np.asarray(row, dtype=float) for row in rows]
+        return rows[0] if len(rows) == 1 else np.vstack(rows)
+
+    def _split_rows(self, raw, keys=None):
+        """Split one AI read into ``{key: [read, resp]}``.
+
+        ``keys`` are the pipettes the task was built with (default: the
+        running AI task's); rows are in _add_ai_channels order.
+        """
+        keys = self._ai_task_keys if keys is None else list(keys)
+        names = [name for key in keys
+                 for name in (self.channel_map[key].read, self.channel_map[key].resp)]
+        by_channel = self._rows_to_channel_dict(raw, names)
+        return {
+            key: np.vstack([by_channel[self.channel_map[key].read],
+                            by_channel[self.channel_map[key].resp]])
+            for key in keys
+        }
+
+    def _read_train(self, exp_samples, timeout=2.0):
+        """Wait for one full train and read it for every pipette in the AI task."""
+        while self.ai_task.in_stream.avail_samp_per_chan < exp_samples:
+            self.sleep(0.002)
+        return self._split_rows(self.ai_task.read(exp_samples, timeout=timeout))
+
+    def _close_tasks(self):
+        """Stop and close the current AI/AO tasks (errors ignored)."""
+        for task_name in ("ai_task", "ao_task"):
+            task = getattr(self, task_name, None)
+            if task is None:
+                continue
+            try:
+                task.stop()
+            except Exception:
+                pass
+            try:
+                task.close()
+            except Exception:
+                pass
 
     def _restartAcquisition(self):
         """
@@ -1135,61 +1667,42 @@ class NiDAQ(DAQ):
         Configure the continuous AI + AO pair so they start exactly like
         INIT_memtest.vi in LabVIEW:
 
-        ▸ AI owns its own sample clock (CONTINUOUS).
-        ▸ AO runs at the same rate, in regeneration mode.
+        ▸ AI owns its own sample clock (CONTINUOUS) and holds every pipette's
+            read + resp channels.
+        ▸ AO runs at the same rate, in regeneration mode, one command channel
+            per pipette (all get the same test pulse).
         ▸ AO is armed with a digital-edge start-trigger that listens to
             the AI StartTrigger ("/<Dev>/ai/StartTrigger").
         ▸ Tasks are started in LabVIEW order:  AO first (armed) → AI starts
             (emits trigger) → AO begins automatically.
         """
-        import nidaqmx
-        import nidaqmx.constants as c
+        c = nidaqmx.constants
 
         # ------------------------------------------------------------------
-        # 1.  ANALOG INPUT  (read + response channels)
+        # 1.  ANALOG INPUT  (read + response channels of every pipette)
         # ------------------------------------------------------------------
-        self.ai_task = nidaqmx.Task()
-        self.ai_task.ai_channels.add_ai_voltage_chan(
-            f"{self.readDev}/{self.readChannel}",
-            terminal_config=c.TerminalConfiguration.DIFF,
-            min_val=-10.0, max_val=10.0,
-        )
-        self.ai_task.ai_channels.add_ai_voltage_chan(
-            f"{self.respDev}/{self.respChannel}",
-            terminal_config=c.TerminalConfiguration.DIFF,
-            min_val=-10.0, max_val=10.0,
-        )
+        self._new_ai_task()
         self.ai_task.timing.cfg_samp_clk_timing(
             rate=self._wave_rate,
             sample_mode=c.AcquisitionType.CONTINUOUS,
         )
-        import nidaqmx.constants as c
 
         # Allow the device to overwrite unread data so the fifo keeps running
         self.ai_task.in_stream.overwrite_mode = c.OverwriteMode.OVERWRITE_UNREAD_SAMPLES
 
         # When we call task.read(), start relative to the newest sample
         self.ai_task.in_stream.read_relative_to = c.ReadRelativeTo.MOST_RECENT_SAMPLE
-        # …and back-up exactly one buffer-length so we still get a full cycle
+        # …and back-up exactly one buffer-length (per channel) so we still get a full cycle
         self.ai_task.in_stream.read_offset = -self._wave_samples
 
         self.ai_task.in_stream.input_buf_size = max(
             self.ai_task.in_stream.input_buf_size,
             self._wave_rate * 10)   # keep 10 s of slack (~200 k samples)
-                # LabVIEW “Get Terminal with Device Prefix”  →  "/<device>/ai/StartTrigger"
-        # On cDAQ the routable line lives on the CHASSIS, not the module.
-        if "Mod" in self.readDev:                 # e.g.  "cDAQ1Mod1"
-            chassis_name = self.readDev.split("Mod")[0]   # "cDAQ1"
-            start_trig_term = f"/{chassis_name}/ai/StartTrigger"
-        else:                                     # PCIe/X-series, USB -- use the device itself
-            start_trig_term = f"/{self.readDev}/ai/StartTrigger"
-
 
         # ------------------------------------------------------------------
-        # 2.  ANALOG OUTPUT  (command channel)
+        # 2.  ANALOG OUTPUT  (one command channel per pipette)
         # ------------------------------------------------------------------
-        self.ao_task = nidaqmx.Task()
-        self.ao_task.ao_channels.add_ao_voltage_chan(f"{self.cmdDev}/{self.cmdChannel}")
+        self._new_ao_task()
         self.ao_task.timing.cfg_samp_clk_timing(
             rate=self._wave_rate,
             sample_mode=c.AcquisitionType.CONTINUOUS,
@@ -1200,13 +1713,13 @@ class NiDAQ(DAQ):
 
         # Arm AO with the AI StartTrigger
         self.ao_task.triggers.start_trigger.cfg_dig_edge_start_trig(
-            start_trig_term, trigger_edge=c.Edge.RISING
+            self._start_trigger_terminal(), trigger_edge=c.Edge.RISING
         )
 
         # ------------------------------------------------------------------
         # 3.  PRIME AO FIFO  (avoid -200462)
         # ------------------------------------------------------------------
-        self.ao_task.write(self.wave, auto_start=False)
+        self.ao_task.write(self._ao_block(self.wave), auto_start=False)
 
         # ------------------------------------------------------------------
         # 4.  START TASKS  (AO waits → AI fires trigger)
@@ -1223,16 +1736,13 @@ class NiDAQ(DAQ):
         self._cur_wave_amp   = 0.5
         self._cur_wave_rtime = 0.025
 
-    def _setupAcquisitionCurrent(self, recordingTime=500, dutyCycle=0.5):
+    def _setupAcquisitionCurrent(self, recordingTime=500, dutyCycle=0.5, keys=None):
         """
-        Configure a dedicated continuous AI + AO pair for the
-        current-step protocol.  The background stream must be paused first.
-        
-        args:
-            recordingTime (float): Duration of each segment in milliseconds.
-            dutyCycle (float): Duty cycle of generated waveform.
+        Configure a dedicated continuous AI + AO pair for the current-step
+        protocol, holding ``keys``' channels (default: every pipette).
+        The background stream must be paused first.
         """
-        import nidaqmx, nidaqmx.constants as c
+        c = nidaqmx.constants
 
         samplesPerSec = 100_000
         dutyCycle     = float(dutyCycle)
@@ -1249,32 +1759,23 @@ class NiDAQ(DAQ):
         # ------------------------------------------------------------------
         # 2. tasks (AI owns clock; AO waits on AI start trigger)
         # ------------------------------------------------------------------
-        self.ai_task = nidaqmx.Task()
-        self.ai_task.ai_channels.add_ai_voltage_chan(
-            f"{self.readDev}/{self.readChannel}",
-            terminal_config=c.TerminalConfiguration.DIFF, min_val=-10.0, max_val=10.0)
-        self.ai_task.ai_channels.add_ai_voltage_chan(
-            f"{self.respDev}/{self.respChannel}",
-            terminal_config=c.TerminalConfiguration.DIFF, min_val=-10.0, max_val=10.0)
+        self._new_ai_task(keys)
         self.ai_task.timing.cfg_samp_clk_timing(
             rate=rate, sample_mode=c.AcquisitionType.CONTINUOUS)
         self.ai_task.in_stream.input_buf_size = max(
             self.ai_task.in_stream.input_buf_size, rate * 10)
 
-        self.ao_task = nidaqmx.Task()
-        self.ao_task.ao_channels.add_ao_voltage_chan(f"{self.cmdDev}/{self.cmdChannel}")
+        self._new_ao_task(keys)
         self.ao_task.timing.cfg_samp_clk_timing(
             rate=rate, sample_mode=c.AcquisitionType.CONTINUOUS,
             samps_per_chan=numSamples)
         self.ao_task.out_stream.regen_mode = c.RegenerationMode.ALLOW_REGENERATION
 
-        start_trig_term = (f"/{self.readDev.split('Mod')[0] if 'Mod' in self.readDev else self.readDev}"
-                           "/ai/StartTrigger")
         self.ao_task.triggers.start_trigger.cfg_dig_edge_start_trig(
-            start_trig_term, trigger_edge=c.Edge.RISING)
+            self._start_trigger_terminal(), trigger_edge=c.Edge.RISING)
 
         # prime AO FIFO, then start in LabVIEW order (AO-armed → AI-fires)
-        self.ao_task.write(wave, auto_start=False)
+        self.ao_task.write(self._ao_block(wave), auto_start=False)
         self.ao_task.start()
         self.ai_task.start()
 
@@ -1449,21 +1950,14 @@ class NiDAQ(DAQ):
                                  dutyCycle: float,
                                  recordingTime: float,
                                  exp_samples: int,
-                                 buffer_trains: int):
+                                 buffer_trains: int,
+                                 keys=None):
         """
-        Configure the dedicated AI/AO pair for the V-clamp step protocol.
+        Configure the dedicated AI/AO pair for the V-clamp step protocol,
+        holding ``keys``' channels (default: every pipette).
         Mirrors the current-clamp setup while preserving voltage-specific buffer sizing.
-        
-        args:
-            wave_freq (float): Frequency of the square wave.
-            samplesPerSec (int): Sampling rate in samples per second.
-            dutyCycle (float): Duty cycle of the waveform.
-            recordingTime (float): Duration of each waveform segment in seconds.
-            exp_samples (int): Expected number of samples per acquisition.
-            buffer_trains (int): Number of waveform buffers to allocate.
         """
-        import nidaqmx
-        import nidaqmx.constants as c
+        c = nidaqmx.constants
 
         # ------------------------------------------------------------------
         # 1. prime buffer (0 V step)
@@ -1480,19 +1974,7 @@ class NiDAQ(DAQ):
         # ------------------------------------------------------------------
         # 2. tasks (AI clock; AO waits on AI start trigger)
         # ------------------------------------------------------------------
-        self.ai_task = nidaqmx.Task()
-        self.ai_task.ai_channels.add_ai_voltage_chan(
-            f"{self.readDev}/{self.readChannel}",
-            terminal_config=c.TerminalConfiguration.DIFF,
-            min_val=-10.0,
-            max_val=10.0,
-        )
-        self.ai_task.ai_channels.add_ai_voltage_chan(
-            f"{self.respDev}/{self.respChannel}",
-            terminal_config=c.TerminalConfiguration.DIFF,
-            min_val=-10.0,
-            max_val=10.0,
-        )
+        self._new_ai_task(keys)
         self.ai_task.timing.cfg_samp_clk_timing(
             rate=samplesPerSec,
             sample_mode=c.AcquisitionType.CONTINUOUS,
@@ -1502,8 +1984,7 @@ class NiDAQ(DAQ):
             exp_samples * buffer_trains,
         )
 
-        self.ao_task = nidaqmx.Task()
-        self.ao_task.ao_channels.add_ao_voltage_chan(f"{self.cmdDev}/{self.cmdChannel}")
+        self._new_ao_task(keys)
         self.ao_task.timing.cfg_samp_clk_timing(
             rate=samplesPerSec,
             sample_mode=c.AcquisitionType.CONTINUOUS,
@@ -1518,44 +1999,41 @@ class NiDAQ(DAQ):
         # ------------------------------------------------------------------
         # 3. trigger routing (AO armed by AI start trigger)
         # ------------------------------------------------------------------
-        start_trig_term = (
-            f"/{self.readDev.split('Mod')[0] if 'Mod' in self.readDev else self.readDev}"
-            "/ai/StartTrigger"
-        )
         self.ao_task.triggers.start_trigger.cfg_dig_edge_start_trig(
-            start_trig_term,
+            self._start_trigger_terminal(),
             trigger_edge=c.Edge.RISING,
         )
 
         # ------------------------------------------------------------------
         # 4. prime AO FIFO and start in LabVIEW order
         # ------------------------------------------------------------------
-        self.ao_task.write(zero_wave, auto_start=False)
+        self.ao_task.write(self._ao_block(zero_wave), auto_start=False)
         self.ao_task.start()
         self.ai_task.start()
 
-    def _readAnalogInput(self, samplesPerSec, recordingTime):
+    def _readAnalogInput(self, samplesPerSec, recordingTime, channels=None):
         """
-        Wrapper for the AI task: read exactly one bufferful.
-        
-        args:
-            samplesPerSec (int): Sampling rate in samples per second.
-            recordingTime (float): Duration of acquisition in seconds.
-
-        returns:
-            np.ndarray: Acquired analog input data.
+        Wrapper for the AI task: read exactly one bufferful of every channel
+        in the task, then return the requested ones as ``{channel: samples}``.
         """
+        names = self._resolve_channels(channels)
+        missing = [name for name in names if name not in self._ai_task_channels]
+        if missing:
+            raise ValueError(f"Channels {missing} are not in the running AI task "
+                             f"({self._ai_task_channels})")
         numSamples = int(samplesPerSec * recordingTime)
         data = self.ai_task.read(
             number_of_samples_per_channel=numSamples,
             timeout=10.0
         )
-        return np.array(data, dtype=float)
+        by_channel = self._rows_to_channel_dict(data, self._ai_task_channels)
+        return {name: by_channel[name] for name in names}
 
     def _sendSquareWave(self, wave_freq, samplesPerSec,
                         dutyCycle, amplitude, recordingTime):
         """
         Update the AO buffer *without* disturbing the trigger relationship.
+        Every pipette's command channel gets the same wave.
 
         • If the requested wave is identical to the one already streaming,
         do nothing (prevents DAQmx -200015).
@@ -1572,7 +2050,7 @@ class NiDAQ(DAQ):
             amplitude (float): Amplitude of the waveform.
             recordingTime (float): Duration of waveform.
         """
-        import nidaqmx.constants as c
+        c = nidaqmx.constants
 
         same_shape = (wave_freq     == getattr(self, "_cur_wave_freq",  None) and
                     samplesPerSec == getattr(self, "_cur_wave_rate",  None) and
@@ -1590,7 +2068,7 @@ class NiDAQ(DAQ):
         # ---------- CASE 1: rate & length unchanged  ---------------------------
         if samplesPerSec == self._cur_wave_rate and self._wave_samples == len(self.wave):
             # Task is running; regen_mode lets us replace data in FIFO
-            self.ao_task.write(self.wave, auto_start=False)
+            self.ao_task.write(self._ao_block(self.wave), auto_start=False)
 
         # ---------- CASE 2: rate OR length changed  ----------------------------
         else:
@@ -1605,7 +2083,7 @@ class NiDAQ(DAQ):
                 samps_per_chan=self._wave_samples)
 
             # 3) load new buffer
-            self.ao_task.write(self.wave, auto_start=False)
+            self.ao_task.write(self._ao_block(self.wave), auto_start=False)
 
             # 4) restart in trigger order
             self.ao_task.start()
@@ -1620,39 +2098,30 @@ class NiDAQ(DAQ):
 
     def _sendSquareWaveCurrent(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
         """
-        Generate a new current-square-wave buffer on the fly,
-        write it to the always-running AO task, then restore the
-        original membrane-test wave.
-        
-        args:
-            wave_freq (float): Frequency of the waveform.
-            samplesPerSec (int): Sampling rate.
-            dutyCycle (float): Duty cycle.
-            amplitude (float): Current amplitude (converted internally).
-            recordingTime (float): Duration of waveform.
+        Queue the next current-step train on the running AO task.
+
+        ``amplitude`` is one value for every pipette, or ``{key: amplitude}``
+        where None means 0 V for that pipette (it has no step this train).
         """
+        def wave_for(value):
+            wave, _, _ = self.createSquareWaveCurrent(
+                wave_freq=wave_freq, samplesPerSec=samplesPerSec,
+                dutyCycle=dutyCycle, amplitude=value,
+                recordingTime=recordingTime
+            )
+            return wave
 
-        import nidaqmx.constants as c
-        # 1) create the current square wave
-        wave, rate, numSamples = self.createSquareWaveCurrent(
-            wave_freq=wave_freq, samplesPerSec=samplesPerSec,
-            dutyCycle=dutyCycle, amplitude=amplitude,
-            recordingTime=recordingTime
-        )   
-
-        # 2) write the new wave to the AO task
-        self.ao_task.write(wave, auto_start=False)
+        if isinstance(amplitude, dict):
+            waves = {key: None if value is None else wave_for(value)
+                     for key, value in amplitude.items()}
+        else:
+            waves = wave_for(amplitude)
+        self.ao_task.write(self._ao_block(waves), auto_start=False)
 
     def _sendSquareWaveVoltage(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
         """
-        Generate the next voltage-step wave and queue it on the running AO task.
-        
-        args:
-            wave_freq (float): Frequency of the waveform.
-            samplesPerSec (int): Sampling rate.
-            dutyCycle (float): Duty cycle.
-            amplitude (float): Voltage amplitude.
-            recordingTime (float): Duration of waveform.
+        Generate the next voltage-step wave and queue it on the running AO
+        task for every pipette in it.
         """
         wave, _, _ = self.createSquareWaveVoltage(
             wave_freq=wave_freq,
@@ -1662,7 +2131,7 @@ class NiDAQ(DAQ):
             recordingTime=recordingTime,
             store=False,
         )
-        self.ao_task.write(wave, auto_start=False)
+        self.ao_task.write(self._ao_block(wave), auto_start=False)
 
     def _build_optogenetic_timeline(self, protocol_steps: list[dict]):
         stim_timeline: list[dict] = []
@@ -1697,32 +2166,36 @@ class NiDAQ(DAQ):
             while time.perf_counter() < deadline_s:
                 pass
 
-    def _setup_optogenetic_ai_task(self, rate_hz: int, num_samples: int):
+    def _setup_optogenetic_ai_task(self, rate_hz: int, num_samples: int, keys=None):
+        """Finite AI task holding ``keys``' channels (default: every pipette)."""
         ai = nidaqmx.Task()
-        ai.ai_channels.add_ai_voltage_chan(
-            f"{self.readDev}/{self.readChannel}",
-            terminal_config=nidaqmx.constants.TerminalConfiguration.DIFF,
-            min_val=-10.0, max_val=10.0)
-        ai.ai_channels.add_ai_voltage_chan(
-            f"{self.respDev}/{self.respChannel}",
-            terminal_config=nidaqmx.constants.TerminalConfiguration.DIFF,
-            min_val=-10.0, max_val=10.0)
+        self._add_ai_channels(ai, keys)
         ai.timing.cfg_samp_clk_timing(
             rate=rate_hz,
             sample_mode=nidaqmx.constants.AcquisitionType.FINITE,
             samps_per_chan=num_samples)
         return ai
 
-    def _read_optogenetic_ai(self, ai_task, num_samples: int, duration_s: float):
+    def _read_optogenetic_ai(self, ai_task, num_samples: int, duration_s: float, keys=None):
+        """Read the finite task, close it, and return ``{key: [read, resp]}``."""
         raw = ai_task.read(
             number_of_samples_per_channel=num_samples,
             timeout=duration_s + 2.0)
         ai_task.stop()
         ai_task.close()
-        return np.asarray(raw, dtype=float)
+        return self._split_rows(raw, self.pipette_keys if keys is None else keys)
 
+    # --------------------------------------------------------------
+    # Protocols: every requested pipette is acquired in the same tasks
+    # and reads. Called as daq.<protocol>(pipettes=[...], ...) and
+    # returning {pipette_key: result}. Pipettes not requested get no
+    # channels in the protocol tasks (their command stays at 0 V); the
+    # live test pulse is paused for every pipette meanwhile.
+    # --------------------------------------------------------------
+    @multi_pipette_protocol
     def getLeakSubtraction(
             self,
+            keys,
             *,
             start_voltage: float,
             end_voltage: float,
@@ -1735,7 +2208,8 @@ class NiDAQ(DAQ):
             repeats: int = 4,
     ):
         """
-        Execute a P/4 leak subtraction sequence prior to a voltage sweep.
+        Execute a P/4 leak subtraction sequence prior to a voltage sweep,
+        on every pipette in ``keys`` at once.
 
         For each sweep target, this generates ``repeats`` square pulses whose
         amplitude is ``-(target - holding) / 4``.  Each pulse uses a 50 % duty
@@ -1763,8 +2237,6 @@ class NiDAQ(DAQ):
             RuntimeError: If voltage/current conversion constants are not configured.
 
         """
-        import numpy as np
-
         if step_voltage == 0:
             raise ValueError("step_voltage must be non-zero")
         if repeats <= 0:
@@ -1812,30 +2284,24 @@ class NiDAQ(DAQ):
                     "repeat_index": repeat_idx,
                 })
 
+        meta = {
+            "holding_voltage": holding_voltage,
+            "targets": targets,
+            "leak_target_voltages": np.array(leak_target_voltages, dtype=float),
+            "leak_step_values": np.array(leak_step_values, dtype=float),
+            "repeats": repeats,
+            "wave_freq": wave_freq,
+            "pulse_recording_time": pulse_recording_time,
+        }
         if not leak_plan:
-            self.leak_subtraction_data = []
-            self.leak_subtraction_meta = {
-                "holding_voltage": holding_voltage,
-                "targets": targets,
-                "leak_step_values": np.array(leak_step_values, dtype=float),
-                "repeats": repeats,
-                "wave_freq": wave_freq,
-                "pulse_recording_time": pulse_recording_time,
-            }
-            return self.leak_subtraction_data
+            for key in keys:
+                with self.for_pipette(key):
+                    self.leak_subtraction_data = []
+                    self.leak_subtraction_meta = dict(meta)
+            return {key: [] for key in keys}
 
         self.pause_acquisition()
-        for task_name in ("ai_task", "ao_task"):
-            task = getattr(self, task_name, None)
-            if task is not None:
-                try:
-                    task.stop()
-                except Exception:
-                    pass
-                try:
-                    task.close()
-                except Exception:
-                    pass
+        self._close_tasks()
 
         buffer_trains = max(len(leak_plan) + 2, 4)
         _, _, num_samples = self.createSquareWaveVoltage(
@@ -1856,9 +2322,12 @@ class NiDAQ(DAQ):
             recordingTime=pulse_recording_time,
             exp_samples=exp_samples,
             buffer_trains=buffer_trains,
+            keys=keys,
         )
 
-        if leak_plan:
+        pulses_by_target = {key: [[] for _ in range(targets.size)] for key in keys}
+
+        try:
             first_amp = leak_plan[0]["ao_amplitude"]
             self._sendSquareWaveVoltage(
                 wave_freq=wave_freq,
@@ -1868,13 +2337,8 @@ class NiDAQ(DAQ):
                 recordingTime=pulse_recording_time,
             )
 
-        while self.ai_task.in_stream.avail_samp_per_chan < exp_samples:
-            self.sleep(0.002)
-        _ = self.ai_task.read(exp_samples, timeout=2.0)
+            self._read_train(exp_samples)        # discard the 0 V prime train
 
-        pulses_by_target: list[list[dict]] = [[] for _ in range(targets.size)]
-
-        try:
             for idx, pulse in enumerate(leak_plan):
                 if idx + 1 < len(leak_plan):
                     next_amp = leak_plan[idx + 1]["ao_amplitude"]
@@ -1886,73 +2350,52 @@ class NiDAQ(DAQ):
                         recordingTime=pulse_recording_time,
                     )
 
-                while self.ai_task.in_stream.avail_samp_per_chan < exp_samples:
-                    self.sleep(0.002)
-
-                raw = np.asarray(self.ai_task.read(exp_samples, timeout=2.0), dtype=float)
-                self._squareWaveProcessor(raw, samplesPerSec, pulse["ao_amplitude"])
-
+                trains = self._read_train(exp_samples)   # every pipette, one read
                 time_vec = np.linspace(0, total_duration, exp_samples, dtype=float)
-                resp_vec = raw[1] * self.V_CLAMP_VOLT_PER_AMP
-                command_vec = raw[0] * self.V_CLAMP_VOLT_PER_VOLT
-
-                pulses_by_target[pulse["target_index"]].append({
-                    "time": time_vec,
-                    "response": resp_vec,
-                    "command": command_vec,
-                    "repeat_index": pulse["repeat_index"],
-                })
+                for key, raw in trains.items():
+                    with self.for_pipette(key):
+                        self._squareWaveProcessor(raw, samplesPerSec, pulse["ao_amplitude"])
+                    pulses_by_target[key][pulse["target_index"]].append({
+                        "time": time_vec,
+                        "response": raw[1] * self.V_CLAMP_VOLT_PER_AMP,
+                        "command": raw[0] * self.V_CLAMP_VOLT_PER_VOLT,
+                        "repeat_index": pulse["repeat_index"],
+                    })
 
                 self.info(
                     f"Captured P/4 leak pulse {pulse['repeat_index'] + 1}/{repeats} "
                     f"for {pulse['target_voltage'] * 1e3:.0f} mV sweep target."
                 )
         finally:
-            try:
-                self.ai_task.stop(); self.ao_task.stop()
-                self.ai_task.close(); self.ao_task.close()
-            except Exception:
-                pass
+            self._close_tasks()
             self.resume_acquisition()
 
-        leak_results: list[dict] = []
-        for idx, target in enumerate(targets):
-            pulses = pulses_by_target[idx]
-            if not pulses:
-                continue
+        results = {}
+        for key in keys:
+            leak_results: list[dict] = []
+            for idx, target in enumerate(targets):
+                pulses = pulses_by_target[key][idx]
+                if not pulses:
+                    continue
+                leak_results.append({
+                    "time": pulses[0]["time"].copy(),
+                    "response": np.vstack([p["response"] for p in pulses]).mean(axis=0),
+                    "command": np.vstack([p["command"] for p in pulses]).mean(axis=0),
+                    "target_voltage": target,
+                    "leak_target_voltage": leak_target_voltages[idx],
+                    "leak_step_voltage": leak_step_values[idx],
+                    "repeat_count": len(pulses),
+                })
+            with self.for_pipette(key):
+                self.leak_subtraction_data = leak_results
+                self.leak_subtraction_meta = dict(meta)
+            results[key] = leak_results
+        return results
 
-            time_vec = pulses[0]["time"].copy()
-            resp_stack = np.vstack([p["response"] for p in pulses])
-            cmd_stack = np.vstack([p["command"] for p in pulses])
-
-            avg_resp = resp_stack.mean(axis=0)
-            avg_cmd = cmd_stack.mean(axis=0)
-
-            leak_results.append({
-                "time": time_vec,
-                "response": avg_resp,
-                "command": avg_cmd,
-                "target_voltage": target,
-                "leak_target_voltage": leak_target_voltages[idx],
-                "leak_step_voltage": leak_step_values[idx],
-                "repeat_count": len(pulses),
-            })
-
-        self.leak_subtraction_data = leak_results
-        self.leak_subtraction_meta = {
-            "holding_voltage": holding_voltage,
-            "targets": targets,
-            "leak_target_voltages": np.array(leak_target_voltages, dtype=float),
-            "leak_step_values": np.array(leak_step_values, dtype=float),
-            "repeats": repeats,
-            "wave_freq": wave_freq,
-            "pulse_recording_time": pulse_recording_time,
-        }
-
-        return self.leak_subtraction_data
-
+    @multi_pipette_protocol
     def getVoltageClampSweep(
             self,
+            keys,
             *,
             start_voltage: float,
             end_voltage: float,
@@ -1985,8 +2428,6 @@ class NiDAQ(DAQ):
         raises:
             ValueError: If step_voltage is zero.
         """
-        import numpy as np
-
         if step_voltage == 0:
             raise ValueError("step_voltage must be non-zero")
 
@@ -2006,23 +2447,11 @@ class NiDAQ(DAQ):
             if targets.size == 0 or abs(targets[-1] - end_voltage) > 1e-9:
                 targets = np.append(targets, end_voltage)
 
-        self.vclamp_steps = targets
-        self.info(f"V-clamp pulses (pA): {self.vclamp_steps}")
-        self.vclamp_hold_value = holding_voltage
-        self.voltage_protocol_data = []
+        self.info(f"V-clamp steps (V): {targets}")
+        sweeps = {key: [] for key in keys}
 
         self.pause_acquisition()
-        for task_name in ("ai_task", "ao_task"):
-            task = getattr(self, task_name, None)
-            if task is not None:
-                try:
-                    task.stop()
-                except Exception:
-                    pass
-                try:
-                    task.close()
-                except Exception:
-                    pass
+        self._close_tasks()
         buffer_trains = max(len(targets) + 2, 4)
         _, _, num_samples = self.createSquareWaveVoltage(
             wave_freq=wave_freq,
@@ -2041,60 +2470,79 @@ class NiDAQ(DAQ):
             recordingTime=recordingTime,
             exp_samples=exp_samples,
             buffer_trains=buffer_trains,
+            keys=keys,
         )
 
-        if targets.size:
-            first_delta = targets[0] - holding_voltage
-            first_amp = first_delta / self.V_CLAMP_VOLT_PER_VOLT
-            self._sendSquareWaveVoltage(
-                wave_freq, samplesPerSec, dutyCycle, first_amp, recordingTime
-            )
-
-
-        while self.ai_task.in_stream.avail_samp_per_chan < exp_samples:
-            self.sleep(0.002)
-        _ = self.ai_task.read(exp_samples, timeout=2.0)
-
-        sweeps: list[list[np.ndarray]] = []
-
         try:
+            if targets.size:
+                first_amp = (targets[0] - holding_voltage) / self.V_CLAMP_VOLT_PER_VOLT
+                self._sendSquareWaveVoltage(
+                    wave_freq, samplesPerSec, dutyCycle, first_amp, recordingTime
+                )
+
+            self._read_train(exp_samples)        # discard the 0 V prime train
+
             for idx, target in enumerate(targets):
                 if idx + 1 < len(targets):
-                    next_delta = targets[idx + 1] - holding_voltage
-                    next_amp = next_delta / self.V_CLAMP_VOLT_PER_VOLT
+                    next_amp = (targets[idx + 1] - holding_voltage) / self.V_CLAMP_VOLT_PER_VOLT
                     self._sendSquareWaveVoltage(
                         wave_freq, samplesPerSec, dutyCycle, next_amp, recordingTime
                     )
                     self.info(f"Waiting for {target*1000:.0f} mV train…")
 
-                while self.ai_task.in_stream.avail_samp_per_chan < exp_samples:
-                    self.sleep(0.002)
-
-                raw = np.asarray(self.ai_task.read(exp_samples, timeout=2.0), dtype=float)
+                trains = self._read_train(exp_samples)   # every pipette, one read
                 step_amp_volts = (target - holding_voltage) / self.V_CLAMP_VOLT_PER_VOLT
-                self._squareWaveProcessor(raw, samplesPerSec, step_amp_volts)
-
                 time_vec = np.linspace(0, total_duration, exp_samples, dtype=float)
-                resp_vec = raw[1] * self.V_CLAMP_VOLT_PER_AMP
-                command_vec = raw[0] * self.V_CLAMP_VOLT_PER_VOLT
-                sweeps.append([time_vec, resp_vec, command_vec])
+                for key, raw in trains.items():
+                    with self.for_pipette(key):
+                        self._squareWaveProcessor(raw, samplesPerSec, step_amp_volts)
+                    sweeps[key].append([time_vec,
+                                        raw[1] * self.V_CLAMP_VOLT_PER_AMP,
+                                        raw[0] * self.V_CLAMP_VOLT_PER_VOLT])
                 self.info(f"Captured {target*1000:.0f} mV pulse")
 
         finally:
-            try:
-                self.ai_task.stop(); self.ao_task.stop()
-                self.ai_task.close(); self.ao_task.close()
-            except Exception:
-                pass
+            self._close_tasks()
             self.resume_acquisition()
 
-        self.voltage_protocol_data = sweeps
-        if targets.size and self.voltage_membrane_test is not None:
-            self.voltage_membrane_test["sweep_hold_mV"] = holding_voltage * 1e3
+        for key in keys:
+            with self.for_pipette(key):
+                self.vclamp_steps = targets
+                self.vclamp_hold_value = holding_voltage
+                self.voltage_protocol_data = sweeps[key]
+                if targets.size and self.voltage_membrane_test is not None:
+                    self.voltage_membrane_test["sweep_hold_mV"] = holding_voltage * 1e3
+        return sweeps
 
-        return self.voltage_protocol_data
+    def _current_pulses(self, custom, startCurrentPicoAmp, endCurrentPicoAmp, stepCurrentPicoAmp):
+        """Current steps (pA) for the active pipette.
 
+        The default (non-custom) range is −2 … +10 pA/pF in 1 pA/pF steps of
+        that pipette's own membrane capacitance; raises if it has none.
+        """
+        if not custom:
+            capacitance = self.voltageMembraneCapacitance
+            if capacitance is None or not np.isfinite(capacitance) or capacitance <= 0:
+                raise RuntimeError("Bad capacitance measurement")
+            # Convert to absolute pF, round *down* to the nearest whole pF
+            cap_pf = int(abs(capacitance))
+            startCurrentPicoAmp = -2 * cap_pf
+            endCurrentPicoAmp   = 10 * cap_pf
+            stepCurrentPicoAmp  = cap_pf
+
+        startCurrentPicoAmp = max(startCurrentPicoAmp, -20000)
+        endCurrentPicoAmp   = min(endCurrentPicoAmp,   20000)
+
+        pulses = np.arange(startCurrentPicoAmp,
+                           endCurrentPicoAmp + stepCurrentPicoAmp,
+                           stepCurrentPicoAmp, dtype=float)
+        if 0.0 not in pulses:
+            pulses = np.sort(np.append(pulses, 0.0))
+        return pulses
+
+    @multi_pipette_protocol
     def getDataFromCurrentProtocol(self,
+                                   keys,
                                    custom: bool = False,
                                    factor: float | None = None,
                                    startCurrentPicoAmp: float | None = None,
@@ -2143,99 +2591,83 @@ class NiDAQ(DAQ):
         fullRecTime    = 4 * recordingTime        # 1.0 s / train
         exp_samples    = int(samplesPerSec * fullRecTime)
 
-        # ─ 1. build pulse list ───────
-        if not custom:
-            # Ensure we have a sensible capacitance measurement
-            if (self.voltageMembraneCapacitance is None or
-                not np.isfinite(self.voltageMembraneCapacitance) or
-                self.voltageMembraneCapacitance <= 0):
-                raise RuntimeError("Bad capacitance measurement; aborting I-clamp protocol.")
+        # ─ 1. build each pipette's pulse list ───────
+        pulses_by_key = {}
+        for key in keys:
+            with self.for_pipette(key):
+                try:
+                    pulses_by_key[key] = self._current_pulses(
+                        custom, startCurrentPicoAmp, endCurrentPicoAmp, stepCurrentPicoAmp)
+                except RuntimeError as exc:
+                    self.error(f"{key}: {exc}; skipping its I-clamp protocol.")
+                    continue
+                self.info(f"{key} I-clamp pulses (pA): {pulses_by_key[key]}")
+        active = [key for key in keys if key in pulses_by_key]
+        traces = {key: [] for key in active}
 
-            # Convert to absolute pF, round *down* to the nearest whole pF
-            cap_pf = int(abs(self.voltageMembraneCapacitance))
+        def amplitudes(train_index):
+            """{key: AO volts for that train, or None once a pipette is done}."""
+            return {key: ((pulses_by_key[key][train_index] * 1e-12) / self.C_CLAMP_AMP_PER_VOLT
+                          if train_index < len(pulses_by_key[key]) else None)
+                    for key in active}
 
-            # Normalised stimulus: −2 pA/pF … +10 pA/pF with 1 pA/pF increments
-            startCurrentPicoAmp = -2 * cap_pf
-            endCurrentPicoAmp   = 10 * cap_pf
-            stepCurrentPicoAmp  = cap_pf
+        if active:
+            train_count = max(len(pulses_by_key[key]) for key in active)
 
-        # Keep legacy manual mode untouched when custom=True
+            # ─ 2. park background stream ─
+            self.pause_acquisition()
+            self._close_tasks()
 
-        startCurrentPicoAmp = max(startCurrentPicoAmp, -20000)
-        endCurrentPicoAmp   = min(endCurrentPicoAmp,   20000)
+            # ─ 3. start dedicated tasks (prime buffer = 0 pA test) ──────────
+            self._setupAcquisitionCurrent(recordingTime * 1e3, dutyCycle=dutyCycle,
+                                          keys=active)   # expects ms
 
-        pulses = np.arange(startCurrentPicoAmp,
-                           endCurrentPicoAmp + stepCurrentPicoAmp,
-                           stepCurrentPicoAmp, dtype=float)
-        if 0.0 not in pulses:
-            pulses = np.sort(np.append(pulses, 0.0))
-
-        self.pulses       = pulses
-        self.pulseRange   = len(pulses)
-        self.current_protocol_data = []
-        self.info(f"I-clamp pulses (pA): {pulses}")
-
-        # ─ 2. park background stream ─
-        self.pause_acquisition()
-        for t in ("ai_task", "ao_task"):
             try:
-                getattr(self, t).stop(); getattr(self, t).close()
-            except Exception:
-                pass
+                # a) queue FIRST real pulses so they become train #2
+                self._sendSquareWaveCurrent(wave_freq, samplesPerSec,
+                                            dutyCycle, amplitudes(0), recordingTime)
 
-        # ─ 3. start dedicated tasks (prime buffer = 0 pA test) ──────────
-        self._setupAcquisitionCurrent(recordingTime * 1e3, dutyCycle=dutyCycle)   # expects ms
+                # b) wait 1 s and discard train #1 (0 pA prime)
+                self._read_train(exp_samples)
 
-        # a) queue FIRST real pulse so it will become train #2
-        next_amp_V = (pulses[0] * 1e-12) / self.C_CLAMP_AMP_PER_VOLT
-        self._sendSquareWaveCurrent(wave_freq, samplesPerSec,
-                                    dutyCycle, next_amp_V, recordingTime)
+                for idx in range(train_count):
+                    # ─── queue the NEXT pulses *before* waiting ──────────
+                    if idx + 1 < train_count:
+                        self._sendSquareWaveCurrent(wave_freq, samplesPerSec,
+                                                    dutyCycle, amplitudes(idx + 1),
+                                                    recordingTime)
 
-        # b) wait 1 s and discard train #1 (0 pA prime)
-        while self.ai_task.in_stream.avail_samp_per_chan < exp_samples:
-            self.sleep(0.002)
-        _ = self.ai_task.read(exp_samples, timeout=2.0)
+                    self.info(f"Waiting for I-clamp train {idx + 1}/{train_count}…")
 
-        try:
-            for idx, pulse in enumerate(pulses):
-                # ─── queue the NEXT pulse *before* waiting ───────────────
-                if idx + 1 < len(pulses):
-                    future_amp_V = (pulses[idx + 1] * 1e-12) \
-                                    / self.C_CLAMP_AMP_PER_VOLT
-                    self._sendSquareWaveCurrent(wave_freq, samplesPerSec,
-                                                dutyCycle, future_amp_V,
-                                                recordingTime)
+                    # ─── read it: one read for every pipette ────────────
+                    trains = self._read_train(exp_samples)
+                    tvec = np.linspace(0, fullRecTime, exp_samples, dtype=float)
+                    for key, raw in trains.items():
+                        if idx < len(pulses_by_key[key]):
+                            traces[key].append([tvec, raw[1] / self.C_CLAMP_VOLT_PER_VOLT, raw[0]])
 
-                self.info(f"Waiting for {pulse:.0f} pA train…")
+                    self.info(f"Captured I-clamp train {idx + 1}/{train_count}")
 
-                # ─── wait until exactly one full train is ready ─────────
-                while self.ai_task.in_stream.avail_samp_per_chan < exp_samples:
-                    self.sleep(0.002)
+            finally:
+                # ─ 4. restore background stream ────────────────────────
+                self._close_tasks()
+                self.resume_acquisition()
 
-                # ─── read it (matches current pulse) ────────────────────
-                raw = np.asarray(self.ai_task.read(exp_samples, timeout=2.0),
-                                 dtype=float)
-                resp = raw[1] / self.C_CLAMP_VOLT_PER_VOLT
-                read = raw[0]
-                tvec = np.linspace(0, fullRecTime, exp_samples, dtype=float)
-                self.current_protocol_data.append([tvec, resp, read])
+        results = {}
+        for key in keys:
+            pulses = pulses_by_key.get(key, np.array([], dtype=float))
+            with self.for_pipette(key):
+                self.pulses = pulses
+                self.pulseRange = len(pulses)
+                self.current_protocol_data = traces.get(key, [])
+                results[key] = (self.current_protocol_data, pulses, len(pulses))
+        return results
 
-                self.info(f"Captured {pulse:.0f} pA pulse")
-
-        finally:
-            # ─ 4. restore background stream ────────────────────────────
-            try:
-                self.ai_task.stop();  self.ao_task.stop()
-                self.ai_task.close(); self.ao_task.close()
-            except Exception:
-                pass
-            self.resume_acquisition()
-
-        return self.current_protocol_data, self.pulses, self.pulseRange
-
-    def getDataFromHoldingProtocol(self, *, rate_hz: int = 50_000, duration_s: float = 60.0):
+    @multi_pipette_protocol
+    def getDataFromHoldingProtocol(self, keys, *, rate_hz: int = 50_000, duration_s: float = 60.0):
         """
-        OLD-STYLE baseline read-out (no command output).
+        OLD-STYLE baseline read-out (no command output), every pipette in
+        ``keys`` in the same finite AI task.
 
         • Suspends the membrane-test thread.
         • Builds one finite AI-only task at 50 kS/s for 60 s
@@ -2253,9 +2685,7 @@ class NiDAQ(DAQ):
             np.ndarray:
                 [time_s, resp_V, read_V]  – identical to the legacy layout.
         """
-        import nidaqmx
-        import nidaqmx.constants as c
-        import numpy as np
+        c = nidaqmx.constants
 
         # -------------------------------------------------- 1. park background
         self.pause_acquisition()
@@ -2265,14 +2695,7 @@ class NiDAQ(DAQ):
 
             # ---------------------------------------------- 2. finite AI task
             ai = nidaqmx.Task()
-            ai.ai_channels.add_ai_voltage_chan(
-                f"{self.readDev}/{self.readChannel}",
-                terminal_config=c.TerminalConfiguration.DIFF,
-                min_val=-10.0, max_val=10.0)
-            ai.ai_channels.add_ai_voltage_chan(
-                f"{self.respDev}/{self.respChannel}",
-                terminal_config=c.TerminalConfiguration.DIFF,
-                min_val=-10.0, max_val=10.0)
+            self._add_ai_channels(ai, keys)
             ai.timing.cfg_samp_clk_timing(
                 rate=rate_hz,
                 sample_mode=c.AcquisitionType.FINITE,
@@ -2284,28 +2707,36 @@ class NiDAQ(DAQ):
                 timeout=duration_s + 2.0)
             ai.stop(); ai.close()
 
-            raw = np.array(raw, dtype=float)
-            # Keep unit conversions consistent with other V-clamp protocol paths.
-            resp = raw[1] * self.V_CLAMP_VOLT_PER_AMP
-            read = raw[0] * self.V_CLAMP_VOLT_PER_VOLT
             t = np.linspace(0, duration_s, num_samples, dtype=float)
-
-            self.holding_protocol_data = np.array([t, resp, read])
-            return self.holding_protocol_data
+            results = {}
+            for key, rows in self._split_rows(raw, keys).items():
+                # Keep unit conversions consistent with other V-clamp protocol paths.
+                with self.for_pipette(key):
+                    self.holding_protocol_data = np.array([
+                        t,
+                        rows[1] * self.V_CLAMP_VOLT_PER_AMP,
+                        rows[0] * self.V_CLAMP_VOLT_PER_VOLT,
+                    ])
+                    results[key] = self.holding_protocol_data
+            return results
 
         finally:
             # ---------------------------------------------- 3. resume stream
             self.resume_acquisition()
 
+    @multi_pipette_protocol
     def getDataFromOptogeneticProtocol(
         self,
+        keys,
         *,
         laser,
         protocol_steps: list[dict],
         rate_hz: int = 50_000,
     ):
         """
-        Modified holding protocol that records only during optogenetic "on" steps.
+        Modified holding protocol that records only during optogenetic "on"
+        steps. Each "on" step is one finite AI task covering every pipette in
+        ``keys``, so the laser fires once and every pipette records it.
 
         Returns
         -------
@@ -2350,7 +2781,7 @@ class NiDAQ(DAQ):
             except Exception:
                 pass
             t0 = time.perf_counter()
-            aligned_traces: list[list[np.ndarray]] = []
+            aligned_traces = {key: [] for key in keys}
             aligned_pulses: list[dict] = []
 
             for step in stim_timeline:
@@ -2389,7 +2820,7 @@ class NiDAQ(DAQ):
                         laser.power_off()
                         continue
 
-                    ai = self._setup_optogenetic_ai_task(rate_hz, num_samples)
+                    ai = self._setup_optogenetic_ai_task(rate_hz, num_samples, keys)
                     ai.start()
 
                     # Laser on from 1/3 to 2/3 of the recording window.
@@ -2408,14 +2839,16 @@ class NiDAQ(DAQ):
                     except Exception:
                         pass
 
-                    raw = self._read_optogenetic_ai(ai, num_samples, duration_s)
+                    rows_by_key = self._read_optogenetic_ai(ai, num_samples, duration_s, keys)
                     ai = None
 
-                    resp = raw[1] * self.V_CLAMP_VOLT_PER_AMP
-                    read = raw[0] * self.V_CLAMP_VOLT_PER_VOLT
                     t = np.linspace(0, duration_s, num_samples, dtype=float)
-
-                    aligned_traces.append([t, resp, read])
+                    for key, raw in rows_by_key.items():
+                        aligned_traces[key].append([
+                            t,
+                            raw[1] * self.V_CLAMP_VOLT_PER_AMP,
+                            raw[0] * self.V_CLAMP_VOLT_PER_VOLT,
+                        ])
                     aligned_pulses.append({
                         "wavelength": wavelength,
                         "power_percent": power_percent,
@@ -2444,30 +2877,29 @@ class NiDAQ(DAQ):
                 actual_timeline.append(entry)
 
             stim_used = actual_timeline or stim_timeline
-            if not aligned_traces:
-                aligned_traces = []
-                aligned_pulses = []
-
-            self.optogenetic_protocol_data = aligned_traces
-            self.optogenetic_stim_data = stim_used
-            if protocol_type is None and self.optogenetic_stim_data:
-                protocol_type = self.optogenetic_stim_data[0].get("protocol_type")
-            self.optogenetic_protocol_type = protocol_type
-            self.optogenetic_pulses = aligned_pulses
-            self.optogenetic_pulseRange = len(aligned_pulses)
-
+            if protocol_type is None and stim_used:
+                protocol_type = stim_used[0].get("protocol_type")
             protocol_key = self._normalize_optogenetic_protocol_key(protocol_type)
-            entry = {
-                "data": aligned_traces,
-                "pulses": aligned_pulses,
-                "pulse_range": len(aligned_pulses),
-                "stim_data": stim_used,
-                "protocol_type": protocol_type,
-                "protocol_key": protocol_key,
-            }
-            with self._optogenetic_queue_lock:
-                self.optogenetic_protocol_queue.append(entry)
-            return self.optogenetic_protocol_data, self.optogenetic_stim_data
+
+            results = {}
+            for key in keys:
+                with self.for_pipette(key):
+                    self.optogenetic_protocol_data = aligned_traces[key]
+                    self.optogenetic_stim_data = stim_used
+                    self.optogenetic_protocol_type = protocol_type
+                    self.optogenetic_pulses = list(aligned_pulses)
+                    self.optogenetic_pulseRange = len(aligned_pulses)
+                    with self._optogenetic_queue_lock:
+                        self.optogenetic_protocol_queue.append({
+                            "data": aligned_traces[key],
+                            "pulses": list(aligned_pulses),
+                            "pulse_range": len(aligned_pulses),
+                            "stim_data": stim_used,
+                            "protocol_type": protocol_type,
+                            "protocol_key": protocol_key,
+                        })
+                results[key] = (aligned_traces[key], stim_used)
+            return results
 
         finally:
             try:
@@ -2480,125 +2912,6 @@ class NiDAQ(DAQ):
             except Exception:
                 pass
             self.resume_acquisition()
-
-    def getDataFromVoltageProtocol(
-            self,
-            *,                       # keyword-only
-            wave_freq: int = 40,
-            samplesPerSec: int = 50_000,   # 50 kS/s
-            dutyCycle: float = 0.5,
-            amplitude: float = 0.5,
-            recordingTime: float = 0.025,  # 25 ms period
-            max_attempts: int = 15,
-            membrane_hold: float | None = None
-    ):
-        """
-        • Pauses the DAQAcquisitionThread (tasks keep streaming).
-        • Collects **five acceptable** traces (≤ `max_attempts` cycles).
-            – First acceptable trace populates the usual voltage-protocol
-            attributes (`voltage_protocol_data`, Rₐ, Rₘ, …).
-            – All five capacitances are averaged → `voltageMembraneCapacitance`.
-
-        • Resumes the acquisition thread.
-
-        args:
-            wave_freq (int):
-                Frequency of the square wave (Hz).
-            samplesPerSec (int):
-                Sampling rate in samples per second.
-            dutyCycle (float):
-                Fraction of period in the high state.
-            amplitude (float):
-                Command amplitude (V).
-            recordingTime (float):
-                Duration of one waveform period (s).
-            max_attempts (int):
-                Maximum number of acquisition attempts.
-            membrane_hold (float | None):
-                Holding voltage (V) for metadata annotation.
-
-        returns:
-            float | None:
-                Averaged membrane capacitance (pF), or None if no valid traces found.
-        """
-        import math, time, numpy as np
-        self.voltage_membrane_test = None
-
-
-        # ─── 1. Pause the worker thread (leave AI / AO running) ─────────
-        self._pause_evt.clear()
-        time.sleep(recordingTime * 2)        # let current cycle pass
-
-        cm_values   = []      # acceptable capacitances
-        first_saved = False
-        attempts    = 0
-
-        try:
-            while attempts < max_attempts and len(cm_values) < 5:
-                attempts += 1
-
-                # ─── 2. Grab one square-wave cycle on the live stream ──
-                result = self.getDataFromSquareWave(
-                    wave_freq, samplesPerSec, dutyCycle,
-                    amplitude, recordingTime
-                )
-                (prot_data, cmd_data,
-                totalR, memR, accR, memC) = result
-
-                # ─── 3. Acceptability check ────────────────────────────
-                good_cm = (memC is not None
-                        and math.isfinite(memC)
-                        and memC > 0
-                        and memC < 250)  # pF, arbitrary upper limit
-                self.info(f'cm: {memC:.2f} pF, ')
-
-                if good_cm:
-                    # store the first good trace exactly as before
-                    if not first_saved:
-                        (self.voltage_protocol_data,
-                        self.voltage_command_data,
-                        self.voltageTotalResistance,
-                        self.voltageMembraneResistance,
-                        self.voltageAccessResistance,
-                        self.voltageMembraneCapacitance) = result
-                        hold_mV = membrane_hold * 1e3 if membrane_hold is not None else None
-                        self.voltage_membrane_test = {
-                            "time": np.copy(prot_data[0]),
-                            "response": np.copy(prot_data[1]),
-                            "command": np.copy(cmd_data[1]),
-                            "step_mV": float(amplitude * self.V_CLAMP_VOLT_PER_VOLT * 1e3),
-                            "hold_mV": hold_mV,
-                            "color": "#000000"
-                        }
-                        first_saved = True
-
-                    cm_values.append(memC)
-                else:
-                    self.warning(f"Voltage step attempt {attempts}: "
-                                "unacceptable fit -> skipped")
-
-                # wait one extra period so traces do not overlap in FIFO
-                time.sleep(recordingTime)
-
-            if not cm_values:
-                # no acceptable trace at all
-                self.error("Voltage protocol: no acceptable trace found")
-                self.voltageMembraneCapacitance = None
-                return None
-
-            # ─── 4. Average capacitance ──────────────────────────────
-            self.voltageMembraneCapacitance = float(np.mean(cm_values))
-            self.info(f"Averages: cm: {self.voltageMembraneCapacitance:.2f} pF, ")
-
-            if len(cm_values) < 5:
-                self.warning(f"Voltage protocol collected only {len(cm_values)} "
-                            f"good traces (expected 5) within {attempts} attempts")
-
-        finally:
-            # ─── 5. Resume background acquisition ──────────────────────
-            self._pause_evt.set()
-
-        return self.voltageMembraneCapacitance
 
 # ========================================================
 #  ArduinoDAQ Subclass
@@ -2617,18 +2930,11 @@ class ArduinoDAQ(DAQ):
     V_CLAMP_VOLT_PER_VOLT = (20 * 1e-3)  # 20 mV per V (DAQ output)
     V_CLAMP_VOLT_PER_AMP = (2 * 1e-9)   # 2 V per A (DAQ input)
 
-    def __init__(self, DAQSerial=None):
-        """
-        Initialize the ArduinoDAQ with an active serial connection.
-
-        args:
-            DAQSerial (serial.Serial | None):
-                Open and configured serial connection to the Arduino device.
-
-        raises:
-            ValueError:
-                If DAQSerial is not a valid, open serial.Serial instance.
-        """
+    def __init__(self, DAQSerial=None, pipette_keys=None):
+        # Single pipette: the serial stream carries one (read, resp) pair.
+        keys = list(pipette_keys) if pipette_keys else [pipette_key_for(0)]
+        self._arduino_channel_map = build_channel_map(
+            keys[:1], channels=[{"read": "ai0", "resp": "ai1", "cmd": "ao0"}])
         if DAQSerial is not None and isinstance(DAQSerial, serial.Serial):
             self.DAQSerial = DAQSerial
             self.info(f"ArduinoDAQ initialized with serial port: {self.DAQSerial.port} at {self.DAQSerial.baudrate} baud.")
@@ -2636,31 +2942,11 @@ class ArduinoDAQ(DAQ):
             self.DAQSerial = None
             self.error("DAQSerial must be an instance of serial.Serial and already opened.")
             raise ValueError("DAQSerial must be an instance of serial.Serial and already opened.")
-        super().__init__()
+        super().__init__(channel_map=self._arduino_channel_map)
         self.info(f'Using {self.DAQSerial.port} for reading and writing.')
 
-    def _readAnalogInput(self, samplesPerSec, recordingTime):
-        """
-        Read analog input data streamed from the Arduino over serial.
-
-        Waits for "start" and "end" markers and parses incoming comma-separated
-        values into command and response voltage arrays.
-
-        args:
-            samplesPerSec (int):
-                Sampling rate in samples per second.
-            recordingTime (float):
-                Expected duration of the recording in seconds.
-
-        returns:
-            np.ndarray:
-                Array of shape (2, N) containing:
-                [command_voltage (V), response_voltage (V)].
-
-        raises:
-            RuntimeError:
-                If the serial port is not initialized.
-        """
+    def _readAnalogInput(self, samplesPerSec, recordingTime, channels=None):
+        names = self._resolve_channels(channels)
         if self.DAQSerial is None:
             self.error("Serial port not initialized.")
             raise RuntimeError("Serial port not initialized.")
@@ -2688,7 +2974,8 @@ class ArduinoDAQ(DAQ):
 
         readData = np.array(command_vals, dtype=float)
         respData = np.array(response_vals, dtype=float)
-        return np.array([readData, respData])
+        by_channel = self._rows_to_channel_dict([readData, respData], self.ai_channels)
+        return {name: by_channel[name] for name in names}
 
     def _sendSquareWave(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
         """
@@ -2821,7 +3108,9 @@ class ArduinoDAQ(DAQ):
 #  FakeDAQ Subclass 
 # ========================================================
 class FakeDAQ(DAQ):
-    """DAQ implementation used for development or testing without hardware."""
+    """DAQ implementation using recorded traces for development or testing without hardware."""
+
+    default_recorded_data = 'FakDAQ_graph_recording.csv'
 
     # Use unity conversions so that the base class computations work out of the
     # box.  These constants map DAQ units directly to physical units.
@@ -2830,131 +3119,233 @@ class FakeDAQ(DAQ):
     V_CLAMP_VOLT_PER_VOLT = 1.0
     V_CLAMP_VOLT_PER_AMP = 1.0
 
-    def __init__(self, pressureController: None | PressureController):
+    def __init__(self, pipette_keys=None, channels=None):
         """
-        Initialize the FakeDAQ with default parameters and start acquisition.
-
-        Sets a baseline resistance and begins a simulated acquisition loop.
+        pipette_keys: selected pipettes in rig order (the rig builder passes
+            these). Defaults to one pipette.
+        channels: optional list of {"read", "resp", "cmd"} names, one per
+            pipette. By default pipette i uses ai{2i} (read), ai{2i+1} (resp)
+            and ao{i} (cmd).
         """
-        super().__init__()
-        self.pressureController = pressureController
-        self.totalResistance = 1  # baseline fake resistance
-        self.targetResistance = 1e3
+        super().__init__(channel_map=build_channel_map(
+            pipette_keys,
+            channels=channels,
+            default_channels=enumerated_channels,
+        ))
+        for key in self.pipette_keys:
+            self._pipette_state(key)["totalResistance"] = 6 * 10 ** 6  # baseline fake resistance
         self._last_wave_params = None
         self._last_command = None
+        self._recorded_traces = self._load_recorded_data(self.default_recorded_data)
+        # One replay position shared by every channel: each read is one
+        # "clock tick" for all channels, like a single hardware task.
+        self._recorded_trace_index = 0
+        self._replay_lock = threading.Lock()
+        # (pipette index, row in the recorded trace) for each AI channel
+        self._fake_channel_sources = {}
+        for index, spec in enumerate(self.channel_map.values()):
+            self._fake_channel_sources[spec.read] = (index, 0)   # command row
+            self._fake_channel_sources[spec.resp] = (index, 1)   # response row
         self.start_acquisition(wave_freq=40, samplesPerSec=100000, dutyCycle=0.5,
                                 amplitude=0.5, recordingTime=0.025, interval=None)
         self.active = False
         self._simulation_thread = None
 
-    def resistance(self):
-        """
-        Return a simulated resistance value with noise.
 
-        returns:
-            float:
-                Simulated resistance in ohms.
-        """
-        # if self.gigaseal_active:
-        #     pressure = self.sim_pressure
-        #     self.totalResistance += (np.random.normal(0, 0.1e6) ** abs(pressure))
-        
-        # if self.totalResistance >= 0.999 * self.gigaseal_target:
-        #         self.totalResistance = self.gigaseal_target
-        #         self.gigaseal_active = False
-        return self.totalResistance + np.random.normal(0, 0.1)
-    
-    # def set_resistance(self, resistance):
-    #     self.totalResistance = resistance
 
-    # ------------------------------------------------------------------
-    # Hardware emulation helpers
-    # ------------------------------------------------------------------
+    def _restartAcquisition(self):
+        time.sleep(0.01)
+        self._setupAcquisition()
+        return None
+
+    def _setupAcquisition(self):
+        '''
+        Cache the signature of the fake continuous-acquisition waveform.
+        '''
+        self.createSquareWave(40, 100_000, 0.5, 0.5, 0.025)
+        self._cur_wave_freq  = 40            # matches the pre-built buffer
+        self._cur_wave_rate  = self._wave_rate
+        self._cur_wave_duty  = 0.5
+        self._cur_wave_amp   = 0.5
+        self._cur_wave_rtime = 0.025
+
+        return None
+
+    def _setupAcquisitionCurrent(self, recordingTime=500, dutyCycle=0.5):
+        """Initialize the fake current-step waveform."""
+        samplesPerSec = 100_000
+        dutyCycle     = float(dutyCycle)
+        recordingTime = (float(recordingTime) * 1e-3)  # convert ms to seconds
+        wave_freq     = 1.0 / (recordingTime)  # 1 Hz square wave
+
+        # ------------------------------------------------------------------
+        # 1. prime buffer (0 pA test pulse)
+        # ------------------------------------------------------------------
+        self.createSquareWaveCurrent(
+            wave_freq=wave_freq, samplesPerSec=samplesPerSec,
+            dutyCycle=dutyCycle, amplitude=0.0,
+            recordingTime=recordingTime)
+
+        return None
+
+
+    def _setupAcquisitionVoltage(self,
+                                 *,
+                                 wave_freq: float,
+                                 samplesPerSec: int,
+                                 dutyCycle: float,
+                                 recordingTime: float,
+                                 exp_samples: int,
+                                 buffer_trains: int):
+        """Initialize the fake voltage-step waveform."""
+
+        # ------------------------------------------------------------------
+        # 1. prime buffer (0 V step)
+        # ------------------------------------------------------------------
+        zero_wave, _, num_samples = self.createSquareWaveVoltage(
+            wave_freq=wave_freq,
+            samplesPerSec=samplesPerSec,
+            dutyCycle=dutyCycle,
+            amplitude=0.0,
+            recordingTime=recordingTime,
+            store=False,
+        )
+
+        return None
+
+    def _readAnalogInput(self, samplesPerSec, recordingTime, channels=None):
+        """Return the next recorded tick as ``{channel: samples}``."""
+        return self._read_recorded(channels)
+
+    def _read_recorded(self, channels=None):
+        """Advance the shared replay clock one tick and return every requested
+        channel from that tick, trimmed to a common length.
+
+        Pipette i replays recorded trace (tick + i), so pipettes get different
+        but simultaneous data. The read channel carries the recorded command
+        row and the resp channel the recorded response row.
+        """
+        names = self._resolve_channels(channels)
+        with self._replay_lock:
+            tick = self._recorded_trace_index
+            self._recorded_trace_index = (tick + 1) % len(self._recorded_traces)
+        rows = {}
+        for name in names:
+            pipette_index, row = self._fake_channel_sources[name]
+            trace = self._recorded_traces[(tick + pipette_index) % len(self._recorded_traces)]
+            rows[name] = trace[row]
+        length = min((values.size for values in rows.values()), default=0)
+        return {name: values[:length].copy() for name, values in rows.items()}
+
+    def _squareWaveProcessor(self, raw_data, samplesPerSec, amplitude, sweep_clip=None):
+        """Measure the recorded command amplitude before processing the trace."""
+        command = np.asarray(raw_data[0], dtype=float)
+        if command.size:
+            low, high = np.percentile(command, [5, 95])
+            amplitude = (high - low) / self.V_CLAMP_VOLT_PER_VOLT
+        return super()._squareWaveProcessor(raw_data, samplesPerSec, amplitude, sweep_clip)
+
+
     def _sendSquareWave(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
-        """
-        Generate and store a square wave command.
-        
-        args:
-            wave_freq (float):
-                Frequency of the square wave (Hz).
-            samplesPerSec (int):
-                Sampling rate in samples per second.
-            dutyCycle (float):
-                Fraction of the period spent high.
-            amplitude (float):
-                Wave amplitude.
-            recordingTime (float):
-                Duration of the waveform (s).
-
-        returns:
-            None
-        """
-        numSamples = int(samplesPerSec * recordingTime)
-        period = int(1 / wave_freq * samplesPerSec)
-        onTime = int(period * dutyCycle)
-
-        command = np.zeros(numSamples)
-        for i in range(0, numSamples, period):
-            command[i:i + onTime] = amplitude
-
+        """Generate and store a square wave command."""
+        command, rate, _ = self.createSquareWave(
+            wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime
+        )
         self._last_wave_params = (wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime)
         self._last_command = command
+        self._wave_rate = rate
         # Base class expects a task-like object; returning None is acceptable.
         return None
 
     def _sendSquareWaveCurrent(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
+        '''
+        Generate the next current-step wave
+        '''
+        wave, rate, numSamples = self.createSquareWaveCurrent(
+            wave_freq=wave_freq, samplesPerSec=samplesPerSec,
+            dutyCycle=dutyCycle, amplitude=amplitude,
+            recordingTime=recordingTime
+        )
+        self._last_command = wave
+        self._last_wave_params = (wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime)
+        return None
+
+    def _sendSquareWaveVoltage(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
         """
-        Alias for square-wave generation in current-clamp mode.
-
-        args:
-            wave_freq (float):
-                Frequency of the square wave (Hz).
-            samplesPerSec (int):
-                Sampling rate in samples per second.
-            dutyCycle (float):
-                Fraction of the period spent high.
-            amplitude (float):
-                Wave amplitude.
-            recordingTime (float):
-                Duration of the waveform (s).
-
-        returns:
-            None
+        Generate the next voltage-step wave
         """
-        return self._sendSquareWave(wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime)
+        wave, _, _ = self.createSquareWaveVoltage(
+            wave_freq=wave_freq,
+            samplesPerSec=samplesPerSec,
+            dutyCycle=dutyCycle,
+            amplitude=amplitude,
+            recordingTime=recordingTime,
+            store=False,
+        )
+        self._last_command = wave
+        self._last_wave_params = (wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime)
+        return None
 
-    def _readAnalogInput(self, samplesPerSec, recordingTime):
-        """
-        Return a simulated response to the previously generated command.
-        
-        Uses a simple ohmic model with additive Gaussian noise.
+    @staticmethod
+    def _parse_recorded_array(value):
+        text = (value or "").strip().strip("[]")
+        text = text.replace("np.float64(", "").replace(")", "")
+        return np.fromstring(text, sep=",")
 
-        args:
-            samplesPerSec (int):
-                Sampling rate in samples per second.
-            recordingTime (float):
-                Duration of the recording (s).
+    @classmethod
+    def _load_recorded_data(cls, data_path):
+        # Resolve relative to this .py file (not the working directory).
+        # If data_path is absolute, pathlib ignores the left side and uses it as-is.
+        graph_file = Path(__file__).parent / data_path
+        if not graph_file.is_file():
+            raise FileNotFoundError(f"Recorded DAQ data not found: {graph_file}")
 
-        returns:
-            np.ndarray:
-                Array of shape (2, N) containing:
-                [command_signal, response_signal].
-        """
-        numSamples = int(samplesPerSec * recordingTime)
-        if self._last_command is None or len(self._last_command) != numSamples:
-            # No command was sent; return zeros
-            command = np.zeros(numSamples)
-        else:
-            command = self._last_command
+        traces = []
+        with graph_file.open("r", newline="", encoding="utf-8-sig") as data_file:
+            reader = csv.DictReader(data_file, delimiter=";")
+            if reader.fieldnames is None:
+                raise ValueError(f"Missing header in recorded DAQ data: {graph_file}")
+            columns = {name.strip().lower(): name for name in reader.fieldnames}
+            if not {"current", "voltage"}.issubset(columns):
+                raise ValueError(f"{graph_file} must contain current and voltage columns")
+            for row in reader:
+                current = cls._parse_recorded_array(row.get(columns["current"]))
+                voltage = cls._parse_recorded_array(row.get(columns["voltage"]))
+                sample_count = min(current.size, voltage.size)
+                if sample_count:
+                    traces.append((voltage[:sample_count], current[:sample_count]))
 
-        # Simple ohmic response with noise
-        response = command / max(self.totalResistance, 1.0)
-        response += np.random.normal(0, 0.001, size=numSamples)
+        if not traces:
+            raise ValueError(f"No paired current/voltage traces found in {graph_file}")
+        return traces
 
-        return np.array([command, response], dtype=float)
+    @staticmethod
+    def _recorded_time(sample_count, rate_hz):
+        if rate_hz <= 0:
+            raise ValueError("rate_hz must be positive")
+        return np.arange(sample_count, dtype=float) / float(rate_hz)
 
+    @staticmethod
+    def _trace_targets(start, end, step):
+        if step == 0:
+            raise ValueError("step must be non-zero")
+        span = end - start
+        if span == 0:
+            return np.array([start], dtype=float)
+        step_signed = abs(step) if span > 0 else -abs(step)
+        targets = np.arange(start, end, step_signed, dtype=float)
+        if targets.size == 0 or abs(targets[-1] - end) > 1e-9:
+            targets = np.append(targets, end)
+        return targets
+
+    # --------------------------------------------------------------
+    # Protocols: each step is one read covering every requested pipette.
+    # Called as daq.<protocol>(pipettes=[...], ...) -> {pipette_key: result}.
+    # --------------------------------------------------------------
+    @multi_pipette_protocol
     def getLeakSubtraction(
             self,
+            keys,
             *,
             start_voltage: float,
             end_voltage: float,
@@ -2966,136 +3357,191 @@ class FakeDAQ(DAQ):
             pulse_recording_time: float = 0.600,
             repeats: int = 4,
     ):
-        """
-        Placeholder leak subtraction for FakeDAQ.
-
-        Does not simulate actual acquisition but computes protocol metadata.
-
-        args:
-            start_voltage (float):
-                Starting voltage of the sweep (V).
-            end_voltage (float):
-                Ending voltage of the sweep (V).
-            holding_voltage (float):
-                Holding voltage (V).
-            step_voltage (float):
-                Voltage step size (V).
-            wave_freq (float):
-                Frequency of the square wave (Hz).
-            samplesPerSec (int):
-                Sampling rate in samples per second.
-            dutyCycle (float):
-                Fraction of the waveform period spent high.
-            pulse_recording_time (float):
-                Duration of each pulse (s).
-            repeats (int):
-                Number of repeats per step.
-
-        returns:
-            list:
-                Empty list (no data collected).
-
-        raises:
-            ValueError:
-                If step_voltage is zero or repeats is non-positive.
-        """
-        self.warning("Leak subtraction is not simulated on FakeDAQ; returning empty result.")
-
+        """Average recorded traces for each target in a P/4 leak subtraction sequence."""
         if step_voltage == 0:
             raise ValueError("step_voltage must be non-zero")
         if repeats <= 0:
             raise ValueError("repeats must be positive")
+        targets = self._trace_targets(start_voltage, end_voltage, step_voltage)
+        data_by_key = {key: [] for key in keys}
+        leak_steps = []
+        leak_targets = []
 
-        span = end_voltage - start_voltage
-        step = abs(step_voltage)
-        if span == 0:
-            targets = np.array([start_voltage], dtype=float)
-        else:
-            step_signed = step if span > 0 else -step
-            targets = np.arange(start_voltage, end_voltage, step_signed, dtype=float)
-            if targets.size == 0 or abs(targets[-1] - end_voltage) > 1e-9:
-                targets = np.append(targets, end_voltage)
-
-        leak_step_values = []
-        leak_target_voltages = []
         for target in targets:
-            delta = target - holding_voltage
-            leak_step = -delta / 4.0
-            leak_step_values.append(leak_step)
-            leak_target_voltages.append(holding_voltage + leak_step)
+            leak_step = -(target - holding_voltage) / 4.0
+            leak_target = holding_voltage + leak_step
+            repeat_reads = [self._read_pipettes(keys, samplesPerSec, pulse_recording_time)
+                            for _ in range(repeats)]
+            for key in keys:
+                traces = [read[key] for read in repeat_reads]
+                # repeats come from separate reads, which can differ in length
+                sample_count = min(command.size for command, _ in traces)
+                commands = np.vstack([command[:sample_count] for command, _ in traces])
+                responses = np.vstack([response[:sample_count] for _, response in traces])
+                data_by_key[key].append({
+                    "time": self._recorded_time(sample_count, samplesPerSec),
+                    "response": responses.mean(axis=0),
+                    "command": commands.mean(axis=0),
+                    "target_voltage": target,
+                    "leak_target_voltage": leak_target,
+                    "leak_step_voltage": leak_step,
+                    "repeat_count": repeats,
+                })
+            leak_steps.append(leak_step)
+            leak_targets.append(leak_target)
 
-        self.leak_subtraction_data = []
-        self.leak_subtraction_meta = {
-            "holding_voltage": holding_voltage,
-            "targets": targets,
-            "leak_target_voltages": np.array(leak_target_voltages, dtype=float),
-            "leak_step_values": np.array(leak_step_values, dtype=float),
-            "repeats": repeats,
-            "wave_freq": float(wave_freq),
-            "pulse_recording_time": float(pulse_recording_time),
-        }
-        return self.leak_subtraction_data
-    
-    # def start_gigaseal(self, pressure: PressureController):
-    #     self.gigaseal_active = True
-    #     self.sim_pressure = pressure
+        results = {}
+        for key in keys:
+            with self.for_pipette(key):
+                self.leak_subtraction_data = data_by_key[key]
+                self.leak_subtraction_meta = {
+                    "holding_voltage": holding_voltage,
+                    "targets": targets,
+                    "leak_target_voltages": np.asarray(leak_targets, dtype=float),
+                    "leak_step_values": np.asarray(leak_steps, dtype=float),
+                    "repeats": repeats,
+                    "wave_freq": wave_freq,
+                    "pulse_recording_time": pulse_recording_time,
+                }
+            results[key] = data_by_key[key]
+        return results
 
-    def getDataFromSquareWave(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
-        resistance = self.resistance()
+    @multi_pipette_protocol
+    def getVoltageClampSweep(
+            self,
+            keys,
+            *,
+            start_voltage: float,
+            end_voltage: float,
+            holding_voltage: float,
+            step_voltage: float = 20e-3,
+            wave_freq: int = 4,
+            samplesPerSec: int = 50_000,
+            dutyCycle: float = 0.5,
+            recordingTime: float = 0.750
+    ):
+        targets = self._trace_targets(start_voltage, end_voltage, step_voltage)
+        sweeps = {key: [] for key in keys}
+        for _ in targets:
+            for key, (command, response) in self._read_pipettes(keys, samplesPerSec, recordingTime).items():
+                sweeps[key].append([
+                    self._recorded_time(command.size, samplesPerSec),
+                    response,
+                    command,
+                ])
 
-        t = np.linspace(
-            0,
-            recordingTime,
-            int(samplesPerSec * recordingTime)
+        results = {}
+        for key in keys:
+            with self.for_pipette(key):
+                self.vclamp_steps = targets
+                self.vclamp_hold_value = holding_voltage
+                self.voltage_protocol_data = sweeps[key]
+                if targets.size and self.voltage_membrane_test is not None:
+                    self.voltage_membrane_test["sweep_hold_mV"] = holding_voltage * 1e3
+            results[key] = sweeps[key]
+        return results
+
+    def _current_pulses(self, custom, startCurrentPicoAmp, endCurrentPicoAmp, stepCurrentPicoAmp):
+        """Current steps (pA) for the active pipette. The default range scales
+        with that pipette's own membrane capacitance."""
+        if not custom:
+            capacitance = self.latestMembraneCapacitance
+            if capacitance is None or not np.isfinite(capacitance) or capacitance <= 0:
+                cap_pf = max(1, int(abs(stepCurrentPicoAmp)))
+            else:
+                cap_pf = max(1, int(abs(capacitance)))
+            startCurrentPicoAmp = -2 * cap_pf
+            endCurrentPicoAmp = 10 * cap_pf
+            stepCurrentPicoAmp = cap_pf
+        if startCurrentPicoAmp is None or endCurrentPicoAmp is None:
+            raise ValueError("Current protocol start and end currents are required")
+        if stepCurrentPicoAmp <= 0:
+            raise ValueError("stepCurrentPicoAmp must be positive")
+
+        startCurrentPicoAmp = max(float(startCurrentPicoAmp), -20_000)
+        endCurrentPicoAmp = min(float(endCurrentPicoAmp), 20_000)
+        pulses = np.arange(
+            startCurrentPicoAmp,
+            endCurrentPicoAmp + stepCurrentPicoAmp,
+            stepCurrentPicoAmp,
+            dtype=float,
         )
+        if 0.0 not in pulses:
+            pulses = np.sort(np.append(pulses, 0.0))
+        return pulses
 
-        command = np.zeros_like(t)
-        response = np.zeros_like(t)
+    @multi_pipette_protocol
+    def getDataFromCurrentProtocol(self,
+                                   keys,
+                                   custom: bool = False,
+                                   factor: float | None = None,
+                                   startCurrentPicoAmp: float | None = None,
+                                   endCurrentPicoAmp: float | None = None,
+                                   stepCurrentPicoAmp: float = 10,
+                                   recordingTimeMs: float = 500,
+                                   dutyCycle: float = 0.5):
+        """Current-step protocol for several pipettes; sweep i is one read.
 
-        return (
-            (t, response),
-            (t, command),
-            resistance,      # totalR
-            self.targetResistance,   # memR
-            resistance,      # accR
-            20e-12           # memC
-        )
-    
-    def update_pressure(self, pressure):
-        self.pressureController.set_pressure(pressure)
-        
-    def tick(self, dt):
-        # if self.active:
-        pressure = self.pressureController.get_pressure()
-        currResistance = self.totalResistance
-        growth = np.exp(0.1 * abs(pressure))
-        newResistance = currResistance + (
-            growth * (1 - currResistance / self.targetResistance) * dt
-            )
-        # print(f"P={self.pressure}, growth={growth}")
-        self.totalResistance = newResistance
-        # else:
-        #     return
+        Pipettes can have different numbers of pulses (the default range
+        depends on each pipette's capacitance). Sweep i reads only pipettes
+        that still have a pulse i; on hardware the others would get a 0 command.
+        Returns ``{key: (sweeps, pulses, pulseRange)}``.
+        """
+        recording_time = float(recordingTimeMs) * 1e-3
+        if recording_time <= 0:
+            raise ValueError("recordingTimeMs must be positive")
+        pulses_by_key = {}
+        for key in keys:
+            with self.for_pipette(key):
+                pulses_by_key[key] = self._current_pulses(
+                    custom, startCurrentPicoAmp, endCurrentPicoAmp, stepCurrentPicoAmp)
 
-    def _simulation_loop(self):
-        dt = 5
-        while self.active:
-            self.tick(dt)
-            time.sleep(0.1)
-    
-    def start(self):
-        self.active = True
-        self._simulation_thread = threading.Thread(target=self._simulation_loop, daemon=True)
-        self._simulation_thread.start()
-    
-    def stop(self):
-        self.active = False
+        sweeps = {key: [] for key in keys}
+        sweep_count = max(len(pulses) for pulses in pulses_by_key.values())
+        for sweep_index in range(sweep_count):
+            stepping = [key for key in keys if sweep_index < len(pulses_by_key[key])]
+            traces = self._read_pipettes(stepping, 100_000, recording_time)
+            for key, (command_voltage, response_current) in traces.items():
+                command_current = response_current
+                response_voltage = command_voltage
+                if self.C_CLAMP_AMP_PER_VOLT not in (None, 0):
+                    command_current = command_current / self.C_CLAMP_AMP_PER_VOLT
+                if self.C_CLAMP_VOLT_PER_VOLT not in (None, 0):
+                    response_voltage = response_voltage / self.C_CLAMP_VOLT_PER_VOLT
+                sweeps[key].append([
+                    self._recorded_time(command_voltage.size, 100_000),
+                    response_voltage,
+                    command_current,
+                ])
 
-        if (
-            self._simulation_thread is not None
-            and self._simulation_thread.is_alive()
-            and self._simulation_thread is not threading.current_thread()
-        ):
-            self._simulation_thread.join(timeout=1.0)
+        results = {}
+        for key in keys:
+            pulses = pulses_by_key[key]
+            with self.for_pipette(key):
+                self.pulses = pulses
+                self.pulseRange = len(pulses)
+                self.current_protocol_data = sweeps[key]
+            results[key] = (sweeps[key], pulses, len(pulses))
+        return results
 
-        self._simulation_thread = None
+    @multi_pipette_protocol
+    def getDataFromHoldingProtocol(self, keys, *, rate_hz: int = 50_000, duration_s: float = 60.0):
+        results = {}
+        for key, (command, response) in self._read_pipettes(keys, rate_hz, duration_s).items():
+            sample_count = command.size
+            with self.for_pipette(key):
+                hold_voltage = self.holding_voltage
+                if hold_voltage is None:
+                    hold_voltage = float(np.mean(command)) if sample_count else 0.0
+                command = np.full(sample_count, hold_voltage, dtype=float)
+                self.holding_protocol_data = np.array([
+                    self._recorded_time(sample_count, rate_hz),
+                    response,
+                    command,
+                ])
+                results[key] = self.holding_protocol_data
+        return results
+
+    def _membrane_step_mV(self, command, amplitude):
+        """Measure the step from the recorded command trace."""
+        return float((np.percentile(command, 95) - np.percentile(command, 5)) * 1e3)
