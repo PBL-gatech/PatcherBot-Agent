@@ -87,22 +87,25 @@
             "params": {
                 "channels": [
                     {
-                        "read": "Dev1/ai17",
-                        "resp": "Dev1/ai19",
+                        "read": "Dev1/ai19",
+                        "resp": "Dev1/ai17",
                         "cmd": "Dev1/ao0"
                     },
                     {
-                        "read": "Dev1/ai21",
-                        "resp": "Dev1/ai23",
+                        "read": "Dev1/ai23",
+                        "resp": "Dev1/ai21",
                         "cmd": "Dev1/ao3"
                     }
                 ]
             }
         },
         "amplifier": {
-            "class": "patcherbot.devices.amplifier.multiclamp.MultiClampChannel",
+            "class": "patcherbot.devices.amplifier.multiclamp.MultiClampAmplifier",
             "params": {
-                "channel": 1
+                "channels": [
+                    1,
+                    2
+                ]
             }
         },
         "pressure": [

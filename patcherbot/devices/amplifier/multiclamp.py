@@ -21,12 +21,13 @@ import ctypes
 import functools
 import logging
 import os
+import threading
 import traceback
 import time
 
 from patcherbot.devices.amplifier.amplifier import Amplifier
 
-__all__ = ['MultiClampChannel', 'MultiClamp']
+__all__ = ['MultiClampChannel', 'MultiClamp', 'MultiClampAmplifier']
 
 NO_ERROR = 6000
 
@@ -83,9 +84,12 @@ def needs_select(func):
     """
     @functools.wraps(func)
     def wrapper(self, *args, **kwds):
-        if not MultiClampChannel.selected_device == self:
-            self.select_amplifier()
-        return func(self, *args, **kwds)
+        # One lock for every channel: selecting a channel and then talking to
+        # it must not interleave with another thread doing the same.
+        with MultiClampChannel.dll_lock:
+            if not MultiClampChannel.selected_device == self:
+                self.select_amplifier()
+            return func(self, *args, **kwds)
     return wrapper
 
 
@@ -192,17 +196,43 @@ class MultiClampChannel(Amplifier):
     all_devices = None
     # The currently selected device
     selected_device = None
+    # Serializes calls to the MultiClamp DLL across channels and threads
+    dll_lock = threading.RLock()
+    # One DLL message handler shared by every channel. The DLL remembers the
+    # Commander windows found by FindFirst/FindNext per handler, and
+    # SelectMultiClamp only works on a handler that did that search; a fresh
+    # handler per channel fails with "MultiClamp Commander is not open".
+    _shared_dll = None
+    _shared_handle = None
+    _handle_users = 0
 
     def __init__(self, **kwds):
-        self.dll = ctypes.WinDLL(os.path.join(MultiClampChannel.dll_path,
-                                              'AxMultiClampMsg.dll'))
         self.last_error = ctypes.c_int(NO_ERROR)
         self.error_msg = ctypes.create_string_buffer(256)
-        self.msg_handler = self.dll.MCCMSG_CreateObject(ctypes.byref(self.last_error))
-        self.check_error(fail=True)
-        if MultiClampChannel.all_devices is None:
-            MultiClampChannel.all_devices = self.find_amplifiers()
         self.identification = kwds
+        with MultiClampChannel.dll_lock:
+            if MultiClampChannel._shared_handle is None:
+                self.dll = ctypes.WinDLL(os.path.join(MultiClampChannel.dll_path,
+                                                      'AxMultiClampMsg.dll'))
+                self.msg_handler = self.dll.MCCMSG_CreateObject(ctypes.byref(self.last_error))
+                self.check_error(fail=True)
+                MultiClampChannel._shared_dll = self.dll
+                MultiClampChannel._shared_handle = self.msg_handler
+                MultiClampChannel.selected_device = None
+                # Search with the handler that will do the selecting.
+                MultiClampChannel.all_devices = self.find_amplifiers()
+            else:
+                self.dll = MultiClampChannel._shared_dll
+                self.msg_handler = MultiClampChannel._shared_handle
+            MultiClampChannel._handle_users += 1
+            try:
+                self._init_selected()
+            except Exception:
+                self.close()
+                raise
+
+    def _init_selected(self):
+        """Select this channel and set its initial gains (holds dll_lock)."""
         self.select_amplifier()
 
         # Sets the gains: depends on the headstage (feedback resistor)
@@ -1101,11 +1131,68 @@ class MultiClampChannel(Amplifier):
         return frequency.value
 
     def close(self):
-        """
-        Close the amplifier connection and destroy the DLL object.
-        """
-        self.dll.MCCMSG_DestroyObject(self.msg_handler)
-        self.msg_handler = None
+        """Release this channel; the shared handler goes when the last one closes."""
+        with MultiClampChannel.dll_lock:
+            if self.msg_handler is None:
+                return
+            self.msg_handler = None
+            if MultiClampChannel.selected_device is self:
+                MultiClampChannel.selected_device = None
+            MultiClampChannel._handle_users -= 1
+            if MultiClampChannel._handle_users <= 0:
+                self.dll.MCCMSG_DestroyObject(MultiClampChannel._shared_handle)
+                MultiClampChannel._shared_dll = None
+                MultiClampChannel._shared_handle = None
+                MultiClampChannel._handle_users = 0
+                # Search again on the next connection.
+                MultiClampChannel.all_devices = None
+
+
+class MultiClampAmplifier(object):
+    """
+    One MultiClamp amplifier serving several pipettes, one headstage each.
+
+    Parameters
+    ----------
+    channels
+        MultiClamp channel number for each pipette, in pipette order: entry n
+        is pipette_n's channel. ``[1, 2]`` drives pipette_0 through channel 1
+        and pipette_1 through channel 2 (MultiClamp channels count from 1).
+    identification
+        Extra identification passed to every channel (e.g. ``serial=...``)
+        when more than one amplifier is connected.
+    """
+    def __init__(self, channels=(1, 2), **identification):
+        # The rig config loader turns numeric lists into numpy float arrays, so
+        # normalise to plain ints before any truth test (``not array`` raises).
+        if isinstance(channels, (int, float)):
+            channels = [channels]
+        self.channels = [int(channel) for channel in channels]
+        if not self.channels:
+            raise ValueError("MultiClampAmplifier needs at least one channel")
+        self.headstages = []
+        for channel in self.channels:
+            try:
+                headstage = MultiClampChannel(channel=channel, **identification)
+            except Exception as exc:
+                self.close()
+                raise RuntimeError(f"MultiClamp channel {channel}: {exc}") from exc
+            # Lets callers recognise headstages of the same physical amplifier.
+            headstage.shared_amplifier = self
+            self.headstages.append(headstage)
+
+    def for_pipette(self, pipette_key):
+        """The headstage (MultiClampChannel) that drives ``pipette_key``."""
+        from patcherbot.utils.pipette_keys import pipette_index
+        index = pipette_index(pipette_key)
+        if index is None or not 0 <= index < len(self.headstages):
+            raise KeyError(f"No MultiClamp channel configured for {pipette_key!r}; "
+                           f"channels per pipette: {self.channels}")
+        return self.headstages[index]
+
+    def close(self):
+        for headstage in self.headstages:
+            headstage.close()
 
 
 
