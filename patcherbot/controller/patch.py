@@ -12,6 +12,7 @@ from patcherbot.devices.lamp import Lamp
 from patcherbot.devices.manipulator.helpers.AgentHelper import AgentHelper
 from patcherbot.devices.manipulator.helpers.Observer import Observer
 from patcherbot.utils.StateMachineLogger import StateMachineLogger, record_state
+from patcherbot.utils.multipipette_helper import pipette_index
 import logging
 from datetime import datetime
 from uuid import uuid4
@@ -45,8 +46,20 @@ class AutoPatcher(TaskController):
         laser=None,
         config: PatchConfig | None = None,
         protocol_config: ProtocolConfig | None = None,
+        pipette_key: str = "pipette_0",
+        collision_guard=None,
     ):
+        # Which pipette this controller drives. Secondary pipettes log under
+        # "<logger>.pipette_<n>" and record their attempts under
+        # "<session>/pipette_<n>/", so tools that read pipette_0's logs and
+        # attempts (rig replay, dataset builders) can tell them apart.
+        self.pipette_key = pipette_key
+        self.is_secondary_pipette = pipette_index(pipette_key) not in (None, 0)
+        if self.is_secondary_pipette:
+            self.log_name_suffix = pipette_key
         super().__init__()
+        # Collision guard (WorkspaceGuard) checking cells before phases start; None = no check.
+        self.collision_guard = collision_guard
         self.config = config if config is not None else PatchConfig(name="Patch")
         self.protocol_config = protocol_config if protocol_config is not None else ProtocolConfig(name="Protocols")
         self.amplifier = amplifier
@@ -147,13 +160,21 @@ class AutoPatcher(TaskController):
         record = request["logger"].write_origin(record)
         request["completed"](record, frame)
 
+    def check_cell_allowed(self, cell):
+        """Raise CollisionError if ``cell`` is in another pipette's workspace right now."""
+        if self.collision_guard is None or cell is None:
+            return
+        position = cell[0] if isinstance(cell, (tuple, list)) else cell
+        self.collision_guard.check_cell(self.pipette_key, position)
+
     def _get_state_recorder(self) -> StateMachineLogger:
         if self._state_recorder is None:
             self.attempt_counter += 1
             self.observer = Observer(self, attempt_id=self.attempt_counter)
             self._state_recorder = StateMachineLogger(
                 base_path="experiments/Data/state_recorder_data/",
-                attempt_id=self.attempt_counter
+                attempt_id=self.attempt_counter,
+                subfolder=self.pipette_key if self.is_secondary_pipette else None,
             )
         return self._state_recorder
 
@@ -184,6 +205,8 @@ class AutoPatcher(TaskController):
     @record_state("patch")
     def patch(self, cell=None):
         """Runs the automatic patch-clamp algorithm, including manipulator movements."""
+        # Before the try: a refused cell must not trigger the escape cleanup.
+        self.check_cell_allowed(cell)
         self._in_patch = True
         self._get_state_recorder()
 
@@ -263,6 +286,8 @@ class AutoPatcher(TaskController):
     def whole_cell(self, cell=None):
         """ method similar to patch, but starts from gigaseal stage
         """
+        # Before the try: a refused cell must not trigger the escape cleanup.
+        self.check_cell_allowed(cell)
         self._in_patch = True
         self._get_state_recorder()
 
@@ -334,11 +359,13 @@ class AutoPatcher(TaskController):
     @record_state("approach_cell")
     def approach_cell(self, cell):
         """Approach the cell from the common localization distance."""
+        self.check_cell_allowed(cell)
         return self.approach_cell_phase.run(cell)
 
     @record_state("hunt_cell")
     def hunt_cell(self, cell=None):
         """Move the pipette toward the cell plane and detect contact by resistance."""
+        self.check_cell_allowed(cell)
         return self.hunt_cell_phase.run(cell)
 
     @record_state("gigaseal")
@@ -887,11 +914,14 @@ class AutoPatcher(TaskController):
     # endregion
 
     # region Recording protocols
-    def run_protocol_matrix(self, protocol_runner):
-        """Run the interface's per-pipette protocol matrix as a controller task."""
-        self.abort_if_requested()
-        protocol_runner(self)
-        self.success_if_requested()
+    @property
+    def amplifier_group(self):
+        """Object identifying this pipette's amplifier channel.
+
+        Pipettes with the same group share a channel and must be set up one
+        after the other; different groups (headstages) can run in parallel.
+        """
+        return self.amplifier
 
     @record_state("run_protocols")
     def run_protocols(self):
@@ -964,14 +994,14 @@ class AutoPatcher(TaskController):
     # one synchronous DAQ acquisition:
     #   prepare_<name>()  amplifier setup; returns the DAQ steps as a list of
     #                     (daq_method_name, kwargs)
-    #   DAQ steps         run once for every selected pipette by the interface
+    #   DAQ steps         run once for every selected pipette by MultiPipettePatcher
     #                     (or for this pipette alone by run_<name>)
     #   finish_<name>()   amplifier cleanup
     # run_<name>() runs all three for this pipette alone.
 
     def _run_daq_steps(self, steps):
         """Run DAQ steps for this pipette only; returns this pipette's results."""
-        pipette_key = getattr(self.daq, "pipette_key", None) or self.daq.active_pipette_key
+        pipette_key = getattr(self.daq, "pipette_key", None) or self.daq.primary_pipette_key
         results = []
         for index, (method_name, kwargs) in enumerate(steps):
             if index:
@@ -1353,6 +1383,7 @@ class AutoPatcher(TaskController):
     @record_state("locate_cell")
     def locate_cell(self, cell):
         """Localize the pipette at slice_start_distance above the cell."""
+        self.check_cell_allowed(cell)
         # move stage and pipette to safe space
         self.info("Moving to safe space")
         self.move_to_safe_space()

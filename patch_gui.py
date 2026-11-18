@@ -15,7 +15,7 @@ set_global_exception_hook()
 
 from patcherbot.utils.log_utils import setup_logging
 from patcherbot.utils.RecordingStateManager import RecordingStateManager
-from patcherbot.utils.pipette_keys import pipette_label
+from patcherbot.utils.multipipette_helper import pipette_label
 from patcherbot.interface import AutoPatchInterface
 from patcherbot.interface.pipettes import PipetteInterface
 from patcherbot.interface.graph import GraphInterface
@@ -113,11 +113,11 @@ def _run_gui(manager):
         protocol_data=protocol_data,
     )
     # One GraphInterface per pipette: that pipette's DAQ view, amplifier and
-    # pressure controller (as already paired up by AutoPatchInterface).
+    # pressure controller (as already paired up by MultiPipettePatcher).
     pipette_graph_interfaces = {
         pipette_label(pipette_key): GraphInterface(
             autopatcher.amplifier,
-            patch_controller.protocol_daQs[pipette_key],
+            autopatcher.daq,
             autopatcher.pressure,
             recording_state_manager,
             laser=laser,
@@ -129,6 +129,11 @@ def _run_gui(manager):
     graphs = EPhysGraph(pipette_graph_interfaces, recording_state_manager)
     # graphs.location_on_the_screen()
     graphs.show()
+    # The live window follows the active pipette (chosen in the main window's
+    # "pipette selection" section): its bottom bar controls that pipette and
+    # the window is tinted with its colour.
+    pipette_controller.active_pipette_changed.connect(graphs.select_pipette_key)
+    graphs.select_pipette_key(pipette_controller.active_pipette)
 
     # One window per protocol showing every pipette (pipette 0 blue,
     # pipette 1 orange); data files are still written per pipette.

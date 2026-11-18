@@ -6,20 +6,56 @@ from numbers import Real
 
 import numpy as np
 from datetime import datetime
+from PyQt5 import QtCore
 
 from patcherbot.interface import TaskInterface, command, blocking_command
 from patcherbot.devices.manipulator.calibratedunit import CalibratedUnit, CalibratedStage
 from patcherbot.configs.CalibrationConfig import CalibrationConfig
+from patcherbot.controller.collision import GuardedPipetteDevice, WorkspaceGuard
 from patcherbot.devices.cellsorter import CalibratedCellSorter
+from patcherbot.utils.multipipette_helper import (
+    PipetteConfigView, keyed_pipette_entries, pipette_index, pipette_key_for,
+    validate_pipette_geometry,
+)
 import time
 
 from patcherbot.devices.manipulator.microscope import Microscope
 from patcherbot.devices.manipulator.helpers.Observer import Observer
 
+# Positions saved per pipette (manipulator XYZ, or stage XY + microscope Z for *_stage).
+_SAVED_POSITION_NAMES = ("home", "home_stage", "safe", "safe_stage", "bath", "rinse")
+
+
+def _active_position(name, doc):
+    """Property reading/writing the active pipette's saved position ``name``."""
+    def getter(self):
+        return self._saved_positions[self.active_pipette][name]
+
+    def setter(self, value):
+        self._saved_positions[self.active_pipette][name] = value
+    return property(getter, setter, doc=doc)
+
+
 class PipetteInterface(TaskInterface):
     '''
-    Controller for the stage, the microscope, a pipette, and the cell sorter.
+    Controller for the stage, the microscope, the pipettes, and the cell sorter.
+
+    Every pipette has its own CalibratedUnit (``calibrated_units[key]``),
+    its own view of the calibration config (per-pipette angles and saved
+    positions) and its own saved positions. Commands act on the *active*
+    pipette (``active_pipette``, default the first); ``calibrated_unit`` is
+    the active pipette's unit.
     '''
+    active_pipette_changed = QtCore.pyqtSignal(str)
+    # A move refused by the collision guard (the readable explanation).
+    collision_blocked = QtCore.pyqtSignal(str)
+
+    home_position = _active_position("home", "Active pipette's home position (manipulator um)")
+    home_stage_position = _active_position("home_stage", "Stage XY + microscope Z at the active pipette's home")
+    safe_position = _active_position("safe", "Active pipette's safe position (manipulator um)")
+    safe_stage_position = _active_position("safe_stage", "Stage XY + microscope Z at the active pipette's safe position")
+    cleaning_bath_position = _active_position("bath", "Active pipette's cleaning bath position")
+    rinsing_bath_position = _active_position("rinse", "Active pipette's rinsing bath position")
     def __init__(
         self,
         stage,
@@ -35,13 +71,15 @@ class PipetteInterface(TaskInterface):
         self.microscope = microscope
         self.camera = camera
         self.display_positions = None
-        self.pipette_units = dict(unit) if isinstance(unit, dict) else {"pipette_0": unit}
+        self.pipette_units = dict(unit) if isinstance(unit, dict) else {pipette_key_for(0): unit}
         if not self.pipette_units:
             raise ValueError("At least one pipette unit must be selected")
-        # This interface currently drives one patch workflow at a time, but
-        # retain every selected unit so position queries and camera rendering
-        # can address all selected pipettes.
-        unit = next(iter(self.pipette_units.values()))
+        # One patch workflow runs at a time, on the active pipette.
+        self.primary_pipette = next(iter(self.pipette_units))
+        self.active_pipette = self.primary_pipette
+        # Extra "is something running?" checks (e.g. the patch interface's
+        # task); switching pipettes is refused while any returns True.
+        self.busy_checks = []
         # Create a common calibration configuration for all stages/manipulators
         self.calibration_config = CalibrationConfig(name='Calibration')
         if calibration_data:
@@ -54,24 +92,55 @@ class PipetteInterface(TaskInterface):
             self.microscope.dev.objective_lift_um = float(self.calibration_config.objective_lift_um)
         self.calibrated_stage = CalibratedStage(stage, None, microscope, camera,
                                                 config=self.calibration_config)
-        self.calibrated_unit = CalibratedUnit(unit,
-                                                self.calibrated_stage,
-                                                microscope,
-                                                camera,
-                                                config=self.calibration_config)
-        unit_items = self.pipette_units.items()
-        primary_key = next(iter(self.pipette_units))
-        self.calibrated_units = {primary_key: self.calibrated_unit}
-        for pipette_key, pipette_unit in unit_items:
-            if pipette_key == primary_key:
-                continue
+        # Every selected pipette needs its own geometry in the calibration file.
+        # RigConfigManager already checked (and warned) before the hardware
+        # started; this repeats the check for other entry points.
+        validate_pipette_geometry(self.calibration_config, list(self.pipette_units))
+        if keyed_pipette_entries(self.calibration_config) is not None:
+            # Calibration tab: one group per selected pipette with its own
+            # angles, k, cleaning order and positions (the unused top-level
+            # values are left out).
+            self.calibration_config.show_pipettes_in_editor(list(self.pipette_units))
+        # Each pipette sees the shared config through a view of its own
+        # `pipettes.<key>` entry (angles, saved positions...).
+        self.calibrated_units = {}
+        for pipette_key, pipette_unit in self.pipette_units.items():
+            config = PipetteConfigView(self.calibration_config, pipette_key)
             self.calibrated_units[pipette_key] = CalibratedUnit(
                 pipette_unit,
                 self.calibrated_stage,
                 microscope,
                 camera,
-                config=self.calibration_config,
+                config=config,
             )
+        self._saved_positions = {key: dict.fromkeys(_SAVED_POSITION_NAMES)
+                                 for key in self.calibrated_units}
+        self._pos_before_raise = dict.fromkeys(self.calibrated_units)
+        self._tare_pipettes = {key: np.array([None, None, None])
+                               for key in self.calibrated_units}
+        # Pipette calibrations read from file but not (re)made this session;
+        # kept so write_calibration doesn't drop pipettes that aren't selected.
+        self._loaded_pipette_calibrations = {}
+        # Collision guard: a moving pipette stays on its side of every other tip. Every
+        # move command reaches the motors through a guarded device, installed
+        # on both the raw unit (used by the calibration helpers) and the
+        # calibrated unit.
+        self.collision_guard = WorkspaceGuard(
+            self.calibrated_units, self.calibrated_stage, self.calibration_config,
+            home_anchor=self._home_anchor, camera=camera,
+            on_blocked=self.collision_blocked.emit)
+        for pipette_key, calibrated_unit in self.calibrated_units.items():
+            raw_unit = self.pipette_units[pipette_key]
+            guarded = GuardedPipetteDevice(raw_unit.dev, pipette_key, raw_unit.axes,
+                                           self.collision_guard)
+            raw_unit.dev = guarded
+            calibrated_unit.dev = guarded
+            if pipette_index(pipette_key) not in (None, 0):
+                # Secondary pipettes log under "<logger>.pipette_<n>" so log
+                # readers (rig replay) can tell them from pipette_0.
+                calibrated_unit.log_name_suffix = pipette_key
+                calibrated_unit._logger = None
+                calibrated_unit.pipetteCalHelper.log_name = f"patcherbot.PipetteCalibration.{pipette_key}"
         self.calibrated_cellsorter = CalibratedCellSorter(cellsorterManip, cellsorterController, self.calibrated_stage, microscope, camera)
         self.observer = Observer(self)
         self.time_truth = datetime.now()
@@ -97,18 +166,87 @@ class PipetteInterface(TaskInterface):
         #         print('No calibration file found, need to calibrate before usage!')
 
 
-        self.cleaning_bath_position = None
         self.contact_position = None
-        self.rinsing_bath_position = None
         self.paramecium_tank_position = None
         self.timer_t0 = time.time()
-        self.pos_before_raise = None
-        self.home_position = None
-        self.home_stage_position = None
-        self.safe_position = None
-        self.safe_stage_position = None
-        self.tare_pipette = np.array([None, None, None])
         self.tare_stage = np.array([None, None, None])
+
+    # ------------------------------------------------------------------
+    # Active pipette
+    # ------------------------------------------------------------------
+    @property
+    def calibrated_unit(self):
+        """The active pipette's CalibratedUnit."""
+        return self.calibrated_units[self.active_pipette]
+
+    @property
+    def primary_calibrated_unit(self):
+        return self.calibrated_units[self.primary_pipette]
+
+    @property
+    def pos_before_raise(self):
+        return self._pos_before_raise[self.active_pipette]
+
+    @pos_before_raise.setter
+    def pos_before_raise(self, value):
+        self._pos_before_raise[self.active_pipette] = value
+
+    @property
+    def tare_pipette(self):
+        """Active pipette's display tare (raw manipulator XYZ, entries may be None)."""
+        return self._tare_pipettes[self.active_pipette]
+
+    @tare_pipette.setter
+    def tare_pipette(self, value):
+        self._tare_pipettes[self.active_pipette] = value
+
+    def pipette_tare(self, pipette_key):
+        """One pipette's display tare (raw manipulator XYZ, entries may be None)."""
+        return self._tare_pipettes[pipette_key]
+
+    def set_pipette_tare(self, pipette_key, values):
+        tare = np.asarray(self._tare_pipettes[pipette_key], dtype=object).copy()
+        for index, value in enumerate(values):
+            if value is not None:
+                tare[index] = value
+        self._tare_pipettes[pipette_key] = tare
+
+    @command(category='Manipulators',
+             description='Switch the collision guard on or off (debugging)')
+    def set_collision_guard(self, enabled):
+        self.collision_guard.set_enabled(bool(enabled))
+
+    def is_busy(self):
+        return self._current_controller is not None or any(check() for check in self.busy_checks)
+
+    @command(category='Manipulators',
+             description='Select the pipette that commands act on')
+    def set_active_pipette(self, pipette_key):
+        if pipette_key not in self.calibrated_units:
+            raise KeyError(f"Unknown pipette {pipette_key!r}; known: {list(self.calibrated_units)}")
+        if pipette_key != self.active_pipette:
+            if self.is_busy():
+                self.active_pipette_changed.emit(self.active_pipette)
+                raise RuntimeError("Wait for the current task to finish before switching pipettes.")
+            self.active_pipette = pipette_key
+            # Observer caches the unit it was built with.
+            self.observer = Observer(self)
+            self.info(f"Active pipette: {pipette_key}")
+        self.active_pipette_changed.emit(self.active_pipette)
+
+    def saved_positions(self, pipette_key=None):
+        """Copy of one pipette's saved positions (default: the active pipette)."""
+        key = self.active_pipette if pipette_key is None else pipette_key
+        return dict(self._saved_positions[key])
+
+    def _home_anchor(self, pipette_key):
+        """Tip at the image centre when pipette and stage are at home (or None)."""
+        positions = self._saved_positions[pipette_key]
+        home, home_stage = positions["home"], positions["home_stage"]
+        if home is None or home_stage is None:
+            return None
+        centre = np.array([self.camera.width / 2., self.camera.height / 2.])
+        return centre, np.asarray(home, dtype=float), np.asarray(home_stage, dtype=float)[:2]
 
     def get_pipette_positions(self):
         """Return current XYZ positions for every selected pipette."""
@@ -143,7 +281,9 @@ class PipetteInterface(TaskInterface):
              description='Move pipette in x direction by {:.0f}μm',
              default_arg=10)
     def move_pipette_x(self, distance):
-        self.calibrated_unit.relative_move(distance, axis=0)
+        # Keyboard jog: manual, never blocked by the collision guard.
+        with self.collision_guard.manual():
+            self.calibrated_unit.relative_move(distance, axis=0)
 
 
     @command(category='Manipulators',
@@ -151,28 +291,55 @@ class PipetteInterface(TaskInterface):
     def write_calibration(self):
         if not self.calibrated_stage.calibrated:
             raise RuntimeError('Stage not calibrated')
-        if not self.calibrated_unit.calibrated:
-            raise RuntimeError('Manipulator not calibrated')
 
         floor_z = self.microscope.floor_Z
         if floor_z is not None:
             if isinstance(floor_z, bool) or not isinstance(floor_z, Real) or not math.isfinite(floor_z):
                 raise ValueError('Cell floor must be a finite coordinate or unset')
             floor_z = float(floor_z)
-        
-        # concatenate home position and home stage position
-        if self.home_position is None or self.home_stage_position is None:
-            raise RuntimeError('Home position not set')   
-        if self.safe_position is None or self.safe_stage_position is None:
-            raise RuntimeError('Safe position not set')
-        
-        self.home_position = np.array(self.home_position)
-        self.home_stage_position = np.array(self.home_stage_position)   
-        self.safe_position = np.array(self.safe_position)
-        self.safe_stage_position = np.array(self.safe_stage_position)
-        self.home = np.concatenate((self.home_position, self.home_stage_position))
-        self.safe = np.concatenate((self.safe_position, self.safe_stage_position))
-    
+
+        # Every calibrated pipette with home and safe positions is saved;
+        # pipettes loaded from file but not selected now are carried over.
+        pipettes = dict(self._loaded_pipette_calibrations)
+        missing = {}
+        for key, unit in self.calibrated_units.items():
+            positions = self._saved_positions[key]
+            if not unit.calibrated:
+                missing[key] = 'Manipulator not calibrated'
+            elif positions['home'] is None or positions['home_stage'] is None:
+                missing[key] = 'Home position not set'
+            elif positions['safe'] is None or positions['safe_stage'] is None:
+                missing[key] = 'Safe position not set'
+            else:
+                pipettes[key] = {
+                    'manip': unit.save_configuration(),
+                    'home': np.concatenate((np.asarray(positions['home'], dtype=float),
+                                            np.asarray(positions['home_stage'], dtype=float))),
+                    'safe': np.concatenate((np.asarray(positions['safe'], dtype=float),
+                                            np.asarray(positions['safe_stage'], dtype=float))),
+                    'bath': (None if positions['bath'] is None
+                             else np.asarray(positions['bath'], dtype=float)),
+                }
+        if self.active_pipette in missing:
+            raise RuntimeError(f'{missing[self.active_pipette]} ({self.active_pipette})')
+        for key, reason in missing.items():
+            self.warning(f'{key} not saved to the calibration file: {reason}')
+
+        record = {
+            'version': 2,
+            'pipettes': pipettes,
+            'stage': self.calibrated_stage.save_configuration(),
+            'floor_Z': floor_z,  # Same units as set_floor(); no hardware movement.
+            'saved_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+        }
+        # Legacy single-pipette keys (manip/home/safe/bath) are always
+        # pipette_0's: the rig replay and dataset builders pair them with
+        # pipette_0's movement recording. Without pipette_0 they are left out,
+        # so those readers fail loudly instead of using another pipette's matrix.
+        legacy_key = pipette_key_for(0)
+        if legacy_key in pipettes:
+            record.update(pipettes[legacy_key])
+
         try:
             # Build the complete file path for 'calibration.pickle'
             file_path = os.path.join(self.folder_path, 'calibration.pickle')
@@ -180,101 +347,127 @@ class PipetteInterface(TaskInterface):
                 os.makedirs(self.folder_path, exist_ok=True)
                 self.folder_created = True
 
-            
             # Write calibration data to the file in the specified folder
             with open(file_path, 'wb') as f:
-                pickle.dump({
-                    'manip': self.calibrated_unit.save_configuration(),
-                    'stage': self.calibrated_stage.save_configuration(),
-                    'home': self.home,
-                    'safe': self.safe,
-                    'bath': self.cleaning_bath_position,
-                    'floor_Z': floor_z,  # Same units as set_floor(); no hardware movement.
-                    'saved_at': datetime.now().astimezone().isoformat(timespec='seconds'),
-                }, f)
-            self.info('Calibration written to file')
+                pickle.dump(record, f)
+            self.info(f'Calibration written to file for {", ".join(pipettes)}')
         except Exception as e:
             self.error(f'Error writing calibration to file: {e}')
             raise
+
+    @staticmethod
+    def _validated_matrix(config, expected_shape, name):
+        # Validate calibrated formats, not the stage's temporary 3x2 startup matrix.
+        matrix = np.asarray(config['M'], dtype=float)
+        if matrix.shape != expected_shape or not np.isfinite(matrix).all():
+            raise ValueError(
+                f'Saved {name} calibration matrix must be finite with shape '
+                f'{expected_shape}; got {matrix.shape}')
+        config = dict(config)
+        config['M'] = matrix
+        return config
+
+    @staticmethod
+    def _validated_pipette_entry(entry, key):
+        home = np.asarray(entry['home'], dtype=float).reshape(-1)
+        safe = np.asarray(entry['safe'], dtype=float).reshape(-1)
+        if home.shape != (6,) or safe.shape != (6,) or not np.isfinite(np.r_[home, safe]).all():
+            raise ValueError(f'Saved home and safe anchors of {key} must each contain six finite coordinates')
+        bath = entry.get('bath')
+        if bath is not None:
+            bath = np.asarray(bath, dtype=float)
+            if bath.shape != (3,) or not np.isfinite(bath).all():
+                raise ValueError(f'Saved bath position of {key} must contain three finite coordinates')
+        manip = PipetteInterface._validated_matrix(entry['manip'], (3, 3), f'{key} manip')
+        return dict(manip=manip, home=home, safe=safe, bath=bath)
 
     @command(category='Manipulators',
                 description='read most recent calibration from file')
     def read_calibration(self, config_filename='calibration.pickle'):
         '''
         Read calibration from file.
+
+        Version-2 files hold one entry per pipette; older files hold one
+        pipette, which is loaded as the primary pipette. Returns the keys of
+        the pipettes that were loaded.
         '''
-        if os.path.isfile(config_filename):
-            with open(config_filename, 'rb') as f:
-                cal = pickle.load(f)
-                floor_z = cal.get('floor_Z')
-                if floor_z is not None:
-                    if isinstance(floor_z, bool) or not isinstance(floor_z, Real) or not math.isfinite(floor_z):
-                        raise ValueError('Saved cell floor must be a finite coordinate or unset')
-                    floor_z = float(floor_z)
-                home = np.asarray(cal['home'], dtype=float).reshape(-1)
-                safe = np.asarray(cal['safe'], dtype=float).reshape(-1)
-                if home.shape != (6,) or safe.shape != (6,) or not np.isfinite(np.r_[home, safe]).all():
-                    raise ValueError('Saved home and safe anchors must each contain six finite coordinates')
-                if floor_z is None:
-                    # Home contains pipette XYZ followed by stage XYZ, all in micrometres.
-                    delta = self.calibration_config.home_position_delta_um
-                    if isinstance(delta, bool) or not isinstance(delta, Real) or not math.isfinite(delta):
-                        raise ValueError('Home position offset must be finite')
-                    floor_z = float(home[5]) - float(delta)
-                    if not math.isfinite(floor_z):
-                        raise ValueError('Inferred cell floor must be finite')
-                # Validate calibrated formats, not the stage's temporary 3x2 startup matrix.
-                for key, expected_shape in (('manip', (3, 3)), ('stage', (2, 2))):
-                    matrix = np.asarray(cal[key]['M'], dtype=float)
-                    if matrix.shape != expected_shape or not np.isfinite(matrix).all():
-                        raise ValueError(
-                            f'Saved {key} calibration matrix must be finite with shape '
-                            f'{expected_shape}; got {matrix.shape}')
-                    cal[key]['M'] = matrix
-                bath = cal.get('bath')
-                if bath is not None:
-                    bath = np.asarray(bath, dtype=float)
-                    if bath.shape != (3,) or not np.isfinite(bath).all():
-                        raise ValueError('Saved bath position must contain three finite coordinates')
-                self.calibrated_unit.load_configuration(cal['manip'])
-                self.calibrated_stage.load_configuration(cal['stage'])
-                self.calibrated_unit._tip_reference = None
-                self.calibrated_unit._trusted_tip_reference = None
-                self.home_position = home[:3].copy()
-                self.home_stage_position = home[3:].copy()
-                self.safe_position = safe[:3].copy()
-                self.safe_stage_position = safe[3:].copy()
-                self.cleaning_bath_position = bath
-                self.microscope.floor_Z = floor_z
-
-                source_saved_at = cal.get('saved_at')
-                try:
-                    if not isinstance(source_saved_at, str):
-                        source_saved_at = None
-                    else:
-                        datetime.fromisoformat(source_saved_at)
-                except ValueError:
-                    source_saved_at = None
-                source_file = os.path.abspath(config_filename)
-                self.loaded_calibration_reference = {
-                    'source_file': source_file,
-                    'source_saved_at': source_saved_at,
-                    'source_session': os.path.basename(os.path.dirname(source_file)),
-                    'reloaded_at': datetime.now().astimezone().isoformat(timespec='seconds'),
-                }
-                self.info(
-                    f"Calibration reloaded from {source_file}; "
-                    f"file saved at: {source_saved_at or 'unknown'}; "
-                    f"source session folder: {self.loaded_calibration_reference['source_session']}; "
-                    f"reloaded at: {self.loaded_calibration_reference['reloaded_at']}")
-
-                print('Loaded calibration from file!')
-                print('Manipulator calibration:')
-                print(cal['manip'])
-                print('Stage calibration:')
-                print(cal['stage'])
-        else:
+        if not os.path.isfile(config_filename):
             raise RuntimeError('No calibration file found, need to calibrate before usage!')
+        with open(config_filename, 'rb') as f:
+            cal = pickle.load(f)
+
+        # ---- validate everything before changing any state ----
+        floor_z = cal.get('floor_Z')
+        if floor_z is not None:
+            if isinstance(floor_z, bool) or not isinstance(floor_z, Real) or not math.isfinite(floor_z):
+                raise ValueError('Saved cell floor must be a finite coordinate or unset')
+            floor_z = float(floor_z)
+        raw_entries = cal.get('pipettes') or {pipette_key_for(0): cal}  # legacy file = pipette_0
+        entries = {key: self._validated_pipette_entry(entry, key)
+                   for key, entry in raw_entries.items()}
+        stage_config = self._validated_matrix(cal['stage'], (2, 2), 'stage')
+        if floor_z is None:
+            # Home contains pipette XYZ followed by stage XYZ, all in micrometres.
+            reference = entries.get(self.primary_pipette) or next(iter(entries.values()))
+            delta = self.calibration_config.home_position_delta_um
+            if isinstance(delta, bool) or not isinstance(delta, Real) or not math.isfinite(delta):
+                raise ValueError('Home position offset must be finite')
+            floor_z = float(reference['home'][5]) - float(delta)
+            if not math.isfinite(floor_z):
+                raise ValueError('Inferred cell floor must be finite')
+
+        # ---- apply ----
+        self.calibrated_stage.load_configuration(stage_config)
+        self.microscope.floor_Z = floor_z
+        loaded = []
+        self._loaded_pipette_calibrations = {}
+        for key, entry in entries.items():
+            unit = self.calibrated_units.get(key)
+            if unit is None:
+                # Not selected this session: keep it so the next write keeps it.
+                self._loaded_pipette_calibrations[key] = raw_entries[key]
+                continue
+            unit.load_configuration(entry['manip'])
+            unit._tip_reference = None
+            unit._trusted_tip_reference = None
+            positions = self._saved_positions[key]
+            positions['home'] = entry['home'][:3].copy()
+            positions['home_stage'] = entry['home'][3:].copy()
+            positions['safe'] = entry['safe'][:3].copy()
+            positions['safe_stage'] = entry['safe'][3:].copy()
+            positions['bath'] = entry['bath']
+            loaded.append(key)
+        not_loaded = [key for key in self.calibrated_units if key not in entries]
+        if not_loaded:
+            self.warning(f'Calibration file has no entry for {", ".join(not_loaded)}; '
+                         f'calibrate before using {"it" if len(not_loaded) == 1 else "them"}')
+
+        source_saved_at = cal.get('saved_at')
+        try:
+            if not isinstance(source_saved_at, str):
+                source_saved_at = None
+            else:
+                datetime.fromisoformat(source_saved_at)
+        except ValueError:
+            source_saved_at = None
+        source_file = os.path.abspath(config_filename)
+        self.loaded_calibration_reference = {
+            'source_file': source_file,
+            'source_saved_at': source_saved_at,
+            'source_session': os.path.basename(os.path.dirname(source_file)),
+            'reloaded_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+            'pipettes': list(loaded),
+        }
+        # Keep this line's format: the rig replay parses
+        # "Calibration reloaded from <file>; file saved at:" to find the file.
+        self.info(
+            f"Calibration reloaded from {source_file}; "
+            f"file saved at: {source_saved_at or 'unknown'}; "
+            f"source session folder: {self.loaded_calibration_reference['source_session']}; "
+            f"reloaded at: {self.loaded_calibration_reference['reloaded_at']}")
+        self.info(f"Calibration loaded for: {', '.join(loaded) or 'no selected pipette'}")
+        self.check_calibration_geometry()
+        return loaded
 
     @command(category='Manipulators',
              description='write the current tared position to file',
@@ -289,17 +482,21 @@ class PipetteInterface(TaskInterface):
                 os.makedirs(self.folder_path, exist_ok=True)
                 self.folder_created = True
 
-            # Write tare data to the file in the specified folder
+            # tare.pickle keeps exactly {'pipette', 'stage'} (the experiment
+            # book only accepts that), with 'pipette' = pipette_0's tare. The
+            # other pipettes' display tares go to tare_pipettes.pickle.
             with open(file_path, 'wb') as f:
                 pickle.dump({
-                    'pipette': self.tare_pipette,
+                    'pipette': self._tare_pipettes.get(pipette_key_for(0), np.array([None] * 3)),
                     'stage': self.tare_stage,
                 }, f)
+            with open(os.path.join(self.folder_path, 'tare_pipettes.pickle'), 'wb') as f:
+                pickle.dump(dict(self._tare_pipettes), f)
             self.info('Tare position written to file')
         except Exception as e:
             self.error(f'Error writing tare position to file: {e}')
             raise
-    
+
     @command(category='Manipulators',
                 description='recalibrate manipulator offset while preserving matrix')
     def recalibrate_manipulator(self):
@@ -309,13 +506,17 @@ class PipetteInterface(TaskInterface):
              description='Move pipette in y direction by {:.0f}μm',
              default_arg=10)
     def move_pipette_y(self, distance):
-        self.calibrated_unit.relative_move(distance, axis=1)
+        # Keyboard jog: manual, never blocked by the collision guard.
+        with self.collision_guard.manual():
+            self.calibrated_unit.relative_move(distance, axis=1)
 
     @command(category='Manipulators',
              description='Move pipette in z direction by {:.0f}μm',
              default_arg=-1000)
     def move_pipette_z(self, distance):
-        self.calibrated_unit.relative_move(distance, axis=2)
+        # Keyboard jog: manual, never blocked by the collision guard.
+        with self.collision_guard.manual():
+            self.calibrated_unit.relative_move(distance, axis=2)
 
     @command(category='Manipulators',
              description='Move pipette in xyz direction by {:.0f}μm',
@@ -367,7 +568,92 @@ class PipetteInterface(TaskInterface):
                       description='Calibrate manipulator',
                       task_description='Calibrating manipulator')
     def calibrate_manipulator(self):
+        self._warn_other_tips_in_view()
         self.execute([self.calibrated_unit.calibrate_pipette])
+        self.check_calibration_geometry()
+
+    def check_calibration_geometry(self, angle_tolerance_deg=15.0, scale_tolerance=0.25):
+        """Compare each calibrated pipette's measured stage -> manipulator map
+        with the one its calibration-file geometry gives (k * Rz * flips, used
+        by Follow Stage and locate_cell). Returns the warnings.
+
+        The calibration predicts the map G = inv(M_pipette) @ M_stage, up to an
+        overall sign (which depends on conventions that are not verified here).
+        That sign doesn't affect the handedness (det of a 2x2 is unchanged by
+        negation) or the scale, and leaves the angle known modulo 180 deg, so
+        those three are what is checked.
+        """
+        stage = self.calibrated_stage
+        if not getattr(stage, "calibrated", False):
+            return []
+        warnings = []
+        for key, unit in self.calibrated_units.items():
+            if not unit.calibrated:
+                continue
+            try:
+                stage_map = np.asarray(stage.M, dtype=float)[:2, :2]
+                pipette_map = np.asarray(unit.M, dtype=float)[:2, :2]
+                measured = np.linalg.solve(pipette_map, stage_map)
+                config = unit.config
+                flips = np.diag([-1.0 if config.stage_x_axis_flip else 1.0,
+                                 -1.0 if config.stage_y_axis_flip else 1.0])
+                angle = float(config.pipette_z_rotation)
+                k_scale = float(config.pipette_k_scale)
+            except (AttributeError, TypeError, ValueError, IndexError, np.linalg.LinAlgError):
+                continue
+            det = float(np.linalg.det(measured))
+            if not np.isfinite(det) or abs(det) < 1e-12:
+                continue
+            problems = []
+            if np.sign(det) != np.sign(np.linalg.det(flips)):
+                problems.append(
+                    f"its calibration is {'a mirror image of' if det < 0 else 'a plain rotation of'} the "
+                    f"stage axes, but stage_x_axis_flip={bool(config.stage_x_axis_flip)} / "
+                    f"stage_y_axis_flip={bool(config.stage_y_axis_flip)} say the opposite: toggle one "
+                    f"of pipettes.{key}.stage_x_axis_flip / stage_y_axis_flip (no pipette_z_rotation "
+                    f"can make up for it), then re-check the angle with Follow Stage")
+            else:
+                unflipped = measured @ flips          # = +/- k * Rz(angle)
+                measured_angle = math.degrees(math.atan2(unflipped[1, 0] - unflipped[0, 1],
+                                                         unflipped[0, 0] + unflipped[1, 1]))
+                error = (measured_angle - angle + 90.0) % 180.0 - 90.0
+                if abs(error) > angle_tolerance_deg:
+                    problems.append(
+                        f"its calibration puts the rotation at about {angle + error:.1f} deg "
+                        f"(or that +/- 180), but pipettes.{key}.pipette_z_rotation = {angle:g}")
+            measured_scale = math.sqrt(abs(det))
+            if k_scale and abs(measured_scale / abs(k_scale) - 1.0) > scale_tolerance:
+                problems.append(
+                    f"its calibration gives about {measured_scale:.2f} pipette um per stage um, but "
+                    f"pipettes.{key}.pipette_k_scale = {k_scale:g}")
+            if problems:
+                message = (f"{key}: " + "; ".join(problems) + ". Follow Stage and locate_cell move "
+                           f"{key} with the calibration-file values, so check them with Follow Stage "
+                           f"(if this calibration is right).")
+                self.warning(message)
+                warnings.append(message)
+        return warnings
+
+    def _warn_other_tips_in_view(self):
+        """Calibration detects one tip with no expected position, so another
+        pipette in the field of view can be picked up instead."""
+        for key, unit in self.calibrated_units.items():
+            if key == self.active_pipette:
+                continue
+            if not unit.calibrated:
+                self.warning(f'Calibrating {self.active_pipette}: make sure {key} is out of view '
+                             f'(its position is unknown).')
+                continue
+            try:
+                anchor = (getattr(unit, '_tip_reference', None)
+                          or getattr(unit, '_trusted_tip_reference', None)
+                          or self._home_anchor(key))
+                x, y = unit.reference_position(anchor=anchor)[:2]
+            except Exception:
+                continue
+            if 0 <= x < self.camera.width and 0 <= y < self.camera.height:
+                self.warning(f'Calibrating {self.active_pipette}: {key} looks to be in view '
+                             f'(~{x:.0f}, {y:.0f} px); move it out of view first.')
 
     @blocking_command(category='Manipulators',
                       description='Detect the pipette',
@@ -436,6 +722,10 @@ class PipetteInterface(TaskInterface):
                     description='Raise the pipette high enough to insert the coverslip',
                     task_description='Raising the pipette high enough to insert the coverslip')
     def raise_pipette(self, raise_distance = 1000):
+        with self.collision_guard.manual():  # manual: never blocked by the collision guard
+            self._raise_pipette()
+
+    def _raise_pipette(self):
         if self.pos_before_raise is None:
             self.pos_before_raise = self.calibrated_unit.dev.position()
             position = np.array([self.pos_before_raise[0], self.pos_before_raise[1], 0])
@@ -447,6 +737,10 @@ class PipetteInterface(TaskInterface):
                 description='Lower the pipette after inserting the coverslip',
                 task_description='Lowering the pipette after inserting the coverslip')
     def lower_pipette(self):
+        with self.collision_guard.manual():  # manual: never blocked by the collision guard
+            self._lower_pipette()
+
+    def _lower_pipette(self):
         if self.pos_before_raise is not None:
             self.execute(self.calibrated_unit.absolute_move, argument=self.pos_before_raise)
             self.pos_before_raise = None

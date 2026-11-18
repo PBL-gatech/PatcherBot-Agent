@@ -102,3 +102,5 @@ experiments/Datasets/temp_dataset.hdf5
 !/tests/test_multi_pressure.py
 !/tests/test_pressure_graph.py
 !/tests/test_pressure_startup.py
+!/tests/test_multipipette_helper.py
+!/tests/test_multipipette_motion.py

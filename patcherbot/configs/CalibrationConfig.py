@@ -3,7 +3,7 @@
 Calibration configuration parameters for manipulator units.
 """
 import param
-from .Config import Config, NumberWithUnit, Number, Boolean, Tuple, List
+from .Config import Config, NumberWithUnit, Number, Boolean, Tuple, List, EditorGrid, editor_names
 
 __all__ = ["CalibrationConfig"]
 
@@ -33,10 +33,14 @@ class CalibrationConfig(Config):
     pipette_diag_move = NumberWithUnit(200, unit="um",
                                      doc="x, y dist to move for pipette cal.",
                                      bounds=(50, 10000))
+    # The flips set the handedness of a pipette's stage -> manipulator map
+    # (applied before pipette_z_rotation in CalibratedUnit.rotate, the only
+    # reader). Per pipette in a `pipettes:` section: manipulators mounted on
+    # opposite sides of the rig can be mirror images of each other.
     stage_x_axis_flip = Boolean(False,
-                                doc="Flip the x axis of the stage")
+                                doc="Flip stage x before rotating a stage move into pipette axes")
     stage_y_axis_flip = Boolean(True,
-                                doc="Flip the y axis of the stage")
+                                doc="Flip stage y before rotating a stage move into pipette axes")
     pipette_z_rotation = NumberWithUnit(-60.75, unit="degrees",
                                 doc="Rotation of the pipette in the xy plane (degrees)",
                                 bounds=(-360, 360))
@@ -47,7 +51,7 @@ class CalibrationConfig(Config):
                                 item_type=str,
                                 doc="Axis command order for cleaning approach; safe-space return uses reverse order")
     pipette_k_scale = Number(1.0,
-                                doc="Scaling factor for pipette movement",
+                                doc="Pipette um per stage um (scales the rotated stage move)",
                                 bounds=(-10.0, 10.0))
 
     microscope_units_per_um = Number(5.0,
@@ -79,6 +83,19 @@ class CalibrationConfig(Config):
     # reader_scale, and applies to the rig's pressure[i] controller.
     pressure_calibrations = List(default=[],
                                  doc="Per-pipette pressure calibration overrides")
+    # Per-pipette values, keyed by pipette: {"pipette_0": {...}, "pipette_1": {...}}.
+    # The allowed/required fields are multipipette_helper.PER_PIPETTE_CALIBRATION_FIELDS;
+    # read through multipipette_helper.PipetteConfigView. Empty = single-pipette
+    # file, whose top-level values below are pipette_0's. When present, the
+    # top-level geometry/position values are not used by any pipette.
+    pipettes = param.Dict(default={},
+                          doc="Per-pipette calibration values keyed by pipette (pipette_0, ...)")
+    collision_tolerance_um = NumberWithUnit(
+        100, unit="um", bounds=(0, 10000),
+        doc="How far short of the line through another pipette's tip a moving pipette must stay")
+    collision_velocity_lookahead_s = NumberWithUnit(
+        0.5, unit="s", bounds=(0, 10),
+        doc="How far ahead the collision guard projects velocity commands")
     pipette_detector_type = param.Selector(default="v5", objects=["v5", "yolo1"],
                                            doc="Pipette detector type (restart required)")
     pipette_detector_device = param.String(default="auto",
@@ -140,4 +157,63 @@ class CalibrationConfig(Config):
         ("Display", ["position_update", "record_overlays"]),
         ("Pressure", ["native_zero", "native_per_mbar", "reader_offset", "reader_scale"]),
         ("Positions", ["home_position", "home_position_stage", "safe_position", "safe_position_stage", "bath_position", "safe_position_delta_um", "home_position_delta_um"]),
+        ("Collision", ["collision_tolerance_um", "collision_velocity_lookahead_s"]),
     ]
+
+    # ---- per-pipette values in the config editor ----
+    # Editor rows named "<pipette_key>.<field>" (e.g. "pipette_1.pipette_z_rotation")
+    # show and edit that pipette's own entry in ``pipettes``.
+
+    def show_pipettes_in_editor(self, pipette_keys):
+        """Show the per-pipette values in "Pipette Calibration" as a table with
+        one column per selected pipette (after the shared pipette rows). The
+        top-level per-pipette values are left out everywhere: no pipette uses
+        them once the file has a ``pipettes:`` section."""
+        from patcherbot.utils.multipipette_helper import (
+            PER_PIPETTE_CALIBRATION_FIELDS, PIPETTE_GEOMETRY_FIELDS, PIPETTE_POSITION_FIELDS,
+            pipette_label,
+        )
+        keys = list(pipette_keys)
+        grid = EditorGrid(keys, [pipette_label(key) for key in keys],
+                          list(PIPETTE_GEOMETRY_FIELDS + PIPETTE_POSITION_FIELDS))
+        hidden = set(PER_PIPETTE_CALIBRATION_FIELDS)
+        categories = []
+        for category, fields in type(self).categories:
+            shown = [name for name in fields if name not in hidden]
+            if category == "Pipette Calibration":
+                shown.append(grid)
+            if shown:
+                categories.append((category, shown))
+        self.categories = categories
+
+    @staticmethod
+    def _split_editor_name(name):
+        key, _, field = name.partition(".")
+        return (key, field) if field else (None, name)
+
+    def editor_param(self, name):
+        """The param object describing editor row ``name``."""
+        return self.param[self._split_editor_name(name)[1]]
+
+    def editor_get(self, name):
+        key, field = self._split_editor_name(name)
+        if key is None:
+            return getattr(self, field)
+        from patcherbot.utils.multipipette_helper import PipetteConfigView
+        return getattr(PipetteConfigView(self, key), field)
+
+    def editor_set(self, name, value):
+        key, field = self._split_editor_name(name)
+        if key is None:
+            setattr(self, field, value)
+            return
+        from patcherbot.utils.multipipette_helper import PipetteConfigView
+        setattr(PipetteConfigView(self, key), field, value)
+
+    def editor_names_for_change(self, changed):
+        """Editor rows whose value may change when parameter ``changed`` is set
+        (setting ``pipettes`` changes every per-pipette row)."""
+        if changed == "pipettes":
+            return [name for _, fields in self.categories
+                    for name in editor_names(fields) if "." in name]
+        return [changed]
