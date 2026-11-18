@@ -1,15 +1,3 @@
-"""
-Module providing pipette detection, focuser utilities, and lazy-loading cell segmentors.
-
-This module exports the following classes:
-
-- PipetteDetector, PipetteDetector1, PipetteDetector2: Classes for detecting pipette positions in images.
-- PipetteFocuser: Class for controlling pipette focus.
-- CellSegmentor2, CellSegmentor3: Lazily loaded classes for cell segmentation (imported on demand).
-
-Lazy loading of CellSegmentor2 and CellSegmentor3 is implemented via __getattr__ to reduce
-startup overhead and avoid circular imports.
-"""
 from __future__ import absolute_import
 
 import importlib.util

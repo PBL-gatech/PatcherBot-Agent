@@ -1,7 +1,5 @@
 # patch_gui.py
 import faulthandler
-
-from patcherbot.utils import FileLogger
 faulthandler.enable()
 # faulthandler.dump_traceback_later(5)
 
@@ -21,46 +19,15 @@ from patcherbot.utils.pipette_keys import pipette_label
 from patcherbot.interface import AutoPatchInterface
 from patcherbot.interface.pipettes import PipetteInterface
 from patcherbot.interface.graph import GraphInterface
-from patcherbot.gui.graph import EPhysGUI, EPhysGraph, CurrentProtocolGraph, VoltageProtocolGraph, LeakSubtractionGraph, HoldingProtocolGraph, OptogeneticStimProtocolGraph, OptogeneticWavelengthProtocolGraph
+from patcherbot.gui.graph import EPhysGraph, CurrentProtocolGraph, VoltageProtocolGraph, LeakSubtractionGraph, HoldingProtocolGraph, OptogeneticStimProtocolGraph, OptogeneticWavelengthProtocolGraph
 from patcherbot.gui.patch import PatchGui
 from rig_setup.rig_config import RigConfigError, RigConfigManager
 from rig_setup.rig_selector import RigSelectorDialog
 from patcherbot.devices.camera.FakeCalCamera import FakeCalCamera
-from patcherbot.utils.CameraRecordingSession import CameraRecordingSession
-from patcherbot.utils.GraphRecorder import GraphRecorder
 
 setup_logging()  # Log to the standard console as well
 
-def create_protocol_graphs(graph_interface, recording_state_manager):
-    return {
-        "current": CurrentProtocolGraph(
-            graph_interface,
-            recording_state_manager,
-        ),
-        "voltage": VoltageProtocolGraph(
-            graph_interface,
-            recording_state_manager,
-        ),
-        "leak_subtraction": LeakSubtractionGraph(
-            graph_interface,
-            recording_state_manager,
-        ),
-        "holding": HoldingProtocolGraph(
-            graph_interface,
-            recording_state_manager,
-        ),
-        "optogenetic_stim": OptogeneticStimProtocolGraph(
-            graph_interface,
-            recording_state_manager,
-        ),
-        "optogenetic_wavelength": OptogeneticWavelengthProtocolGraph(
-            graph_interface,
-            recording_state_manager,
-        ),
-    }
-
 def main():
-    """Own rig resources through startup failures, GUI shutdown, and exceptions."""
     manager = RigConfigManager()
     try:
         _run_gui(manager)
@@ -69,35 +36,14 @@ def main():
 
 
 def _run_gui(manager):
-    """
-    Starts the Patch GUI application and prepares the rig for use.
-
-    This function creates the graphical applications, prompts the user to select a rig configuration, 
-    builds all required hardware device objects (stage, microscope, amplifier, etc.), and connects them to
-    the appropriate controller and interface classes.
-
-    It then creates the main window and signal graph displays, links all components together, and starts the Qt
-    event loop so the program can respond to user input.
-
-    If any configuration or hardware initialization step fails, the error is displayed and the program exists
-    safely.
-
-    Raises:
-        RigConfigError: If the selected rig configuration is invalid or incomplete.
-        Exception: If any other error occurs during initialization.
-    """
     app = QApplication(sys.argv)
-    # Stop acquisition before releasing shared ports on normal Qt shutdown.
-    # main() also cleans up if startup or the event loop raises unexpectedly.
     app.aboutToQuit.connect(manager.close_devices)
     manager.ensure_default_config()
 
     selector = RigSelectorDialog(manager)
     if selector.exec_() != selector.Accepted:
         return
-
     config_path = selector.selected_path or manager.default_config_path()
-    active_pipette_count = selector.selected_pipette_count
 
     try:
         config_data = manager.load_config(config_path)
@@ -138,6 +84,13 @@ def _run_gui(manager):
     laser = rig_devices["laser"]
 
     recording_state_manager = RecordingStateManager()
+    calibration_data = None
+    patch_data = None
+    protocol_data = None
+    if isinstance(config_data, dict):
+        calibration_data = config_data.get("_resolved_calibration", config_data.get("calibration"))
+        patch_data = config_data.get("_resolved_patch", config_data.get("patch"))
+        protocol_data = config_data.get("_resolved_protocol", config_data.get("protocol"))
 
     pipette_controller = PipetteInterface(
         stage,
@@ -154,8 +107,10 @@ def _run_gui(manager):
         pressures,
         pipette_controller,
         recording_state_manager,
-        folder_path="experiments/Data/rig_recorder_data/",
-        recorder_filename="rig_recording",
+        lamp,
+        laser=laser,
+        config_data=patch_data,
+        protocol_data=protocol_data,
     )
     # One GraphInterface per pipette: that pipette's DAQ view, amplifier and
     # pressure controller (as already paired up by AutoPatchInterface).
@@ -197,10 +152,7 @@ def _run_gui(manager):
 
     gui.initialize()
     gui.show()
-    try:
-        ret = app.exec_()
-    finally:
-        graph_recorder.close()
+    ret = app.exec_()
     sys.exit(ret)
 
 if __name__ == "__main__":

@@ -178,19 +178,6 @@ class DAQAcquisitionThread(threading.Thread):
     """
     def __init__(self, daq, wave_freq=40, samplesPerSec=100000, dutyCycle=0.5,
                  amplitude=0.5, recordingTime=0.025, callback=None, interval=None):
-        """
-        Initialize the acquisition thread and configure acquisition parameters.
-
-        args:
-            daq: DAQ interface instance.
-            wave_freq (float): Square wave frequency in Hz.
-            samplesPerSec (int): Sampling rate.
-            dutyCycle (float): Duty cycle (0–1).
-            amplitude (float): Signal amplitude.
-            recordingTime (float): Acquisition duration per cycle.
-            callback (callable | None): Optional callback for processed data.
-            interval (float | None): Time between acquisitions.       
-        """
         super().__init__(daemon=True)
         self.daq = daq
         self._pause_evt = daq._pause_evt     # set == allowed to run
@@ -206,7 +193,6 @@ class DAQAcquisitionThread(threading.Thread):
         self._last_data_queue = collections.deque(maxlen=1)
         self._fail_streak = 0           # consecutive bad-fit counter
         self._fail_limit  = 3           # restart after 3 misses
-        self._acquisition_id = 0
 
     def run(self):
         """
@@ -467,34 +453,13 @@ class DAQ(TaskController):
         return {key: (data[spec.read], data[spec.resp]) for key, spec in zip(keys, specs)}
 
     def setCellMode(self, mode: bool) -> None:
-        """
-        Set the DAQ operating mode.
-
-        Args:
-            mode: True for cell mode, False for bath mode.
-        """
         self.cellMode = mode
         self.info(f"Setting cell mode to {mode} ({self.active_pipette_key})")
 
     def getCellMode(self) -> bool:
-        """
-        Get the current DAQ operating mode.
-
-        Returns:
-            bool: True if in cell mode, False if in bath mode.
-        """
         return self.cellMode
 
     def _normalize_optogenetic_protocol_key(self, protocol_type):
-        """
-        Normalize an optogenetic protocol identifier into a lowercase string key.
-
-        Args:
-            protocol_type: Protocol identifier, enum, or string.
-
-        Returns:
-            str: Normalized protocol key.
-        """
         if protocol_type is None:
             return "unknown"
         name = getattr(protocol_type, "name", None)
@@ -504,15 +469,6 @@ class DAQ(TaskController):
         return text if text else "unknown"
 
     def pop_optogenetic_entry(self, protocol_key):
-        """
-        Remove and return a matching optogenetic protocol entry from the queue.
-
-        Args:
-            protocol_key: Identifier for the protocol to retrieve.
-
-        Returns:
-            Optional[dict]: Matching protocol entry if found, otherwise None.
-        """
         key = self._normalize_optogenetic_protocol_key(protocol_key)
         with self._optogenetic_queue_lock:
             for entry in self.optogenetic_protocol_queue:
@@ -575,18 +531,6 @@ class DAQ(TaskController):
         Compute noise metrics from response data within a time window.
         Returns a dict with windowed data, p2p, std, avg_p2p, and FFT results,
         or None if inputs are insufficient.
-
-        Args:
-            timeData: Time array corresponding to the signal.
-            respData: Response signal array.
-            window_start: Start time of analysis window.
-            window_end: End time of analysis window.
-            avg_p2p_window: Window size for averaging peak-to-peak values.
-
-        Returns:
-            Optional[dict]: Dictionary containing noise metrics including p2p,
-            standard deviation, average p2p, FFT frequencies, and magnitudes.
-            Returns None if computation cannot be performed.
         """
         if timeData is None or respData is None:
             last = self.get_last_acquisition()
@@ -680,12 +624,6 @@ class DAQ(TaskController):
         """
         Block until the acquisition thread is parked **and** both DAQmx tasks
         have been stopped, giving the caller sole ownership of the hardware.
-        
-        Args:
-            timeout: Maximum time in seconds to wait for the thread to idle.
-
-        Raises:
-            TimeoutError: If the acquisition thread does not become idle in time.
         """
         if self._park_live_thread(timeout):
             # --- stop the streaming tasks ---------------------------------
@@ -902,13 +840,6 @@ class DAQ(TaskController):
         """
         raise NotImplementedError("Implement in subclass.")
 
-    def getLeakSubtraction(self, *args, **kwargs):
-        """Run a P/4 leak subtraction sequence.
-
-        Sub-classes **must** implement this.
-        """
-        raise NotImplementedError("Implement in subclass.")
-
     # --------------------------
     # COMMON CALCULATION METHODS
     # --------------------------
@@ -921,6 +852,10 @@ class DAQ(TaskController):
         """
         Build a square-wave buffer.
 
+        Returns
+        -------
+        (wave: np.ndarray, rate: int, numSamples: int)
+
         Setting *store=False* makes the routine **side-effect–free**,
         letting protocol methods generate *temporary* buffers without
         clobbering the continuous-acquisition one.
@@ -928,19 +863,6 @@ class DAQ(TaskController):
         If *store=True* (default) the buffer is cached exactly as before
         on the instance (`self.wave`, `_wave_rate`, `_wave_samples`) so
         all existing callers continue to work unchanged.
-
-        Args:
-            wave_freq: Frequency of the square wave in Hz.
-            samplesPerSec: Sampling rate in samples per second.
-            dutyCycle: Fraction of each period the signal is "on" (0 to 1).
-            amplitude: Amplitude of the square wave.
-            recordingTime: Total duration of the waveform in seconds.
-            pre_pad_ms: Initial delay before waveform onset in milliseconds.
-            store: If True, cache the generated waveform on the instance.
-
-        Returns:
-            Tuple[np.ndarray, int, int]: Generated waveform, sampling rate,
-            and number of samples.
         """     
         numSamples = int(samplesPerSec * recordingTime)
         period     = int(samplesPerSec / wave_freq)
@@ -972,18 +894,6 @@ class DAQ(TaskController):
 
         recordingTime represents the total duration (baseline + test + baseline).
         Each segment occupies one third of the total time.
-        
-        Args:
-            wave_freq: Frequency of the square wave in Hz.
-            samplesPerSec: Sampling rate in samples per second.
-            dutyCycle: Duty cycle of the waveform (0 to 1).
-            amplitude: Amplitude of the test segment.
-            recordingTime: Total duration of the waveform in seconds.
-            store: If True, cache the generated waveform on the instance.
-
-        Returns:
-            Tuple[np.ndarray, int, int]: Concatenated waveform, sampling rate,
-            and total number of samples.
         """
         segment_time = float(recordingTime) / 3.0
 
@@ -1032,18 +942,11 @@ class DAQ(TaskController):
 
         All segments share the same sampling rate and 50 % duty-cycle.
 
-        Args:
-            wave_freq: Frequency of test and calibration pulses in Hz.
-            samplesPerSec: Sampling rate in samples per second.
-            dutyCycle: Duty cycle of each segment (0 to 1).
-            amplitude: Amplitude of the test pulse in volts.
-            recordingTime: Duration of each segment in seconds.
-        
-        Returns:
-            tuple[np.ndarray, int, int]:
-                wave (Volts)
-                rate (samples / sec)
-                numSamples (wave.size)
+        Returns
+        -------
+        wave : np.ndarray  (Volts)
+        rate : int         (samples / sec)
+        numSamples : int   (wave.size)
         """
         import numpy as np
 
@@ -1078,18 +981,6 @@ class DAQ(TaskController):
         """
         Cut out the pulse, convert units, compute R & C.
         Identical to our previous implementation, unchanged.
-
-        Args:
-            raw_data: Raw input data array containing read and response channels.
-            samplesPerSec: Sampling rate in samples per second.
-            amplitude: Command amplitude used for the waveform.
-            sweep_clip: Optional tuple specifying indices for clipping the sweep.
-
-        Returns:
-            Tuple[np.ndarray, np.ndarray, Optional[float], Optional[float],
-                Optional[float], Optional[float]]:
-            Processed response data, command data, total resistance,
-            membrane resistance, access resistance, and membrane capacitance.
         """
         read = raw_data[0]
         resp = raw_data[1]
@@ -1138,9 +1029,6 @@ class DAQ(TaskController):
         """
         Returns the latest membrane capacitance measurement.
         If no measurement is available, returns None.
-
-        Returns:
-            Optional[float]: Latest membrane capacitance, or None if unavailable.
         """
         return self.latestMembraneCapacitance
 
@@ -1148,9 +1036,6 @@ class DAQ(TaskController):
         """
         Returns the latest total resistance measurement.
         If no measurement is available, returns None.
-
-        Returns:
-            Optional[float]: Latest total resistance, or None if unavailable.
         """
         return self.totalResistance
     
@@ -1158,23 +1043,10 @@ class DAQ(TaskController):
         """
         Returns the latest access resistance measurement.
         If no measurement is available, returns None.
-
-        Returns:
-            Optional[float]: Latest access resistance, or None if unavailable.
         """
         return self.latestAccessResistance
 
     def _getResistancefromCurrent(self, data, cmdVoltage) -> float | None:
-        """
-        Estimate resistance from current response data.
-
-        Args:
-            data: Current response data array.
-            cmdVoltage: Applied command voltage.
-
-        Returns:
-            Optional[float]: Estimated resistance, or None if computation fails.
-        """
         try:
             mean = np.mean(data)
             lowAvg = np.mean(data[data < mean])
@@ -1191,7 +1063,7 @@ class DAQ(TaskController):
         Process the acquired data to extract the relevant segment for curve-fitting,
         using NumPy arrays instead of a pandas DataFrame.
         
-        Args:
+        Parameters:
           T_ms: np.array of time in milliseconds (shifted so first element is 0)
           X_mV: np.array of command voltages in millivolts
           Y_pA: np.array of responses in picoamps
@@ -1231,18 +1103,6 @@ class DAQ(TaskController):
         return sub_data, sub_time, sub_command, plot_params, mean_pre_peak, mean_post_peak
 
     def monoExp(self, x, m, t, b):
-        """
-        Evaluate a mono-exponential decay function.
-
-        Args:
-            x: Independent variable (typically time).
-            m: Amplitude coefficient.
-            t: Decay rate (inverse time constant, 1/τ).
-            b: Baseline offset.
-
-        Returns:
-            np.ndarray: Computed exponential values.
-        """
         return m * np.exp(-t * x) + b
 
 
@@ -1255,18 +1115,9 @@ class DAQ(TaskController):
         with parameter
             t = 1 / τ      [1 / ms]
 
-        Args:
-            fit_data: Dictionary containing:
-                - 'T_ms': Time values in milliseconds.
-                - 'Y_pA': Current values in picoamps.
-            I_peak_pA: Peak current value in picoamps.
-            I_peak_time_ms: Time at peak current in milliseconds.
-            I_ss_pA: Steady-state current in picoamps.
-
-    Returns:
-        Tuple[Optional[float], Optional[float], Optional[float]]:
-            (m, t, b) in pA, 1/ms, pA 
-            or (None, None, None) on failure
+        Returns
+        -------
+        (m, t, b) in pA, 1/ms, pA   – or (None, None, None) on failure
         """
         # -------- data -----------------------------------------------------
         x_ms = fit_data['T_ms']
@@ -1326,18 +1177,6 @@ class DAQ(TaskController):
         """
         Calculate access resistance, membrane resistance, and membrane capacitance
         from the response of a voltage protocol using NumPy arrays instead of pandas.
-
-        Args:
-            readData: Command signal array (voltage).
-            respData: Response signal array (current).
-            timeData: Time array in seconds.
-            amplitude: Command amplitude in volts.
-
-        Returns:
-            Tuple[Optional[float], Optional[float], Optional[float]]:
-            Access resistance (MΩ), membrane resistance (MΩ),
-            and membrane capacitance (pF). Returns None values if computation fails.
-
         """
         R_a_MOhms, R_m_MOhms, C_m_pF = None, None, None
         if len(readData) and len(respData) and len(timeData):
@@ -1380,18 +1219,6 @@ class DAQ(TaskController):
         """
         Calculate access resistance (R_a), membrane resistance (R_m) and membrane capacitance (C_m)
         from the measured currents.
-        
-        Args:
-            tau: Time constant in milliseconds.
-            mean_voltage: Mean command voltage in millivolts.
-            I_peak: Peak current in picoamps.
-            I_prev: Baseline current before stimulus in picoamps.
-            I_ss: Steady-state current in picoamps.
-
-        Returns:
-            Tuple[float, float, float]:
-            Access resistance (MΩ), membrane resistance (MΩ),
-            and membrane capacitance (pF).
         """
         I_d = I_peak - I_prev   # in pA
         I_dss = I_ss - I_prev   # in pA
@@ -1643,11 +1470,6 @@ class NiDAQ(DAQ):
                 pass
 
     def _restartAcquisition(self):
-        """
-        Restart analog input/output tasks after an error or buffer overrun.
-
-        Recreates tasks and reinitializes synchronization between AI and AO.
-        """
         try:
             self.ai_task.stop(); self.ao_task.stop()
         except Exception:
@@ -1750,7 +1572,7 @@ class NiDAQ(DAQ):
         samplesPerSec = 100_000
         dutyCycle     = float(dutyCycle)
         recordingTime = (float(recordingTime) * 1e-3)  # convert ms to seconds
-        wave_freq     = 1.0 / (recordingTime)  # one period per segment
+        wave_freq     = 1.0 / (recordingTime)  # 1 Hz square wave
 
         # ------------------------------------------------------------------
         # 1. prime buffer (0 pA test pulse)
@@ -1781,170 +1603,6 @@ class NiDAQ(DAQ):
         self.ao_task.write(self._ao_block(wave), auto_start=False)
         self.ao_task.start()
         self.ai_task.start()
-
-    def _build_optogenetic_timeline(self, protocol_steps: list[dict]):
-        """
-        Convert protocol step definitions into a time-aligned stimulation timeline.
-
-        args:
-            protocol_steps (list[dict]): List of step dictionaries containing duration and parameters.
-
-        returns:
-            tuple:
-                - list[dict]: Timeline with start and end times for each step.
-                - float: Total protocol duration in seconds.
-                - Any: Protocol type identifier.
-
-        raises:
-            ValueError: If no valid steps with positive duration are provided.
-        """
-        stim_timeline: list[dict] = []
-        cursor = 0.0
-        for step in protocol_steps:
-            duration = float(step.get("duration_s", 0.0))
-            if duration <= 0:
-                continue
-            entry = dict(step)
-            entry["start_s"] = cursor
-            cursor += duration
-            entry["end_s"] = cursor
-            stim_timeline.append(entry)
-
-        if not stim_timeline:
-            raise ValueError("protocol_steps must contain positive durations")
-
-        protocol_type = stim_timeline[0].get("protocol_type")
-        return stim_timeline, cursor, protocol_type
-
-    def _wait_until(self, deadline_s: float, *, tight_timing: bool = True) -> None:
-        """
-        Sleep until deadline_s; optionally spin for the last few ms to reduce jitter.
-        
-        args:
-            deadline_s (float): Absolute time (perf_counter) to wait until.
-            tight_timing (bool): If True, uses spin-waiting for final milliseconds
-                to reduce timing jitter.
-        """
-        while True:
-            remaining = deadline_s - time.perf_counter()
-            if remaining <= 0:
-                return
-            if not tight_timing or remaining > 0.005:
-                time.sleep(min(0.001, max(0.0, remaining - 0.002)))
-                continue
-            while time.perf_counter() < deadline_s:
-                pass
-
-    def _run_optogenetic_timeline(
-        self,
-        laser,
-        stim_timeline: list[dict],
-        *,
-        t0: float | None = None,
-        tight_timing: bool = True,
-    ) -> list[dict]:
-        """
-        Execute an optogenetic stimulation timeline using a laser device.
-
-        args:
-            laser: Laser control object with wavelength, power, and on/off methods.
-            stim_timeline (list[dict]): Timeline entries with timing and stimulation parameters.
-            t0 (float | None): Reference start time. If None, current time is used.
-            tight_timing (bool): Whether to use high-precision timing.
-
-        returns:
-            list[dict]: Actual executed timeline with recorded start and end times.
-
-        raises:
-            ValueError: If no laser device is provided.
-        """
-        if laser is None:
-            raise ValueError("laser is required")
-        if t0 is None:
-            t0 = time.perf_counter()
-        actual = []
-        for step in stim_timeline:
-            start_s = float(step.get("start_s", 0.0))
-            end_s = float(step.get("end_s", start_s))
-            if end_s <= start_s:
-                continue
-            self._wait_until(t0 + start_s, tight_timing=tight_timing)
-            state = step.get("state", "on")
-            wavelength = step.get("wavelength")
-            power_percent = step.get("power_percent")
-            if state == "on":
-                if isinstance(wavelength, str) and wavelength.strip().lower() == "off":
-                    state = "off"
-                else:
-                    name = getattr(wavelength, "name", None)
-                    if isinstance(name, str) and name.upper() == "OFF":
-                        state = "off"
-            step_start = time.perf_counter() - t0
-            if state == "on":
-                if wavelength is not None:
-                    laser.set_wavelength(wavelength)
-                if power_percent is not None:
-                    laser.set_power_level(power_percent, wavelength)
-                laser.power_on()
-            else:
-                laser.power_off()
-            self._wait_until(t0 + end_s, tight_timing=tight_timing)
-            step_end = time.perf_counter() - t0
-
-            entry = dict(step)
-            entry["state"] = state
-            if power_percent is not None:
-                entry["power_percent"] = power_percent
-            entry["start_s"] = step_start
-            entry["end_s"] = step_end
-            actual.append(entry)
-        return actual
-
-    def _setup_optogenetic_ai_task(self, rate_hz: int, num_samples: int):
-        """
-        args:
-            rate_hz (int): Sampling rate in Hz.
-            num_samples (int): Number of samples to acquire per channel.
-
-        returns:
-            nidaqmx.Task: Configured analog input task.
-        """
-        ai = nidaqmx.Task()
-        ai.ai_channels.add_ai_voltage_chan(
-            f"{self.readDev}/{self.readChannel}",
-            terminal_config=nidaqmx.constants.TerminalConfiguration.DIFF,
-            min_val=-10.0, max_val=10.0)
-        ai.ai_channels.add_ai_voltage_chan(
-            f"{self.respDev}/{self.respChannel}",
-            terminal_config=nidaqmx.constants.TerminalConfiguration.DIFF,
-            min_val=-10.0, max_val=10.0)
-        ai.timing.cfg_samp_clk_timing(
-            rate=rate_hz,
-            sample_mode=nidaqmx.constants.AcquisitionType.FINITE,
-            samps_per_chan=num_samples)
-        return ai
-
-    def _read_optogenetic_ai(self, ai_task, num_samples: int, duration_s: float):
-        """
-        Read data from an optogenetic AI task and close it.
-
-        args:
-            ai_task: Configured NI-DAQmx analog input task.
-            num_samples (int): Number of samples to read per channel.
-            duration_s (float): Expected acquisition duration in seconds.
-
-        returns:
-            np.ndarray: Acquired data as a NumPy array.
-
-        raises:
-            nidaqmx.errors.DaqError: If the read operation fails.
-        """
-        raw = ai_task.read(
-            number_of_samples_per_channel=num_samples,
-            timeout=duration_s + 2.0)
-        ai_task.stop()
-        ai_task.close()
-        return np.asarray(raw, dtype=float)
 
     def _setupAcquisitionVoltage(self,
                                  *,
@@ -2045,13 +1703,7 @@ class NiDAQ(DAQ):
         (regen-mode allows this).
         • If rate or length must change, stop *both* tasks, re-configure,
         and restart them **in the same trigger order** (AO-first, AI-second).
-        
-        args:
-            wave_freq (float): Frequency of the square wave.
-            samplesPerSec (int): Sampling rate.
-            dutyCycle (float): Duty cycle of the waveform.
-            amplitude (float): Amplitude of the waveform.
-            recordingTime (float): Duration of waveform.
+
         """
         c = nidaqmx.constants
 
@@ -2218,27 +1870,8 @@ class NiDAQ(DAQ):
         amplitude is ``-(target - holding) / 4``.  Each pulse uses a 50 % duty
         cycle square wave lasting ``pulse_recording_time / 3`` seconds inside a
         baseline–pulse–baseline layout that mirrors ``getVoltageClampSweep``.
-        Averaged traces are stored on ``self.leak_subtraction_data`` for GUI /
-        logging consumers and the raw repeats are discarded after averaging.
-        
-        args:
-            start_voltage (float): Starting voltage of sweep.
-            end_voltage (float): Ending voltage of sweep.
-            holding_voltage (float): Holding voltage.
-            step_voltage (float): Voltage increment between targets.
-            wave_freq (float): Square wave frequency.
-            samplesPerSec (int): Sampling rate.
-            dutyCycle (float): Duty cycle of waveform.
-            pulse_recording_time (float): Duration of each pulse segment.
-            repeats (int): Number of repeats per voltage step.
-
-        returns:
-            list[dict]: Averaged leak-subtracted responses for each target voltage.
-
-        raises:
-            ValueError: If step_voltage is zero or repeats is non-positive.
-            RuntimeError: If voltage/current conversion constants are not configured.
-
+        Averaged traces are stored per pipette on ``leak_subtraction_data``
+        and the raw repeats are discarded after averaging.
         """
         if step_voltage == 0:
             raise ValueError("step_voltage must be non-zero")
@@ -2412,26 +2045,9 @@ class NiDAQ(DAQ):
             recordingTime: float = 0.750
     ):
         """
-        Run a finite V-clamp sweep that mirrors the I-clamp protocol lifecycle.
-        Returns a list of [time, response, command] arrays processed identically
-        to the membrane-test traces.
-        
-        args:
-            start_voltage (float): Starting voltage of the sweep.
-            end_voltage (float): Ending voltage of the sweep.
-            holding_voltage (float): Holding voltage.
-            step_voltage (float): Increment between voltage steps.
-            wave_freq (int): Frequency of square wave.
-            samplesPerSec (int): Sampling rate.
-            dutyCycle (float): Duty cycle of waveform.
-            recordingTime (float): Duration per step.
-
-        returns:
-            list[list[np.ndarray]]: List of sweeps, each containing
-                [time_array, response_array, command_array].
-
-        raises:
-            ValueError: If step_voltage is zero.
+        Run a finite V-clamp sweep on every pipette in ``keys`` at once.
+        Returns ``{key: [[time, response, command], ...]}`` processed
+        identically to the membrane-test traces.
         """
         if step_voltage == 0:
             raise ValueError("step_voltage must be non-zero")
@@ -2558,37 +2174,15 @@ class NiDAQ(DAQ):
                                    recordingTimeMs: float = 500,
                                    dutyCycle: float = 0.5):
         """
-        Run an entire I-clamp step protocol on one continuous stream.
-            
-        args:
-            custom (bool):
-                If False, generates pulses normalized by membrane capacitance.
-                If True, uses manually provided current range parameters.
-            factor (float | None):
-                Reserved for future scaling logic; currently unused.
-            startCurrentPicoAmp (float | None):
-                Starting current (pA) for custom mode.
-            endCurrentPicoAmp (float | None):
-                Ending current (pA) for custom mode.
-            stepCurrentPicoAmp (float):
-                Step size (pA) between pulses.
-            recordingTimeMs (float):
-                Duration of one pulse segment (ms).
-            dutyCycle (float):
-                Fraction of the waveform period spent in the high state.
+        Run an I-clamp step protocol on every pipette in ``keys`` at once,
+        on one continuous stream.
 
-        returns:
-            tuple:
-                current_protocol_data (list[list[np.ndarray]]):
-                    List of traces, each containing [time, response, read].
-                pulses (np.ndarray):
-                    Array of applied current steps (pA).
-                pulseRange (int):
-                    Number of pulses applied.
+        Each pipette gets its own step list (scaled by its own capacitance),
+        so in train i every pipette receives its own step; pipettes that have
+        run out of steps get 0 V. A pipette without a usable capacitance is
+        skipped (no channels, no data).
 
-        raises:
-            RuntimeError:
-                If capacitance-based normalization is required but unavailable or invalid.
+        Returns ``{key: (list_of_traces, pulses_array, pulse_count)}``.
         """
         # ───────── constants ─────────
         samplesPerSec  = 100_000
@@ -2688,15 +2282,9 @@ class NiDAQ(DAQ):
         • Does *not* touch the AO task, avoiding the –200547 write error.
         • Restarts the continuous stream afterwards.
 
-        args:
-            rate_hz (int):
-                Sampling rate in Hz.
-            duration_s (float):
-                Duration of acquisition in seconds.
-        
-        returns:
-            np.ndarray:
-                [time_s, resp_V, read_V]  – identical to the legacy layout.
+        Returns
+        -------
+        {key: np.ndarray [time_s, resp_A, read_V]}
         """
         c = nidaqmx.constants
 
@@ -2753,29 +2341,8 @@ class NiDAQ(DAQ):
 
         Returns
         -------
-        (list[list[np.ndarray]], list[dict])
-            One trace per on-step plus the stimulation timeline.
-
-        args:
-            laser:
-                Laser control object with wavelength, power, and on/off methods.
-            protocol_steps (list[dict]):
-                Sequence of stimulation steps with duration, state, wavelength,
-                and power settings.
-            rate_hz (int):
-                Sampling rate in Hz for acquisition.
-
-        returns:
-            tuple:
-                optogenetic_protocol_data (list[list[np.ndarray]]):
-                    Recorded traces for each "on" step [time, response, read].
-                optogenetic_stim_data (list[dict]):
-                    Timeline of executed stimulation steps with actual timing.
-            One trace per on-step plus the stimulation timeline.
-
-        raises:
-            ValueError:
-                If laser is not provided or protocol_steps is empty.
+        {key: (list[list[np.ndarray]], list[dict])}
+            Per pipette: one trace per on-step plus the stimulation timeline.
         """
         if laser is None:
             raise ValueError("laser is required")
@@ -2930,14 +2497,6 @@ class NiDAQ(DAQ):
 #  ArduinoDAQ Subclass
 # ========================================================
 class ArduinoDAQ(DAQ):
-    """
-    Data acquisition interface for Arduino-based DAQ systems using serial communication.
-
-    This implementation communicates with an Arduino over a serial port to send
-    command waveforms and receive digitized analog input data. It supports basic
-    square-wave stimulation and data acquisition but does not implement advanced
-    protocols such as leak subtraction.
-    """
     C_CLAMP_AMP_PER_VOLT = 400 * 1e-12  # 400 pA per V (DAQ output)
     C_CLAMP_VOLT_PER_VOLT = (10 * 1e-3) / (1e-3)  # 10 mV per V (DAQ input)
     V_CLAMP_VOLT_PER_VOLT = (20 * 1e-3)  # 20 mV per V (DAQ output)
@@ -2991,31 +2550,6 @@ class ArduinoDAQ(DAQ):
         return {name: by_channel[name] for name in names}
 
     def _sendSquareWave(self, wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime):
-        """
-        Send square-wave command parameters to the Arduino.
-
-        Converts waveform parameters into a formatted command string and transmits
-        it over serial. The Arduino is responsible for generating the waveform.
-
-        args:
-            wave_freq (float):
-                Frequency of the square wave (Hz).
-            samplesPerSec (int):
-                Sampling rate in samples per second.
-            dutyCycle (float):
-                Fraction of the period spent in the high state.
-            amplitude (float):
-                Wave amplitude in DAQ voltage units.
-            recordingTime (float):
-                Duration of the waveform in seconds.
-
-        returns:
-            None
-
-        raises:
-            RuntimeError:
-                If the serial port is not initialized.
-        """
         scaling = 1024  # 10-bit DAC scaling
         if self.DAQSerial is None:
             self.error("Serial port not initialized.")
@@ -3032,90 +2566,6 @@ class ArduinoDAQ(DAQ):
         self.DAQSerial.write(command_str.encode())
         # For Arduino, we do not return a task object; simply return None.
         return None
-
-    def getLeakSubtraction(
-            self,
-            *,
-            start_voltage: float,
-            end_voltage: float,
-            holding_voltage: float,
-            step_voltage: float = 20e-3,
-            wave_freq: float = 5.0,
-            samplesPerSec: int = 50_000,
-            dutyCycle: float = 0.5,
-            pulse_recording_time: float = 0.600,
-            repeats: int = 4,
-    ):
-        """
-        Placeholder implementation for leak subtraction on ArduinoDAQ.
-
-        This method does not perform actual data acquisition. It computes and
-        stores metadata describing the intended leak subtraction protocol.
-
-        args:
-            start_voltage (float):
-                Starting voltage of the sweep (V).
-            end_voltage (float):
-                Ending voltage of the sweep (V).
-            holding_voltage (float):
-                Holding voltage (V).
-            step_voltage (float):
-                Voltage step size (V).
-            wave_freq (float):
-                Frequency of the square wave (Hz).
-            samplesPerSec (int):
-                Sampling rate in samples per second.
-            dutyCycle (float):
-                Fraction of the waveform period spent high.
-            pulse_recording_time (float):
-                Duration of each pulse (s).
-            repeats (int):
-                Number of repeats per step.
-
-        returns:
-            list:
-                Empty list (no data collected).
-
-        raises:
-            ValueError:
-                If step_voltage is zero or repeats is non-positive.
-        """
-        self.warning("Leak subtraction is not supported on ArduinoDAQ; returning empty result.")
-
-        if step_voltage == 0:
-            raise ValueError("step_voltage must be non-zero")
-        if repeats <= 0:
-            raise ValueError("repeats must be positive")
-
-        span = end_voltage - start_voltage
-        step = abs(step_voltage)
-        if span == 0:
-            targets = np.array([start_voltage], dtype=float)
-        else:
-            step_signed = step if span > 0 else -step
-            targets = np.arange(start_voltage, end_voltage, step_signed, dtype=float)
-            if targets.size == 0 or abs(targets[-1] - end_voltage) > 1e-9:
-                targets = np.append(targets, end_voltage)
-
-        leak_step_values = []
-        leak_target_voltages = []
-        for target in targets:
-            delta = target - holding_voltage
-            leak_step = -delta / 4.0
-            leak_step_values.append(leak_step)
-            leak_target_voltages.append(holding_voltage + leak_step)
-
-        self.leak_subtraction_data = []
-        self.leak_subtraction_meta = {
-            "holding_voltage": holding_voltage,
-            "targets": targets,
-            "leak_target_voltages": np.array(leak_target_voltages, dtype=float),
-            "leak_step_values": np.array(leak_step_values, dtype=float),
-            "repeats": repeats,
-            "wave_freq": float(wave_freq),
-            "pulse_recording_time": float(pulse_recording_time),
-        }
-        return self.leak_subtraction_data
 
 # ========================================================
 #  FakeDAQ Subclass 
@@ -3161,8 +2611,6 @@ class FakeDAQ(DAQ):
             self._fake_channel_sources[spec.resp] = (index, 1)   # response row
         self.start_acquisition(wave_freq=40, samplesPerSec=100000, dutyCycle=0.5,
                                 amplitude=0.5, recordingTime=0.025, interval=None)
-        self.active = False
-        self._simulation_thread = None
 
 
 

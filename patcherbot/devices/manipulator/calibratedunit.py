@@ -20,7 +20,6 @@ from patcherbot.devices.manipulator import *
 
 from numpy.linalg import pinv, norm
 from .helpers.ActionHelper import ActionHelper
-from .CalibrationConfig import CalibrationConfig
 from .helpers.StageCalHelper import FocusHelper, StageCalHelper
 from .helpers.StageScanHelper import StageScanHelper
 from .helpers.PipetteCalHelper import PipetteCalHelper, PipetteFocusHelper
@@ -31,25 +30,10 @@ __all__ = ['CalibratedUnit', 'CalibrationError', 'CalibratedStage']
 verbose = True
 
 class CalibrationError(Exception):
-    """
-    Exception raised when a device is not calibrated or requires recalibration.
-    """
     def __init__(self, message='Device is not calibrated'):
-        """
-        Initialize the calibration error.
-
-        Args:
-            message (str, optional): Error message describing the calibration issue.
-        """
         self.message = message
 
     def __str__(self):
-        """
-        Return the string representation of the error.
-
-        Returns:
-            str: Error message.
-        """
         return self.message
 
 
@@ -61,12 +45,12 @@ class CalibratedUnit(ManipulatorUnit):
         The stage refers to a platform on which the unit is mounted, which can
         be None.
 
-        Args:
-            unit (ManipulatorUnit): ManipulatorUnit for the (XYZ) unit
-            stage (CalibratedUnit, optional): CalibratedUnit for the stage
-            microscope (ManipulatorUnit, optional): ManipulatorUnit for the microscope (single axis)
-            camera (object, optional): a camera, ie, object with a snap() method (optional, for visual calibration)
-            config (CalibrationConfig, optional): Configuration parameters for calibration.
+        Parameters
+        ----------
+        unit : ManipulatorUnit for the (XYZ) unit
+        stage : CalibratedUnit for the stage
+        microscope : ManipulatorUnit for the microscope (single axis)
+        camera : a camera, ie, object with a snap() method (optional, for visual calibration)
         '''
         ManipulatorUnit.__init__(self, unit.dev, unit.axes)
         self.saved_state_question = ('Move manipulator and stage back to '
@@ -160,7 +144,6 @@ class CalibratedUnit(ManipulatorUnit):
 
 
     def save_state(self):
-        """Save the current position of the manipulator, stage, and microscope."""
         if self.stage is not None:
             self.stage.save_state()
         if self.microscope is not None:
@@ -168,7 +151,6 @@ class CalibratedUnit(ManipulatorUnit):
         self.saved_state = self.position()
 
     def delete_state(self):
-        """Delete the saved state."""
         if self.stage is not None:
             self.stage.delete_state()
         if self.microscope is not None:
@@ -176,7 +158,6 @@ class CalibratedUnit(ManipulatorUnit):
         self.saved_state = None
 
     def recover_state(self):
-        """Restore the previously saved state."""
         if self.stage is not None:
             self.stage.recover_state()
         if self.microscope is not None:
@@ -187,12 +168,6 @@ class CalibratedUnit(ManipulatorUnit):
     def pixels_to_um(self, pos_pixels):
         '''
         Converts pixel coordinates to pipette um.
-
-        Args:
-            pos_pixels (array-like): Position in pixel coordinates.
-
-        Returns:
-            numpy.ndarray: Position in microns.
         '''
         if self.Minv.shape[1] == 2: #2x2 stage movement
             xy = dot(self.Minv, pos_pixels[0:2]) + self.r0_inv[0:2]
@@ -203,12 +178,6 @@ class CalibratedUnit(ManipulatorUnit):
     def pixels_to_um_relative(self, pos_pixels):
         '''
         Converts pixel coordinates to pipette um.
-
-        Args:
-            pos_pixels (array-like): Pixel displacement.
-
-        Returns:
-            numpy.ndarray: Displacement in microns.
         '''
         if self.Minv.shape[1] == 2: #2x2 stage movement
             xy = dot(self.Minv, pos_pixels[0:2])
@@ -220,24 +189,12 @@ class CalibratedUnit(ManipulatorUnit):
     def um_to_pixels(self, pos_microns):
         '''
         Converts um to pixel coordinates.
-
-        Args:
-            pos_microns (array-like): Position in microns.
-
-        Returns:
-            numpy.ndarray: Position in pixels.
         '''
         return dot(self.M, pos_microns) + self.r0 - self.emperical_offset
     
     def um_to_pixels_relative(self, pos_microns):
         '''
         Converts um to pixel coordinates.
-
-        Args:
-            pos_microns (array-like): Displacement in microns.
-
-        Returns:
-            numpy.ndarray: Displacement in pixels.
         '''
         return dot(self.M, pos_microns)
     
@@ -248,11 +205,9 @@ class CalibratedUnit(ManipulatorUnit):
         '''
         Position of the pipette in pixels (camera coordinate frame)
 
-        Args:
-            include_offset (bool, optional): Whether to include empirical offset.
-
-        Returns:
-            numpy.ndarray: Position in pixel coordinates.
+        Returns
+        -------
+        The current position in um as an XYZ vector.
         '''
         pos_um = self.position() # position vector (um) in manipulator unit system
         self.debug(f"pipette position: {pos_um}")
@@ -274,11 +229,10 @@ class CalibratedUnit(ManipulatorUnit):
         '''
         Moves the unit to position pos_pixels in reference camera system, without moving the stage.
 
-        Args:
-            pos_pixels (array-like): Target position in pixels.
+        Parameters
+        ----------
+        r : XYZ position vector in um
 
-        Raises:
-            RuntimeError: If the target contains NaN values.
         '''
         self.abort_if_requested()
         if np.isnan(np.array(pos_pixels)).any():
@@ -337,12 +291,10 @@ class CalibratedUnit(ManipulatorUnit):
         Moves the device to position x (an XYZ vector) in a way that minimizes
         interaction with tissue.
 
-        Args:
-            r : target position in um, an (X,Y,Z) vector
-            yolo_correction : if True, corrects the pipette position using YOLO object detection
-        
-        Raises:
-            CalibrationError: If unit is not calibrated or needs recalibration.
+        Parameters
+        ----------
+        r : target position in um, an (X,Y,Z) vector
+        yolo_correction : if True, corrects the pipette position using YOLO object detection
         '''
         if not self.calibrated:
             raise CalibrationError
@@ -354,12 +306,6 @@ class CalibratedUnit(ManipulatorUnit):
     def pixel_per_um(self, M=None):
         '''
         Returns the objective magnification in pixel per um, calculated for each manipulator axis.
-        
-        Args:
-            M (numpy.ndarray, optional): Transformation matrix.
-
-        Returns:
-            list: Pixel-per-micron values for each axis.
         '''
         if M is None:
             M = self.M
@@ -369,66 +315,37 @@ class CalibratedUnit(ManipulatorUnit):
             p.append(((M[0,axis]**2 + M[1,axis]**2))**.5) #TODO: is this correct? 
         return p
     
-    def rotate(self, coordinates, axis):
+    def rotate(self,coordinates,axis):
         '''
-        Rotate coordinates about one or more axes using configured angles.
-        Accepts a single axis (0/1/2) or an ordered list/tuple of axes.
-        
-        Args:
-            coordinates (array-like): Input coordinates.
-            axis (int or sequence): Axis or axes to rotate about (0=X, 1=Y, 2=Z).
-
-        Returns:
-            numpy.ndarray: Rotated coordinates.
-
-        Raises:
-            ValueError: If an invalid axis is provided.
+        Rotate the coordinates around the given axis at a specified angle using a rotation matrix.
         '''
         if coordinates is None:
             return None
-        coords = np.array(coordinates, dtype=float, copy=True).reshape(-1)
-        if coords.size == 2:
-            coords = np.append(coords, 0.0)
-        elif coords.size > 3:
-            coords = coords[:3]
-
         # if the stage coordinates need to be flipped do so
         if self.config.stage_x_axis_flip:
-            coords[0] = -coords[0]
+            coordinates[0] = -coordinates[0]
         if self.config.stage_y_axis_flip:
-            coords[1] = -coords[1]
-
-        k_scale = float(self.config.pipette_k_scale) if hasattr(self.config, 'pipette_k_scale') else 1.0
-
-        if isinstance(axis, (list, tuple, np.ndarray)):
-            axes = list(axis)
+            coordinates[1] = -coordinates[1]
+        if axis == 0:
+            # Rotation matrix around the X-axis.
+            R = np.array([[1, 0, 0],
+                          [0, np.cos(theta), -np.sin(theta)],
+                          [0, np.sin(theta),  np.cos(theta)]])
+        elif axis == 1:
+            # Rotation matrix around the Y-axis.
+            theta = self.config.pipette_y_rotation * np.pi / 180
+            R = np.array([[np.cos(theta), 0, np.sin(theta)],
+                          [0, 1, 0],
+                          [-np.sin(theta), 0, np.cos(theta)]])
+        elif axis == 2:
+            theta = self.config.pipette_z_rotation * np.pi / 180
+            # Rotation matrix around the Z-axis.
+            R = np.array([[np.cos(theta), -np.sin(theta), 0],
+                          [np.sin(theta),  np.cos(theta), 0],
+                          [0, 0, 1]])
         else:
-            axes = [axis]
-
-        for ax in axes:
-            if ax == 0:
-                theta = 0
-                # Rotation matrix around the X-axis.
-                R = np.array([[1, 0, 0],
-                              [0, np.cos(theta), -np.sin(theta)],
-                              [0, np.sin(theta),  np.cos(theta)]])
-            elif ax == 1:
-                # Rotation matrix around the Y-axis.
-                theta = self.config.pipette_y_rotation * np.pi / 180
-                R = np.array([[np.cos(theta), 0, np.sin(theta)],
-                              [0, 1, 0],
-                              [-np.sin(theta), 0, np.cos(theta)]])
-            elif ax == 2:
-                theta = self.config.pipette_z_rotation * np.pi / 180
-                # Rotation matrix around the Z-axis.
-                R = np.array([[np.cos(theta), -np.sin(theta), 0],
-                              [np.sin(theta),  np.cos(theta), 0],
-                              [0, 0, 1]])
-            else:
-                raise ValueError("Invalid axis. Please choose 0 (X), 1 (Y), or 2 (Z).")
-            coords = np.dot(R, coords)
-
-        rotated = k_scale * coords
+            raise ValueError("Invalid axis. Please choose 0 (X), 1 (Y), or 2 (Z).")
+        rotated = np.dot(R, coordinates)
         self.debug(f"Rotated coordinates: {rotated}")
         return rotated
         
@@ -604,9 +521,6 @@ class CalibratedUnit(ManipulatorUnit):
     def finish_calibration(self):
         '''
         Automatic calibration of the pipette manipulator.
-
-        Raises:
-            CalibrationError: If calibration matrices contain invalid values.
         '''
         
         # move the pipette and create a calibration matrix (pix -> um)
@@ -649,11 +563,7 @@ class CalibratedUnit(ManipulatorUnit):
     
 
     def recalibrate_pipette(self):
-        '''
-        recalibrate pipette offset while keeping matrix
-        
-        Raises:
-            Exception: If initial calibration has not been performed.
+        '''recalibrate pipette offset while keeping matrix
         '''
         if self.M is None or self.Minv is None:
             raise Exception("initial calibration required for single point recalibration!")
@@ -693,19 +603,16 @@ class CalibratedUnit(ManipulatorUnit):
 
         self.debug(f'New offsets: {self.r0}, {self.r0_inv}')
 
-    def follow_stage(self, movement = 100):
+    def follow_stage(self, movement = 300):
         '''
         Moves the pipette to follow the stage, method used for testing/calibration.
-        
-        Args:
-            movement (float, optional): Movement magnitude.
         '''
         #1. move stage by movement in both axes randomly
         movement_vector = np.array([movement * (np.random.rand() - 0.5), movement * (np.random.rand() - 0.5), 0])
         self.stage.relative_move(movement_vector)
         self.stage.wait_until_still()
-        #2. rotate movement vector  y (yaw then pitch)
-        rotated_vector = self.rotate(movement_vector, [2])
+        #2. rotate movement vector around z axis by pipette_z_rotation
+        rotated_vector = self.rotate(movement_vector, 2)
         #3. move pipette by rotated movement vector
         self.relative_move(rotated_vector)
         self.wait_until_still()
@@ -812,9 +719,6 @@ class CalibratedUnit(ManipulatorUnit):
         Moves the pipette randomly in xy plane, method used for testing/calibration/data collection.
         For speeds below 1000 um/s, this uses velocity commands instead of
         relative moves to avoid firmware speed clamping.
-
-        Args:
-            movement (float, optional): Movement magnitude.
         '''
         orig = self.get_max_speed()
         self.info(f"Moving pipette randomly for testing/calibration, original speed is: {orig} um/s")
@@ -952,9 +856,6 @@ class CalibratedUnit(ManipulatorUnit):
     def save_configuration(self):
         '''
         Outputs configuration in a dictionary.
-
-        Returns:
-            dict: Calibration parameters.
         '''
         import copy
 
@@ -1013,19 +914,6 @@ class CalibratedStage(CalibratedUnit):
     '''
     def __init__(self, unit, stage=None, microscope=None, camera=None,
                  config=None):
-        """
-        Initialize a calibrated XY stage.
-
-        Args:
-            unit (ManipulatorUnit): Stage hardware.
-            stage (CalibratedUnit, optional): Parent stage.
-            microscope (ManipulatorUnit, optional): Microscope controller.
-            camera (object, optional): Camera device.
-            config (CalibrationConfig, optional): Configuration settings.
-
-        Raises:
-            CalibrationError: If the unit does not have exactly two axes.
-        """
         CalibratedUnit.__init__(self, unit, stage, microscope, camera,
                                 config=config)
         self.saved_state_question = 'Move stage back to initial position?'
@@ -1059,11 +947,7 @@ class CalibratedStage(CalibratedUnit):
         return self.cellTrackHelper
 
     def reference_position(self):
-        '''
-        Returns the offset (in pixels) of the stage compared to where it was when calibrated
-        
-        Returns:
-            numpy.ndarray: Pixel offset.
+        '''Returns the offset (in pixels) of the stage compared to where it was when calibrated
         '''
         #get delta in um
         posDelta = self.unit.position()
@@ -1085,9 +969,10 @@ class CalibratedStage(CalibratedUnit):
         Moves the device to position x (an XYZ vector) in a way that minimizes
         interaction with tissue.
 
-        Args:
-            r : target position in um, an (X,Y,Z) vector
-            yolo_correction : if True, corrects the pipette position using YOLO object detection
+        Parameters
+        ----------
+        r : target position in um, an (X,Y,Z) vector
+        yolo_correction : if True, corrects the pipette position using YOLO object detection
         '''
         if not self.calibrated:
             raise CalibrationError
@@ -1111,11 +996,9 @@ class CalibratedStage(CalibratedUnit):
         '''
         Moves the unit by vector r in reference camera system, without moving the stage.
 
-        Args:
-            pos_pix : position in pixels
-
-        Raises:
-            CalibrationError: If not calibrated.
+        Parameters
+        ----------
+        pos_pix : position in pixels
         '''
         if not self.calibrated:
             raise CalibrationError
@@ -1188,12 +1071,14 @@ class CalibratedStage(CalibratedUnit):
         Stops when the unit's position is out of range, unless
         width and height are specified.
 
-        Args:
-            width (int, optional): total width in pixel (optional)
-            height (int, optional): total height in pixel (optional)
+        Parameters
+        ----------
+        width : total width in pixel (optional)
+        height : total height in pixel (optional)
 
-        Returns:
-            numpy.ndarray: A large image of the mosaic.
+        Returns
+        -------
+        A large image of the mosaic.
         '''
         u0=self.position()
         if width == None:
@@ -1243,13 +1128,6 @@ class CalibratedStage(CalibratedUnit):
         Returns `self.wait_until_still` (callable) so the GUI's `execute([...])`
         pipeline keeps working.
         
-        Args:
-            cell (tuple): Cell data including coordinates and reference image.
-            check_same_cell (bool, optional): Whether to verify same cell.
-            use_centroid (bool, optional): Use centroid for positioning.
-
-        Returns:
-            callable: wait_until_still function.
         """
         _cell_coords, reference_image, _position = cell
 
@@ -1377,7 +1255,6 @@ class FixedStage(CalibratedUnit):
     A stage that cannot move. This is used to simplify the code.
     '''
     def __init__(self):
-        """Initialize a fixed (non-movable) stage."""
         self.stage = None
         self.microscope = None
         self.r = array([0.,0.,0.]) # position in reference system
@@ -1385,43 +1262,14 @@ class FixedStage(CalibratedUnit):
         self.calibrated = True
 
     def position(self):
-        """
-        Get current position.
-
-        Returns:
-            numpy.ndarray: Position vector.
-        """
         return self.u
 
     def reference_position(self):
-        """
-        Get reference position.
-
-        Returns:
-            numpy.ndarray: Reference position.
-        """
         return self.r
 
     def reference_move(self, r):
-        """
-        Attempt to move the fixed stage in reference coordinates.
-
-        Args:
-            r (array-like): Target position in pixel coordinates.
-        
-        Note: This method has not been implemented.
-        """
         # The fixed stage cannot move: maybe raise an error?
         pass
 
     def absolute_move(self, x, axis = None):
-        """
-        Attempt to move the fixed stage in absolute coordinates.
-
-        Args:
-            x (array-like): Target position in stage coordinates.
-            axis (int, optional): Specific axis to move.
-
-        Note: This method has not been implemented.
-        """
         pass

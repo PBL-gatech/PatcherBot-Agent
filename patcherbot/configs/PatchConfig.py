@@ -6,11 +6,19 @@ class PatchConfig(Config):
     Control of automatic patch clamp algorithm
     '''
     # Define parameters directly without try-except
-    # --- Approach / resistance check ---
     pressure_near = NumberWithUnit(45, bounds=(0, 100), doc='Pressure during approach', unit='mbar')
+    pressure_sealing = NumberWithUnit(-20, bounds=(-100, 0), doc='Pressure for sealing', unit='mbar')
+    pressure_ramp_increment = NumberWithUnit(-5, bounds=(-100, 0), doc='Pressure ramp increment', unit='mbar')
+    pressure_ramp_max = NumberWithUnit(-30, bounds=(-1000, 0), doc='Pressure ramp maximum', unit='mbar')
+    pressure_ramp_duration = NumberWithUnit(1.15, bounds=(0, 10), doc='Pressure ramp duration', unit='s')
+    pulse_pressure_break_in = NumberWithUnit(-345, bounds=(-1000, 0), doc='Pressure pulse for break-in', unit='mbar')
+    pulse_pressure_duration = NumberWithUnit(1, bounds=(0, 5), doc='Duration of pressure pulse for break-in', unit='s')
+
     min_R = NumberWithUnit(2e6, bounds=(0, 1000e6), doc='Minimum normal resistance', unit='MΩ', magnitude=1e6)
     max_R = NumberWithUnit(25e6, bounds=(0, 1000e6), doc='Maximum normal resistance', unit='MΩ', magnitude=1e6)
-    max_R_increase = NumberWithUnit(1e6, bounds=(0, 500e6), doc='Increase in resistance over time', unit='MΩ', magnitude=1e6)
+    max_cell_R = NumberWithUnit(300e6, bounds=(0, 1000e6), doc='Maximum cell resistance', unit='MΩ', magnitude=1e6)
+    max_access_R = NumberWithUnit(70, bounds=(0, 1000), doc='Maximum access resistance', unit='MΩ', magnitude=1)
+    min_cell_C = NumberWithUnit(5e-12, bounds=(0, 1), doc='Minimum cell capacitance', unit='pF', magnitude=1e-12)
     cell_distance = NumberWithUnit(20, bounds=(0, 100), doc='Initial distance above target cell', unit='μm') # 50 for Neurons, 20 for HEK cells
     max_locate_speed = NumberWithUnit(1000, bounds=(0, 10000), doc='Maximum speed for cell locating', unit='μm/s')
     search_speed = NumberWithUnit(100, bounds=(0, 10000), doc='Microscope Search/Scan speed for Adaptive Approach and Hunt', unit='\u03bcm/s')
@@ -58,8 +66,7 @@ class PatchConfig(Config):
     
     max_R_increase = NumberWithUnit(1e6, bounds=(0, 500e6), doc='Increase in resistance over time', unit='MΩ', magnitude=1e6)
     cell_R_increase = Number(0.300, bounds=(0, 1), doc='Cell detection resistance limit') # in MOhm
-
-    pressure_sealing = NumberWithUnit(-20, bounds=(-100, 0), doc='Pressure for sealing', unit='mbar')
+    
     gigaseal_R = Number(1000, bounds=(100, 20000), doc='Gigaseal resistance')  # in MOhm
     gigaseal_min_delta_R = Number(15, bounds=(0, 1000), doc='Minimum resistance increase to extend deadline') # in MOhm
     hold_switch = Number(12, bounds=(1, 1000), doc='Hold switch divisor: gigaseal_R / hold_switch')
@@ -71,18 +78,10 @@ class PatchConfig(Config):
     seal_min_time = NumberWithUnit(15, bounds=(0, 60), doc='Minimum time for seal', unit='s')
     seal_deadline = NumberWithUnit(150, bounds=(0, 300), doc='Maximum time for seal formation', unit='s')
 
-    pressure_ramp_increment = NumberWithUnit(-5, bounds=(-100, 0), doc='Pressure ramp increment', unit='mbar')
-    pressure_ramp_max = NumberWithUnit(-30, bounds=(-1000, 0), doc='Pressure ramp maximum', unit='mbar')
-
     Vramp_duration = NumberWithUnit(10, bounds=(0, 60), doc='Voltage ramp duration', unit='s')
     Vramp_amplitude = NumberWithUnit(-70e-3, bounds=(-200e-3, 0), doc='Holding Potential', unit='mV', magnitude=1e-3) # changed from -70 to -20 for HEK cells
 
     zap = Boolean(False, doc='Zap the cell to break the seal')
-    pulse_pressure_break_in = NumberWithUnit(-345, bounds=(-1000, 0), doc='Pressure pulse for break-in', unit='mbar')
-    pulse_pressure_duration = NumberWithUnit(1, bounds=(0, 5), doc='Duration of pressure pulse for break-in', unit='s')
-    max_cell_R = NumberWithUnit(300e6, bounds=(0, 1000e6), doc='Maximum cell resistance', unit='MΩ', magnitude=1e6)
-    max_access_R = NumberWithUnit(70, bounds=(0, 1000), doc='Maximum access resistance', unit='MΩ', magnitude=1)
-    min_cell_C = NumberWithUnit(5e-12, bounds=(0, 1), doc='Minimum cell capacitance', unit='pF', magnitude=1e-12)
 
     cell_type_toggle = Boolean(default=False, doc='Toggle for automatic cell type protocol selection')
     cell_type = Selector(default='Plate',objects = ['Plate', 'Slice'], doc='Cell type for protocol selection')
@@ -102,7 +101,7 @@ class PatchConfig(Config):
                   'hunt_resistance_band_percent']),
         ('X1 focus', ['x1_focus_mode', 'x1_focus_score_threshold']),
         ('Sealing', ['pressure_sealing', 'gigaseal_R', 'gigaseal_min_delta_R', 'hold_switch', 'increase_slope_gate', 'constant_slope_gate', 'decrease_slope_gate', 'measurement_speed', 'Vramp_amplitude', 'seal_min_time', 'seal_deadline']),
-        ('Break-in', ['zap', 'pressure_ramp_increment', 'pressure_ramp_max','pulse_pressure_break_in','pulse_pressure_duration', 'max_cell_R','max_access_R','min_cell_C']),
+        ('Break-in', ['zap', 'pressure_ramp_increment', 'pressure_ramp_max', 'pressure_ramp_duration','pulse_pressure_break_in','pulse_pressure_duration', 'max_cell_R','max_access_R','min_cell_C']),
         ('AutoPatching', ['cell_type_toggle','cell_type', 'mode','auto_clean_pipette']),
         ('Fluorescence', ['lamp', 'auto_capture_fluo'])  
     ]

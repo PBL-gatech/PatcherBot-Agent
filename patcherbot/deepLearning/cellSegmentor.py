@@ -12,12 +12,6 @@ class BaseSegmentor(ABC):
     """Common functionality for cell image segmentation across different SAM backends."""
 
     def __init__(self, device: str | None = None, cache_image_embeddings: bool = True):
-        """
-        Initialize the segmentor, resolving device and loading the model.
-
-        args:
-            device (str | None): Explicit device string (e.g., "cuda", "cpu"). If None, auto-detect.
-        """
         self.device = self._resolve_device(device)
         self.cache_image_embeddings = cache_image_embeddings
         self._raw_image_pil = None
@@ -29,15 +23,6 @@ class BaseSegmentor(ABC):
 
     @staticmethod
     def _resolve_device(explicit: str | None):
-        """
-        Determine the torch device to use.
-
-        args:
-            explicit (str | None): Explicit device string.
-
-        returns:
-            torch.device: Selected device.
-        """
         if explicit is not None:
             return torch.device(explicit)
         if torch.cuda.is_available():
@@ -48,66 +33,7 @@ class BaseSegmentor(ABC):
 
     @abstractmethod
     def _load_model(self):
-        """Load the SAM model and predictor. Must be implemented by subclasses."""
-
-    @abstractmethod
-    def _prepare_inputs(self, input_point, input_label, input_box, multimask_output):
-        """Child class prepares model inputs (including any wrapping or embeddings)."""
         ...
-
-    @abstractmethod
-    def _forward(self, inputs, multimask_output):
-        """Child class runs the model and returns (pred_masks, scores)."""
-        ...
-
-    @abstractmethod
-    def _post_process(self, pred_masks: torch.Tensor, inputs: dict):
-        """Child class converts raw model masks to image space."""
-        ...
-
-    @abstractmethod
-    def _normalize_masks(self, masks):
-        """Child class normalizes masks to numpy arrays."""
-        ...
-
-    @abstractmethod
-    def _normalize_scores(self, iou_scores):
-        """Child class normalizes scores to numpy arrays."""
-        ...
-
-    @abstractmethod
-    def _cache_image_embeddings(self):
-        """Child class optionally computes and stores image embeddings."""
-        ...
-
-    @staticmethod
-    def _to_pil(rgb_image):
-        from PIL import Image
-
-        if isinstance(rgb_image, Image.Image):
-            return rgb_image.convert("RGB")
-        if isinstance(rgb_image, np.ndarray):
-            if rgb_image.dtype != np.uint8:
-                rgb_image = np.clip(rgb_image, 0, 255).astype(np.uint8)
-            return Image.fromarray(rgb_image)
-        raise TypeError(f"Unsupported image type: {type(rgb_image)}. Expected numpy RGB array or PIL.Image.")
-
-    def _require_ready(self):
-        if self.model is None or self.processor is None:
-            raise RuntimeError("Transformers model/processor not loaded. Check your segmentor _load_model().")
-
-    def _predict(self, *, input_points=None, input_labels=None, input_boxes=None, multimask_output=True):
-        if self.image is None or self._raw_image_pil is None:
-            raise ValueError("Image has not been set. Please call set_image() before predicting.")
-
-        self._require_ready()
-
-        inputs = self._prepare_inputs(input_points, input_labels, input_boxes, multimask_output)
-        pred_masks, iou_scores = self._forward(inputs, multimask_output)
-        masks_pp = self._post_process(pred_masks, inputs)
-        masks_np = self._normalize_masks(masks_pp)
-        scores_np = self._normalize_scores(iou_scores)
-        return masks_np, scores_np
 
     @abstractmethod
     def _prepare_inputs(self, input_point, input_label, input_box, multimask_output):
@@ -169,17 +95,6 @@ class BaseSegmentor(ABC):
         return masks_np, scores_np
 
     def load_image(self, image_path=None, image=None):
-        """
-        Load an image from file path or array and store as RGB.
-
-        args:
-            image_path (str | None): Path to image file.
-            image (np.ndarray | None): Image array.
-
-        raises:
-            FileNotFoundError: If image_path is provided but file cannot be read.
-            ValueError: If neither image_path nor image is provided.
-        """
         if image_path is not None:
             image = cv2.imread(image_path)
             if image is None:
@@ -195,15 +110,7 @@ class BaseSegmentor(ABC):
             raise ValueError("Either image_path or image must be provided.")
 
     def set_image(self):
-        """
-        Set the current image for the predictor.
-
-        raises:
-            ValueError: If no image is loaded.
-        """
-        if self.image is not None:
-            self.predictor.set_image(self.image)
-        else:
+        if self.image is None:
             raise ValueError("No image loaded. Please load an image first.")
         self._require_ready()
         self._raw_image_pil = self._to_pil(self.image)
@@ -212,22 +119,6 @@ class BaseSegmentor(ABC):
             self._image_embeddings = self._cache_image_embeddings()
 
     def predict_mask(self, input_point, input_label, multimask_output=True):
-        """
-        Predict masks given points and labels.
-
-        args:
-            input_point (np.ndarray): Array of points to guide segmentation.
-            input_label (np.ndarray): Array of labels corresponding to points.
-            multimask_output (bool): Whether to output multiple masks.
-
-        returns:
-            tuple: (masks, scores) predicted by the model.
-
-        raises:
-            ValueError: If image has not been set.
-        if self.image is None:
-            raise ValueError("Image has not been set. Please call set_image() before predicting.")
-        """
         return self._predict(
             input_points=input_point,
             input_labels=input_label,
@@ -236,19 +127,6 @@ class BaseSegmentor(ABC):
         )
 
     def predict_mask_box(self, input_box, multimask_output=True):
-        """
-        Predict masks given a bounding box.
-
-        args:
-            input_box (array-like): [x0, y0, x1, y1] bounding box coordinates.
-            multimask_output (bool): Whether to output multiple masks.
-
-        returns:
-            tuple: (masks, scores) predicted by the model.
-
-        raises:
-            ValueError: If image has not been set.
-        """
         return self._predict(
             input_points=None,
             input_labels=None,
@@ -257,20 +135,6 @@ class BaseSegmentor(ABC):
         )
 
     def single_prediction(self, input_point, input_label, multimask_output=False):
-        """
-        Return a single mask prediction (first mask).
-
-        args:
-            input_point (np.ndarray): Array of points.
-            input_label (np.ndarray): Array of labels.
-            multimask_output (bool): Whether to output multiple masks.
-
-        returns:
-            np.ndarray: Single predicted mask.
-
-        raises:
-            ValueError: If image has not been set.
-        """
         if self.image is None:
             raise ValueError("Image has not been set. Please call set_image() before predicting.")
 
@@ -278,12 +142,6 @@ class BaseSegmentor(ABC):
         return masks[0]  # Return the first mask
 
     def show_image(self):
-        """
-        Display the loaded image using matplotlib.
-
-        raises:
-            ValueError: If no image is loaded.
-        """
         if self.image is not None:
             plt.figure(figsize=(10, 10))
             plt.imshow(self.image)
@@ -294,15 +152,6 @@ class BaseSegmentor(ABC):
 
     @staticmethod
     def show_mask(mask, ax, random_color=False, borders=True):
-        """
-        Display a mask on a matplotlib axis.
-
-        args:
-            mask (np.ndarray): Binary mask to display.
-            ax (matplotlib.axes.Axes): Axis to draw on.
-            random_color (bool): Whether to use random color for mask.
-            borders (bool): Whether to draw borders around mask.
-        """
         if random_color:
             color = np.concatenate([np.random.random(3), np.array([0.6])], axis=0)
         else:
@@ -320,15 +169,6 @@ class BaseSegmentor(ABC):
 
     @staticmethod
     def show_circles(coords, labels, ax, marker_size=375):
-        """
-        Show points as colored circles.
-
-        args:
-            coords (np.ndarray): Coordinates of points.
-            labels (np.ndarray): Labels for each point (0 or 1).
-            ax (matplotlib.axes.Axes): Axis to draw on.
-            marker_size (int): Size of markers.
-        """
         pos_points = coords[labels == 1]
         neg_points = coords[labels == 0]
         ax.scatter(pos_points[:, 0], pos_points[:, 1], color='green', marker='*', s=marker_size,
@@ -338,31 +178,11 @@ class BaseSegmentor(ABC):
 
     @staticmethod
     def show_box(box, ax):
-        """
-        Draw a bounding box on a matplotlib axis.
-
-        args:
-            box (array-like): [x0, y0, x1, y1]
-            ax (matplotlib.axes.Axes): Axis to draw on.
-        """
         x0, y0 = box[0], box[1]
         w, h = box[2] - box[0], box[3] - box[1]
         ax.add_patch(plt.Rectangle((x0, y0), w, h, edgecolor='green', facecolor=(0, 0, 0, 0), lw=2))
 
     def visualize_prediction(self, input_point=None, input_label=None, input_box=None, multimask_output=False, borders=True):
-        """        
-        Visualize segmentation on the loaded image.
-
-        args:
-            input_point (np.ndarray | None): Points for segmentation.
-            input_label (np.ndarray | None): Labels for points.
-            input_box (array-like | None): Bounding box for segmentation.
-            multimask_output (bool): Whether to predict multiple masks.
-            borders (bool): Whether to draw mask borders.
-
-        raises:
-            ValueError: If neither or both of input_point and input_box are provided.
-        """
         if input_point is None and input_box is None:
             raise ValueError("Please provide either input_point or input_box.")
         if input_point is not None and input_box is not None:
@@ -390,22 +210,6 @@ class BaseSegmentor(ABC):
                 plt.show()
 
     def segment(self, image=None, input_point=None, input_label=None, input_box=None, multimask_output=False):
-        """
-        Perform segmentation and return mask.
-
-        args:
-            image (np.ndarray | None): Optional image to load before segmenting.
-            input_point (np.ndarray | None): Points for segmentation.
-            input_label (np.ndarray | None): Labels for points.
-            input_box (array-like | None): Bounding box for segmentation.
-            multimask_output (bool): Whether to predict multiple masks.
-
-        returns:
-            np.ndarray | None: Mask array, or None if no mask found.
-
-        raises:
-            ValueError: If no image is loaded or neither/both of input_point and input_box are provided.
-        """
         if image is not None:
             self.load_image(image=image)
             self.set_image()
@@ -438,14 +242,6 @@ class CellSegmentor1(BaseSegmentor):
     """Segmentor powered by MobileSAM (Transformers SamModel-compatible checkpoint)."""
 
     def __init__(self, sam_checkpoint=None, model_type="vit_t", device=None, cache_image_embeddings: bool = True):
-        """
-        Initialize MobileSAM segmentor.
-
-        args:
-            sam_checkpoint (str | None): Path to MobileSAM checkpoint. Defaults to repo weight.
-            model_type (str): Model type string (e.g., 'vit_t').
-            device (str | None): Torch device. Auto-resolved if None.
-        """
         # Keep signature for compatibility with your existing code.
         # sam_checkpoint now means "HF model id or local HF-exported folder".
         #
@@ -460,173 +256,33 @@ class CellSegmentor1(BaseSegmentor):
         super().__init__(device=device, cache_image_embeddings=cache_image_embeddings)
 
     def _load_model(self):
-        from mobile_sam import sam_model_registry, SamPredictor
-        self.sam = sam_model_registry[self.model_type](checkpoint=self.sam_checkpoint)
-        self.sam.to(device=self.device)
-        self.predictor = SamPredictor(self.sam)
+        from transformers import SamModel, SamProcessor
 
+        self.model = SamModel.from_pretrained(self.model_id_or_path).to(self.device)
+        self.processor = SamProcessor.from_pretrained(self.model_id_or_path)
+        self.model.eval()
 
-# ================= SAM2 SEGMENTOR (CellSegmentor2) =================
-class CellSegmentor2(BaseSegmentor):
-    """Segmentor powered by SAM2 (v2.1 Hiera‑Tiny)."""
+    @staticmethod
+    def _wrap_points_labels(input_point, input_label):
+        pts = np.asarray(input_point)
+        lbl = np.asarray(input_label)
 
-    def __init__(self, sam_checkpoint=None, model_cfg=None, device=None):
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        repo_root = os.path.abspath(os.path.join(current_dir, ".."))
-        default_ckpt = os.path.join(repo_root, "deepLearning", "cellModel", "sam2", "checkpoints", "sam2.1_hiera_tiny.pt")
-        default_cfg = os.path.join(repo_root, "deepLearning", "cellModel", "sam2", "sam2", "configs", "sam2.1", "sam2.1_hiera_t.yaml")
-        self.sam_checkpoint = sam_checkpoint or default_ckpt
-        self.model_cfg = model_cfg or default_cfg
-        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
-        super().__init__(device)
+        if pts.ndim != 2 or pts.shape[1] != 2:
+            raise ValueError(f"input_point must be shape (N, 2). Got {pts.shape}.")
+        if lbl.ndim != 1 or lbl.shape[0] != pts.shape[0]:
+            raise ValueError(f"input_label must be shape (N,), matching input_point. Got {lbl.shape} vs {pts.shape}.")
 
-    def _enable_cuda_tricks(self):
-        if self.device.type == "cuda":
-            torch.autocast("cuda", dtype=torch.bfloat16).__enter__()
-            if torch.cuda.get_device_properties(0).major >= 8:
-                torch.backends.cuda.matmul.allow_tf32 = True
-                torch.backends.cudnn.allow_tf32 = True
-
-    def _load_model(self):
-        from sam2.build_sam import build_sam2
-        from sam2.sam2_image_predictor import SAM2ImagePredictor
-        self._enable_cuda_tricks()
-        try:
-            with open(self.model_cfg, "r") as f:
-                yaml.safe_load(f)
-            self.sam = build_sam2(self.model_cfg, self.sam_checkpoint, device=self.device)
-        except Exception as exc:
-            logging.error(f"Error loading SAM2 model: {exc}")
-            raise
-        self.predictor = SAM2ImagePredictor(self.sam)
-
-import os
-import numpy as np
-import onnxruntime as ort
-import cv2
-import matplotlib.pyplot as plt
-import torch
-from typing import Optional
-
-class CellSegmentor3(BaseSegmentor):
-    """ONNX-based SAM2 segmentor, refactored to match BaseSegmentor interface and sam-cpp-macos reference."""
-    def __init__(self, encoder_path: Optional[str] = None, decoder_path: Optional[str] = None, device: Optional[str] = None):
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        repo_root = os.path.abspath(os.path.join(current_dir, ".."))
-        default_dir = os.path.join(repo_root, "deepLearning", "cellModel")
-
-        if model_type == "sam2_video":
-            self.model = Sam2VideoModel.from_pretrained(self.model_id_or_path).to(self.device)
-            try:
-                self.processor = Sam2VideoProcessor.from_pretrained(self.model_id_or_path, use_fast=True)
-            except OSError:
-                self.processor = Sam2VideoProcessor.from_pretrained("facebook/sam2.1-hiera-tiny", use_fast=True)
-        else:
-            raise ValueError("Either image_path or image must be provided.")
-        if img.ndim == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        orig_h, orig_w = img_rgb.shape[:2]
-        self._orig_shape = (orig_h, orig_w)
-        scale = min(1024 / orig_h, 1024 / orig_w)
-        new_h, new_w = int(orig_h * scale), int(orig_w * scale)
-        resized = cv2.resize(img_rgb, (new_w, new_h))
-        canvas = np.zeros((1024, 1024, 3), dtype=np.uint8)
-        canvas[:new_h, :new_w] = resized
-        mean = np.array([0.485, 0.456, 0.406])
-        std = np.array([0.229, 0.224, 0.225])
-        norm_img = (canvas.astype(np.float32) / 255.0 - mean) / std
-        self.image = norm_img
-        self.input_size = (1024, 1024)
-        self._pad_shape = (new_h, new_w)
-        self._pad_offset = (0, 0)
-        # Debug info
-        # print(f"[DEBUG] Original image shape: {orig_h}x{orig_w}")
-        # print(f"[DEBUG] Resized image shape: {new_h}x{new_w}")
-        # print(f"[DEBUG] Padding offset: {self._pad_offset}")
-
-    def set_image(self):
-        if self.image is None:
-            raise ValueError("No image loaded. Please load an image first.")
-        inp = self.image.transpose(2, 0, 1)[None].astype(np.float32)
-        result = self.enc_session.run(None, {self.enc_input_name: inp})
-        self.image_embeddings = result[0]
-        self.high_res_features1 = result[1]
-        self.high_res_features2 = result[2]
-        # Debug info
-        # print(f"[DEBUG] Encoder output shapes: {[x.shape for x in result]}")
-
-    def _cache_image_embeddings(self):
-        if hasattr(self.model, "get_image_embeddings"):
-            inputs = self.processor(images=self._raw_image_pil, return_tensors="pt").to(self.device)
-            with torch.inference_mode():
-                return self.model.get_image_embeddings(inputs["pixel_values"])
-        return None
-
-
-# ================= SAM2 SEGMENTOR (CellSegmentor2) =================
-class CellSegmentor2(BaseSegmentor):
-    """Segmentor powered by SAM2 via Transformers.
-
-    Note: Meta's public SAM2 checkpoints on the Hugging Face Hub are `sam2_video` models. For single-image
-    segmentation we run `Sam2VideoModel._single_frame_forward(...)` under the hood (same prompts / outputs),
-    which matches the behavior of the upstream SAM2 repo for interactive image segmentation.
-    """
-
-    def __init__(self, sam_checkpoint=None, model_cfg=None, device=None, cache_image_embeddings: bool = True):
-        """
-        Initialize SAM2 segmentor.
-
-        args:
-            sam_checkpoint (str | None): Path to SAM2 checkpoint. Defaults to repo weight.
-            model_cfg (str | None): Path to YAML config. Defaults to repo config.
-            device (str | None): Torch device. Auto-resolved if None.
-        """
-        # Keep signature for compatibility.
-        # sam_checkpoint now means "HF model id or local HF-exported folder".
-        # The official Facebook/Meta checkpoints are `sam2_video`, but they support single-image interactive
-        # segmentation as well (we call the model's single-frame forward).
-        self.model_id_or_path = sam_checkpoint or "facebook/sam2.1-hiera-tiny"
-
-        # model_cfg kept only so existing callers don't break; not used by Transformers loader.
-        self.model_cfg = model_cfg
-        self._image_original_sizes = None
-
-        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
-        super().__init__(device=device, cache_image_embeddings=cache_image_embeddings)
-
-    def set_image(self):
-        # Sizes and embeddings belong to the same image, even when a camera reuses its buffer.
-        self._image_original_sizes = None
-        return super().set_image()
-
-    def _load_model(self):
-        """
-        Load the SAM2 model and predictor from checkpoint and config.
-
-        raises:
-            Exception: If loading model or config fails.
-        """
-        from transformers import AutoConfig, Sam2Model, Sam2Processor, Sam2VideoModel, Sam2VideoProcessor
-
-        cfg = AutoConfig.from_pretrained(self.model_id_or_path)
-        model_type = getattr(cfg, "model_type", None)
-
-        if model_type == "sam2_video":
-            self.model = Sam2VideoModel.from_pretrained(self.model_id_or_path).to(self.device)
-            try:
-                self.processor = Sam2VideoProcessor.from_pretrained(self.model_id_or_path, use_fast=True)
-            except OSError:
-                self.processor = Sam2VideoProcessor.from_pretrained("facebook/sam2.1-hiera-tiny", use_fast=True)
-        else:
-            raise ValueError("No image loaded. Please load an image first.")
+        # Nested list convention expected by HF SAM/SAM2: [batch][object][points][xy]
+        input_points = [[pts.tolist()]]
+        input_labels = [[lbl.astype(int).tolist()]]
+        return input_points, input_labels
 
     @staticmethod
     def _wrap_box(input_box):
         box = np.asarray(input_box)
         if box.shape != (4,):
             raise ValueError(f"input_box must be shape (4,) as [x1,y1,x2,y2]. Got {box.shape}.")
-        return [[box.astype(float).tolist()]]
+        return [[box.astype(float).tolist()]]  # [batch][box][coords]
 
     def _prepare_inputs(self, input_point, input_label, input_box, multimask_output):
         proc_kwargs = {"images": self._raw_image_pil, "return_tensors": "pt"}
@@ -647,30 +303,110 @@ class CellSegmentor2(BaseSegmentor):
 
     def _forward(self, inputs, multimask_output):
         with torch.inference_mode():
-            if hasattr(self.model, "_single_frame_forward"):
-                outputs = self.model._single_frame_forward(**inputs, multimask_output=multimask_output)
-            else:
-                outputs = self.model(**inputs, multimask_output=multimask_output)
+            outputs = self.model(**inputs, multimask_output=multimask_output)
         return outputs.pred_masks, outputs.iou_scores
 
     def _post_process(self, pred_masks: torch.Tensor, inputs: dict):
         original_sizes = inputs.get("original_sizes", None)
+        reshaped_input_sizes = inputs.get("reshaped_input_sizes", None)
 
         if isinstance(original_sizes, torch.Tensor):
             original_sizes = original_sizes.detach().cpu()
+        if isinstance(reshaped_input_sizes, torch.Tensor):
+            reshaped_input_sizes = reshaped_input_sizes.detach().cpu()
 
         pred_masks = pred_masks.detach().cpu()
-        # The SAM2 image post-processor expects a 5D tensor: (B, point_batch, num_masks, H, W).
-        # Sam2VideoModel single-frame output is 4D (B, point_batch, H, W), so add the singleton mask dim.
-        if pred_masks.ndim == 4:
-            pred_masks = pred_masks.unsqueeze(2)
 
         if hasattr(self.processor, "post_process_masks"):
-            # Sam2Processor.post_process_masks signature is (masks, original_sizes, mask_threshold=...),
-            # so passing reshaped_input_sizes positionally will break.
-            return self.processor.post_process_masks(pred_masks, original_sizes)
+            try:
+                if reshaped_input_sizes is not None:
+                    return self.processor.post_process_masks(pred_masks, original_sizes, reshaped_input_sizes)
+                return self.processor.post_process_masks(pred_masks, original_sizes)
+            except TypeError:
+                return self.processor.post_process_masks(pred_masks, original_sizes, reshaped_input_sizes)
 
-        return self.processor.image_processor.post_process_masks(pred_masks, original_sizes)
+        return self.processor.image_processor.post_process_masks(pred_masks, original_sizes, reshaped_input_sizes)
+
+    @staticmethod
+    def _normalize_masks(masks):
+        if isinstance(masks, (list, tuple)):
+            masks = masks[0]
+        if not isinstance(masks, torch.Tensor):
+            masks = torch.as_tensor(masks)
+        while masks.ndim > 3:
+            masks = masks[0]
+        masks = masks > 0
+        return masks.detach().cpu().numpy()
+
+    @staticmethod
+    def _normalize_scores(iou_scores):
+        if not isinstance(iou_scores, torch.Tensor):
+            iou_scores = torch.as_tensor(iou_scores)
+        scores = iou_scores.detach().cpu()
+        if scores.ndim == 3:
+            scores = scores[0, 0]
+        elif scores.ndim == 2:
+            scores = scores[0]
+        return scores.numpy()
+
+    def _cache_image_embeddings(self):
+        if hasattr(self.model, "get_image_embeddings"):
+            inputs = self.processor(images=self._raw_image_pil, return_tensors="pt").to(self.device)
+            with torch.inference_mode():
+                return self.model.get_image_embeddings(inputs["pixel_values"])
+        return None
+
+
+# ================= SAM2 SEGMENTOR (CellSegmentor2) =================
+class CellSegmentor2(BaseSegmentor):
+    """Segmentor powered by SAM2 via Transformers.
+
+    Note: Meta's public SAM2 checkpoints on the Hugging Face Hub are `sam2_video` models. For single-image
+    segmentation we run `Sam2VideoModel._single_frame_forward(...)` under the hood (same prompts / outputs),
+    which matches the behavior of the upstream SAM2 repo for interactive image segmentation.
+    """
+
+    def __init__(self, sam_checkpoint=None, model_cfg=None, device=None, cache_image_embeddings: bool = True):
+        # Keep signature for compatibility.
+        # sam_checkpoint now means "HF model id or local HF-exported folder".
+        # The official Facebook/Meta checkpoints are `sam2_video`, but they support single-image interactive
+        # segmentation as well (we call the model's single-frame forward).
+        self.model_id_or_path = sam_checkpoint or "facebook/sam2.1-hiera-tiny"
+
+        # model_cfg kept only so existing callers don't break; not used by Transformers loader.
+        self.model_cfg = model_cfg
+        self._image_original_sizes = None
+
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+        super().__init__(device=device, cache_image_embeddings=cache_image_embeddings)
+
+    def set_image(self):
+        # Sizes and embeddings belong to the same image, even when a camera reuses its buffer.
+        self._image_original_sizes = None
+        return super().set_image()
+
+    def _load_model(self):
+        from transformers import AutoConfig, Sam2Model, Sam2Processor, Sam2VideoModel, Sam2VideoProcessor
+
+        cfg = AutoConfig.from_pretrained(self.model_id_or_path)
+        model_type = getattr(cfg, "model_type", None)
+
+        if model_type == "sam2_video":
+            self.model = Sam2VideoModel.from_pretrained(self.model_id_or_path).to(self.device)
+            try:
+                self.processor = Sam2VideoProcessor.from_pretrained(self.model_id_or_path, use_fast=True)
+            except OSError:
+                self.processor = Sam2VideoProcessor.from_pretrained("facebook/sam2.1-hiera-tiny", use_fast=True)
+        else:
+            self.model = Sam2Model.from_pretrained(self.model_id_or_path).to(self.device)
+            try:
+                self.processor = Sam2Processor.from_pretrained(self.model_id_or_path, use_fast=True)
+            except OSError:
+                # Some exported checkpoints ship weights/config only (no processor files). Fall back to a
+                # compatible processor from the official checkpoint hub.
+                self.processor = Sam2Processor.from_pretrained("facebook/sam2.1-hiera-tiny", use_fast=True)
+
+        self.model.eval()
 
     @staticmethod
     def _wrap_points_labels(input_point, input_label):
@@ -789,17 +525,9 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtGui import QPixmap, QImage
 
 class CameraWorker(QThread):
-    """Thread that simulates camera feed and emits segmented frames."""
     frame_ready = pyqtSignal(np.ndarray)
 
     def __init__(self, fps=30, parent=None):
-        """
-        Initialize the camera worker.
-
-        args:
-            fps (int): Frames per second.
-            parent (QObject | None): Parent Qt object.
-        """
         super().__init__(parent)
         self.fps = fps
         self.keep_running = True
@@ -816,9 +544,6 @@ class CameraWorker(QThread):
         self.segmentor = CellSegmentor2()
 
     def run(self):
-        """
-        Main loop of thread: apply segmentation and emit frame.
-        """
         while self.keep_running:
             display_img = self.rgb.copy()
             if self.points:
@@ -838,37 +563,20 @@ class CameraWorker(QThread):
             time.sleep(1 / self.fps)
 
     def stop(self):
-        """
-        Stop the camera thread safely.
-        """
         self.keep_running = False
         self.quit()
         self.wait()
 
     def add_point(self, x, y):
-        """
-        Add a segmentation point.
-
-        args:
-            x (int): X coordinate.
-            y (int): Y coordinate.
-        """
         self.points.append([x, y])
         self.labels.append(1)
 
     def clear_points(self):
-        """
-        Clear all current points.
-        """
         self.points.clear()
         self.labels.clear()
 
 class SamCAM(QMainWindow):
-    """GUI application for point-based segmentation with live preview."""
     def __init__(self):
-        """
-        Initialize GUI and camera worker.
-        """
         super().__init__()
         self.setWindowTitle("SamCAM")
         self.image_label = QLabel(alignment=Qt.AlignCenter)
@@ -900,12 +608,7 @@ class SamCAM(QMainWindow):
         self.latest_frame = None
 
     def update_image(self, rgb):
-        """
-        Receive new frame and display it.
-
-        args:
-            rgb (np.ndarray): RGB frame from CameraWorker.
-        """
+        """Receive new frames and display them."""
         # Store the latest image so we can save it
         self.latest_frame = rgb.copy()
         
@@ -914,12 +617,6 @@ class SamCAM(QMainWindow):
         self.image_label.setPixmap(QPixmap.fromImage(qimg))
 
     def mousePressEvent(self, event):
-        """
-        Handle mouse clicks to add or clear points.
-
-        args:
-            event (QMouseEvent): Qt mouse event.
-        """
         if event.button() == Qt.LeftButton:
             label_pos = self.image_label.mapFromParent(event.pos())
             pm = self.image_label.pixmap()
@@ -933,23 +630,12 @@ class SamCAM(QMainWindow):
             self.worker.clear_points()
 
     def closeEvent(self, event):
-        """
-        Handle window close event to stop camera thread.
-
-        args:
-            event (QCloseEvent): Qt close event.
-        """
         self.worker.stop()
         super().closeEvent(event)
 
     # ----------------------------------------------------
     def save_segmentation(self):
-        """
-        Re-run segmentation on original image and save only the cut-out region (RGBA).      
-
-        raises:
-            FileNotFoundError: If image cannot be loaded.
-        """
+        """Re-run segmentation on original image and save only the cut-out region (RGBA)."""
         if not self.worker.points:
             print("No points set, nothing to segment.")
             return

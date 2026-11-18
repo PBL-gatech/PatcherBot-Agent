@@ -31,8 +31,6 @@ from pathlib import Path
 import inspect
 import math
 import time
-import math
-import time
 from typing import Any, Dict, List, Tuple
 import yaml
 
@@ -64,19 +62,6 @@ PIPETTE_DEVICE_SLOTS: List[str] = [
     "pipette_controller",
     "pipette_camera",
     "pressure",
-    "amplifier",
-]
-
-DEVICE_SLOTS: List[str] = [
-    *PIPETTE_DEVICE_SLOTS,
-    *SHARED_DEVICE_SLOTS,
-]
-
-PIPETTE_DEVICE_SLOTS: List[str] = [
-    "pipette_controller",
-    "pipette_camera",
-    "pressure",
-    "daq",
     "amplifier",
 ]
 
@@ -201,6 +186,7 @@ _PRESSURE_OUTPUT_FIELDS = [
     {"key": "controllerSerial.port", "label": "Controller port", "type": "str"},
     {"key": "controllerSerial.baudrate", "label": "Controller baud", "type": "int"},
     {"key": "controllerSerial.timeout", "label": "Controller timeout (s)", "type": "float", "optional": True},
+    {"key": "controllerSerial.boot_delay", "label": "Controller boot delay (s)", "type": "float", "optional": True},
 ]
 _GENERIC_PRESSURE_FIELDS = [
     {"key": "native_zero", "label": "Output zero (DAC units)", "type": "float", "optional": True},
@@ -1088,6 +1074,7 @@ class RigConfigManager:
             connection = serial.Serial(**kwargs)
             resources['serial'][port] = (settings, boot_delay, connection)
             time.sleep(boot_delay)
+            connection._patcherbot_boot_delay = boot_delay
             return connection
         except RigConfigError:
             raise

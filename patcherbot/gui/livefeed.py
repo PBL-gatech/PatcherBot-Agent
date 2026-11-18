@@ -8,6 +8,8 @@ import numpy as np
 import logging
 import time
 
+from patcherbot.utils.FileLogger import FileLogger
+from patcherbot.utils.RecordingStateManager import RecordingStateManager
 from patcherbot.devices.camera.camera import Camera
 
 
@@ -15,26 +17,8 @@ __all__ = ['LiveFeedQt']
 
 
 class LiveFeedQt(QtWidgets.QLabel):
-    """
-    A QLabel-based widget that displays live camera feed, optionally logs frames,
-    and allows custom image and display editing functions.
-    """
-    def __init__(
-            self,
-            camera: Camera,
-            image_edit=None,
-            display_edit=None,
-            mouse_handler=None,
-            parent=None,
-        ):        
-        """
-        Args:
-            camera (Camera): The camera object providing frames.
-            image_edit (callable, optional): Function to modify raw numpy frames before display. Defaults to identity.
-            display_edit (callable, optional): Function to modify QPixmap frames for GUI overlay. Defaults to identity.
-            mouse_handler (callable, optional): Function to handle mouse events on the widget. Defaults to None.
-            parent (QWidget, optional): Parent Qt widget. Defaults to None.
-        """
+    def __init__(self, camera: Camera, recording_state_manager: RecordingStateManager, image_edit=None, display_edit=None, mouse_handler=None, parent=None, log_processed_frames=False, frame_folder_name: str = "camera_frames"):
+
         super(LiveFeedQt, self).__init__(parent=parent)
         # The image_edit function (does nothing by default) gets the raw
         # unscaled image (i.e. a numpy array), while the display_edit
@@ -50,35 +34,8 @@ class LiveFeedQt(QtWidgets.QLabel):
         self.display_edit = display_edit
 
         self.mouse_handler = mouse_handler
-        self.mouse_handler = mouse_handler
-
-# ------------------------------------------------------------
-# Camera handling
-# ------------------------------------------------------------
-
-        if isinstance(camera, dict):
-            if not camera:
-                raise ValueError(
-                    "LiveFeedQt received an empty camera dictionary."
-                )
-
-            self.cameras = camera
-            self.active_camera_index = 0
-
-            self.camera = list(
-                self.cameras.values()
-            )[self.active_camera_index]
-
-        else:
-            # Backwards-compatible single-camera behavior.
-            self.cameras = None
-            self.active_camera_index = 0
-            self.camera = camera
-
-        self.width, self.height = (
-            self.camera.width,
-            self.camera.height,
-        )
+        self.camera = camera
+        self.width, self.height = self.camera.width, self.camera.height
 
         self.setMinimumSize(640, 480)
         self.setAlignment(Qt.AlignCenter)
@@ -106,12 +63,6 @@ class LiveFeedQt(QtWidgets.QLabel):
         # timer.start(33) # 30 fps --> but avctually 21.5 fps
 
     def mousePressEvent(self, event):
-        """
-        Handle mouse press events on the widget.
-
-        Args:
-            event (QMouseEvent): The mouse event object.
-        """
         # Ignore clicks that are not on the image
         xs = event.x() - self.size().width() * 0.5
         ys = event.y() - self.size().height() * 0.5
@@ -124,7 +75,6 @@ class LiveFeedQt(QtWidgets.QLabel):
             self.mouse_handler(event)
 
     def log_frame_rate(self):
-        """Calculate and log the current frame rate based on the last processed frame."""
     # Calculate and log the frame rate at which images are processed
         current_time = time.time()
         if self.last_frame_time is not None:
@@ -133,69 +83,15 @@ class LiveFeedQt(QtWidgets.QLabel):
             logging.info(f"FPS in LIVEFEED: {self.fps:.2f}")
         self.last_frame_time = current_time
 
-    def set_active_camera(self, index: int) -> None:
-        """
-        Switch the live feed to another configured pipette camera.
+    def set_log_processed_frames(self, value: bool) -> None:
+        self.log_processed_frames = bool(value)
 
-        Args:
-            index: Zero-based pipette/camera index.
-        """
-        new_camera = self._get_camera_by_index(index)
-
-        self.active_camera_index = index
-        self.camera = new_camera
-
-        self.width = self.camera.width
-        self.height = self.camera.height
-
-        self._last_frameno = None
-        self._last_edited_frame = None
-
-    def set_camera_metadata(self, camera) -> None:
-        """
-        Update the widget with a new camera object and its metadata.
-
-        Args:
-            camera (Camera): New camera object to use.
-        """
+    def set_camera_metadata(self, camera: Camera) -> None:
         self.camera = camera
-        self.width = camera.width
-        self.height = camera.height
-
-        # New physical camera = new frame-number namespace.
-        self._last_frameno = None
-        self._last_edited_frame = None
-
-    def _get_camera_by_index(self, index: int):
-        """
-        Return a configured pipette camera by zero-based index.
-        """
-        if self.cameras is None:
-            if index == 0:
-                return self.camera
-
-            raise IndexError(
-                "Single-camera rig only has camera index 0."
-            )
-
-        key = f"pipette_camera_{index}"
-
-        if key not in self.cameras:
-            raise IndexError(
-                f"Camera '{key}' is not configured."
-            )
-
-        return self.cameras[key]
+        self.width, self.height = self.camera.width, self.camera.height
 
     @QtCore.pyqtSlot()
     def update_image(self):
-        """
-        Fetch the latest frame from the camera, apply edits, log the frame, 
-        convert to QImage, scale it to widget size, and display it.
-
-        Raises:
-            Exception: Any exception raised during frame processing is caught and printed.
-        """
         try:
             # get last frame from camera
             frame_info = self.camera.last_frame_pair()

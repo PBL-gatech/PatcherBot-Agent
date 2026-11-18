@@ -36,15 +36,6 @@ from experiments.SimpleDatasetBuilder import (
 
 @dataclass
 class FrameRecord:
-    """
-    Represents a single recorded fram with its timestamp and pipette position
-    
-    Attributes:
-        timestamp (float): The time of the frame in seconds or experiment time units.
-        pi_x (float): Pipette x-coordinate at the time of the frame.
-        pi_y (float): Pipette y-coordinate at the time of the frame.
-        pi_z (float): Pipette z-coordinate at the time of the frame.
-    """
     timestamp: float
     pi_x: float
     pi_y: float
@@ -104,12 +95,6 @@ class _DatasetFilterHelper(SimpleDatasetBuilder):
     """Lightweight SimpleDatasetBuilder adapter to reuse attempt filtering utilities."""
 
     def __init__(self, rig_data_root: Path) -> None:
-        """
-        Initialize the preparer with the rig data directory.
-
-        Args:
-            rig_data_root (Path): Path to directory containing raw rig data.
-        """
         self._rig_data_root = Path(rig_data_root)
         observation_selector = ObservationSelector(
             include_pressure=False,
@@ -173,17 +158,6 @@ class _DatasetFilterHelper(SimpleDatasetBuilder):
         folder: str,
         reference_timestamps: np.ndarray,
     ) -> List[Tuple[float, float]]:
-        """
-        Compute merged time windows of successful state attempts during an experiment.
-
-        Args:
-            folder (str): Recording folder identifier.
-            log_values(DataFrame): DataFrame containing experiment log entries.
-            graph_values (DataFrame): DataFrame containing graph recording timestamps.
-
-        Returns:
-            List[Tuple[float, float]]: Merged (start, end) timestamp windows for successful attempts.
-        """
         if reference_timestamps.size == 0:
             return []
         experiment_first_timestamp = float(reference_timestamps[0] - 1)
@@ -202,14 +176,6 @@ class _DatasetFilterHelper(SimpleDatasetBuilder):
 
     @staticmethod
     def _merge_windows(windows: Iterable[Tuple[float, float]]) -> List[Tuple[float, float]]:
-        """Merge overlapping or adjacent time windows.
-
-        Args:
-            windows (Iterable[Tuple[float, float]]): Iterable of (start, end) timestamp pairs
-        
-        Returns:
-            List[Tuple[float, float]]: Merged (start, end) windows sorted by start time.
-        """
         ordered = sorted((float(start), float(end)) for start, end in windows if start < end)
         if not ordered:
             return []
@@ -228,10 +194,6 @@ class _DatasetFilterHelper(SimpleDatasetBuilder):
 
 
 class ImageDatasetPreparer:
-    """
-    Prepare image datasets from rig recorder data, optionally filtering frames
-    and applying pipette detection and focusing.
-    """
     _REQUIRED_STAGE_COLUMNS: Tuple[str, ...] = ("timestamp", "st_x", "st_y", "st_z")
     _OPTIONAL_PIPETTE_COLUMNS: Tuple[str, ...] = ("pi_x", "pi_y", "pi_z")
     _HEADERLESS_COLUMNS: Tuple[str, ...] = (
@@ -267,17 +229,6 @@ class ImageDatasetPreparer:
         kalman_measurement_variance: float = 100.0,
         kalman_initial_variance: float = 400.0,
     ) -> None:
-        """
-        Initialize an ImageDatasetPreparer.
-
-        Args:
-            rig_data_root (Path): Root folder for rig recorder data.
-            use_detector1 (bool): Toggle which pipette detector to use (default True).
-            filter_images (bool): Whether to apply frame filtering (default True).
-
-        Raises:
-            FileNotFoundError: If 'rig_data_root' does not exist.
-        """
         self.rig_data_root = Path(rig_data_root)
         if not self.rig_data_root.exists():
             raise FileNotFoundError(f"Rig-recorder root not found: {self.rig_data_root}")
@@ -319,24 +270,6 @@ class ImageDatasetPreparer:
         output_name: str = "cv_movement_recording.csv",
         camera_subdir: str = "camera_frames",
     ) -> Path:
-        """
-        Build a merged CSV of stage and pipette positions for a demo
-        
-        Collects camera frames and movement data from the demo folder, optionally filters
-        frames, infers pipette coordinates, merges with stage movement timestamps, and
-        writes a semicolon-delimited csv containing: timestamp, st_x, st_y, st_z, pi_x, pi_y,
-        pi_z.
-
-        Args:
-            demo_folder (str): Name of the demo folder.
-            output_name (str, optional): Name for the output CSV.
-                Defaults to "cv_movement_recording.csv".
-            camera_subdir (str, optional): Subdirectory containing camera frames.
-                Defaults to "camera_frames".
-        
-        Returns:
-            Path: Path to generated CSV file.
-        """
         demo_path = self._resolve_demo_path(demo_folder)
         movement_path = demo_path / "movement_recording.csv"
         if not movement_path.exists():
@@ -496,20 +429,6 @@ class ImageDatasetPreparer:
         return fused
 
     def _resolve_demo_path(self, demo_folder: str) -> Path:
-        """
-        Resolve the full path to a demo folder.
-        
-        Checks if 'demo_folder' exists as given or relative to the rig data root.
-
-        Args:
-            demo_folder (str): Name or path of the demo folder.
-
-        Returns:
-            Path: Resolved Path object pointing to the demo folder.
-        
-        Raises:
-            FileNotFoundError: If the folder cannot be found.
-        """
         candidate = Path(demo_folder)
         if candidate.is_dir():
             return candidate
@@ -520,15 +439,6 @@ class ImageDatasetPreparer:
 
     @staticmethod
     def _collect_frame_paths(camera_dir: Path) -> List[Path]:
-        """
-        Collect all image file paths in a folder.
-
-        Args:
-            camera_dir (Path): Directory containing camera frames.
-
-        Returns:
-            List[Path]: Sorted listed of image file paths with common image extensions.
-        """
         frame_paths = [
             path
             for path in sorted(camera_dir.iterdir())
@@ -569,16 +479,6 @@ class ImageDatasetPreparer:
         return self._crop_around_point(img, detected_xy, self.focus_crop_size)
 
     def _apply_frame_filter(self, frame_paths: Sequence[Path], demo_path: Path) -> List[Path]:
-        """
-        Filter image frames to include only those within demonstration windows.
-
-        Args:
-            frame_paths (Sequence[Path]): Paths of all camera frames.
-            demo_path (Path): Path to the demo folder.
-        
-        Returns:
-            List[Path]: Filtered list of frame paths within detected demo windows.
-        """
         if not self.filter_images or self._filter_helper is None:
             return list(frame_paths)
 
@@ -615,15 +515,6 @@ class ImageDatasetPreparer:
 
 
     def _infer_pipette_coordinates(self, frame_paths: Sequence[Path]) -> List[FrameRecord]:
-        """
-        Infer pipette (x, y, z) coordinates for each frame.
-
-        Args:
-            frame_paths (Sequence[Path]): Paths to image frames.
-
-        Returns:
-            List[FrameRecord]: List of frame records with timestamp and pipette coordinates.
-        """
         records: List[FrameRecord] = []
         skipped_without_timestamp = 0
         failed_to_load = 0
@@ -690,16 +581,6 @@ class ImageDatasetPreparer:
 
     @staticmethod
     def _parse_timestamp(filename: str) -> Optional[float]:
-        """
-        Extract a numeric timestamp from an image filename.
-
-        Args:
-            filename (str): Name of the file, expected format includes an underscore
-                before the timestamp.
-            
-        Returns:
-            Optional[float]: Parsed timestamp as a float, or None if parsing fails.
-        """
         stem = Path(filename).stem
         parts = stem.split("_")
         if len(parts) < 2:
@@ -712,12 +593,6 @@ class ImageDatasetPreparer:
 
 
 def _configure_logging(verbose: bool) -> None:
-    """
-    Configure the root logger with a simple format and verbosity.
-
-    Args:
-        verbose (bool): If True, set logging level to DEBUG; otherwise INFO.
-    """
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(format="[%(levelname)s] %(message)s", level=level)
 
@@ -733,17 +608,6 @@ def run_preparer(
     use_kalman_focus_fusion: bool = False,
     verbose: bool = False,
 ) -> None:
-    """
-    Process a set of rig-recorder demo folders to generate movement CSVs.
-
-    Args:
-        rig_data_root (Path): Root directory containing rig-recorder data.
-        rig_recorder_data_folder_set (Sequence[str | Path]): List of demo folder names or paths.
-        output_name (str, optional): Name for the generated CSV file. Defaults to "cv_movement_recording.csv".
-        use_detector1 (bool, optional): If True, use PipetteDetector1; otherwise alternate detector. Defaults to False.
-        filter_images (bool, optional): If True, filter frames using demonstration windows. Defaults to False.
-        verbose (bool, optional): If True, enable debug-level logging. Defaults to False.
-    """
     _configure_logging(verbose)
     preparer = ImageDatasetPreparer(
         rig_data_root,

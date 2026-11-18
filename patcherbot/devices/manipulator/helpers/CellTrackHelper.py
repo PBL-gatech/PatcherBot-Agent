@@ -67,24 +67,7 @@ class CellTrackHelper:
     _SHARED_SEGMENTOR: Optional[CellSegmentor2] = None
     _SHARED_MATCHERS: dict[Tuple[Tuple[str, str], ...], PatchMatcher] = {}
 
-    def __init__(
-        self,
-        stage,
-        camera,
-        use_ai_features: bool | None = None,
-        **matcher_kwargs: object,
-    ) -> None:
-        """
-        Initialize the CellTrackHelper.
-
-        Args:
-            stage: Stage controller used for positioning (not directly used in this class).
-            camera: Camera object providing image dimensions (must expose width and height).
-            use_ai_features: Whether to enable AI-based matching and segmentation.
-                Defaults to True if not provided.
-            **matcher_kwargs: Additional keyword arguments forwarded to PatchMatcher.
-
-        """
+    def __init__(self, stage, camera, **matcher_kwargs: object) -> None:
         self.stage = stage
         self.camera = camera
         self.width = int(getattr(camera, "width", 0) or 0)
@@ -470,8 +453,6 @@ class CellTrackHelper:
                 this distance (px) from the LightGlue target.
             **preprocess: Forwarded to ``PatchMatcher.find_target``.
         """
-        if not self.use_ai_features:
-            raise NotImplementedError("AI features disabled; LightGlue/SAM2 matching unavailable.")
         tmpl_np = self._ensure_numpy(reference_image)
         self.last_match_evidence = {"independent": False, "refined": False}
         curr_np = self._ensure_numpy(image)
@@ -536,16 +517,13 @@ class CellTrackHelper:
         current_center = np.array([curr_width / 2.0, curr_height / 2.0], dtype=np.float32)
         current_center_tuple = (float(current_center[0]), float(current_center[1]))
         try:
-            matcher = self._ensure_matcher()
-            match = matcher.find_target(
+            match = self._matcher.find_target(
                 self._prepare_match_tensor(tmpl_np),
                 self._prepare_match_tensor(curr_np),
                 current_center=current_center_tuple,
                 load_conf=load_conf,
                 **preprocess,
             )
-        except NotImplementedError:
-            raise
         except Exception as exc:  # pragma: no cover - external dependency
             logging.error("CellTrackHelper: LightGlue matching failed: %s", exc)
             return None
@@ -605,50 +583,6 @@ class CellTrackHelper:
         return point if reference_stage_xy is None else (point, reference)
 
     # ------------------------------------------------------------------ #
-    def _ensure_matcher(self) -> PatchMatcher:
-        """
-        Lazily initialize and return the PatchMatcher instance.
-
-        Returns:
-            PatchMatcher: Initialized matcher instance.
-
-        Raises:
-            NotImplementedError: If AI features are disabled or matcher initialization fails.
-        """
-        if not self.use_ai_features:
-            raise NotImplementedError("AI features disabled; LightGlue matching unavailable.")
-        if self._matcher_error is not None:
-            raise NotImplementedError(f"LightGlue is not available: {self._matcher_error}") from self._matcher_error
-        if self._matcher is None:
-            try:
-                self._matcher = PatchMatcher(**self._matcher_kwargs)
-            except Exception as exc:  # pragma: no cover - external dependency
-                self._matcher_error = exc
-                raise NotImplementedError(f"LightGlue is not available: {exc}") from exc
-        return self._matcher
-
-    def _ensure_segmentor(self) -> CellSegmentor2:
-        """
-        Lazily initialize and return the CellSegmentor2 instance.
-
-        Returns:
-            CellSegmentor2: Initialized segmentation model.
-
-        Raises:
-            NotImplementedError: If AI features are disabled or segmentor initialization fails.
-        """
-        if not self.use_ai_features:
-            raise NotImplementedError("AI features disabled; SAM2 segmentation unavailable.")
-        if self._segmentor_error is not None:
-            raise NotImplementedError(f"SAM2 is not available: {self._segmentor_error}") from self._segmentor_error
-        if self.segmentor is None:
-            try:
-                self.segmentor = CellSegmentor2()
-            except Exception as exc:  # pragma: no cover - external dependency
-                self._segmentor_error = exc
-                raise NotImplementedError(f"SAM2 is not available: {exc}") from exc
-        return self.segmentor
-
     def _refine_with_segmentation(
         self,
         image: np.ndarray,
@@ -660,8 +594,6 @@ class CellTrackHelper:
         """Return the closest valid centroid around the coarse prediction."""
         try:
             self._prime_segmentor(image)
-        except NotImplementedError:
-            raise
         except Exception as exc:
             logging.error("CellTrackHelper: unable to prepare segmentor: %s", exc)
             return None
@@ -694,45 +626,19 @@ class CellTrackHelper:
         image: np.ndarray,
         seed_point: np.ndarray,
     ) -> Optional[np.ndarray]:
-        """
-        Convenience wrapper for single-pass segmentation on *image*.
-       
-        Args:
-            image: Image to segment.
-            seed_point: Seed point used for segmentation.
-
-        Returns:
-            Optional[np.ndarray]: Computed centroid if segmentation succeeds, otherwise None.
-
-        Raises:
-            NotImplementedError: If segmentation is unavailable.
-        """
+        """Convenience wrapper for single-pass segmentation on *image*."""
         try:
             self._prime_segmentor(image)
-        except NotImplementedError:
-            raise
         except Exception as exc:
             logging.error("CellTrackHelper: could not load template for segmentation: %s", exc)
             return None
         return self._segment_from_seed(seed_point)
 
     def _prime_segmentor(self, image: np.ndarray) -> None:
-        """
-        Load *image* into the SAM2 predictor.
-        
-        Args:
-            image: Image to load into the segmentor.
-
-        Returns:
-            None
-
-        Raises:
-            NotImplementedError: If segmentation is unavailable.
-        """
-        segmentor = self._ensure_segmentor()
+        """Load *image* into the SAM2 predictor."""
         prepped = self._prepare_for_segmentation(image)
-        segmentor.load_image(image=prepped)
-        segmentor.set_image()
+        self.segmentor.load_image(image=prepped)
+        self.segmentor.set_image()
 
     def _segment_from_seed(self, seed_point: np.ndarray) -> Optional[np.ndarray]:
         """Run SAM2 once and return its centroid."""
@@ -744,7 +650,7 @@ class CellTrackHelper:
         labels = np.array([1], dtype=np.int32)
 
         try:
-            mask = segmentor.single_prediction(
+            mask = self.segmentor.single_prediction(
                 input_point=pts,
                 input_label=labels,
                 multimask_output=False,
@@ -763,15 +669,7 @@ class CellTrackHelper:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _compute_centroid(mask: np.ndarray) -> Optional[np.ndarray]:
-        """
-        Return centroid `[cx, cy]` (float32) or `None` if mask is empty.
-        
-        Args:
-            mask: Segmentation mask.
-
-        Returns:
-            Optional[np.ndarray]: Centroid [x, y] if valid, otherwise None.
-        """
+        """Return centroid `[cx, cy]` (float32) or `None` if mask is empty."""
         if mask.ndim == 3:
             mask = mask[0]
 
@@ -811,15 +709,7 @@ class CellTrackHelper:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _prepare_match_tensor(image: np.ndarray) -> torch.Tensor:
-        """
-        Convert image to a 3xHxW float tensor in [0, 1] for LightGlue.
-        
-        Args:
-            image: Input image.
-
-        Returns:
-            torch.Tensor: Image tensor formatted for matching.
-        """
+        """Convert image to a 3xHxW float tensor in [0, 1] for LightGlue."""
         rgb = CellTrackHelper._ensure_rgb(image)
         arr = rgb.astype(np.float32)
         if arr.max() > 1.0:
@@ -834,15 +724,7 @@ class CellTrackHelper:
 
     @staticmethod
     def _prepare_for_segmentation(image: np.ndarray) -> np.ndarray:
-        """
-        Return a uint8 BGR image suitable for SAM2.
-        
-        Args:
-            image: Input image.
-
-        Returns:
-            np.ndarray: Image converted to uint8 BGR format.
-        """
+        """Return a uint8 BGR image suitable for SAM2."""
         bgr = CellTrackHelper._ensure_bgr(image)
         if bgr.dtype == np.uint16:
             bgr = (bgr / 257.0).astype(np.uint8)
@@ -855,15 +737,7 @@ class CellTrackHelper:
 
     @staticmethod
     def _ensure_numpy(image: ImageInput) -> Optional[np.ndarray]:
-        """
-        Convert supported image inputs into numpy arrays.
-        
-        Args:
-            image: Input image (numpy array or torch tensor).
-
-        Returns:
-            Optional[np.ndarray]: Converted numpy array, or None if unsupported.
-        """
+        """Convert supported image inputs into numpy arrays."""
         if isinstance(image, np.ndarray):
             return image
         if isinstance(image, torch.Tensor):
@@ -878,18 +752,7 @@ class CellTrackHelper:
 
     @staticmethod
     def _ensure_rgb(image: np.ndarray) -> np.ndarray:
-        """
-        Ensure *image* is an RGB array (H, W, 3).
-        
-        Args:
-            image: Input image.
-
-        Returns:
-            np.ndarray: Image in RGB format.
-
-        Raises:
-            ValueError: If image shape is unsupported.
-        """
+        """Ensure *image* is an RGB array (H, W, 3)."""
         if image.ndim == 2:
             return cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
         if image.ndim == 3 and image.shape[2] == 1:
@@ -901,18 +764,7 @@ class CellTrackHelper:
 
     @staticmethod
     def _ensure_bgr(image: np.ndarray) -> np.ndarray:
-        """
-        Ensure *image* is a BGR array (H, W, 3).
-        
-        Args:
-            image: Input image.
-
-        Returns:
-            np.ndarray: Image in BGR format.
-
-        Raises:
-            ValueError: If image shape is unsupported.
-        """
+        """Ensure *image* is a BGR array (H, W, 3)."""
         if image.ndim == 2:
             return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         if image.ndim == 3 and image.shape[2] == 1:
@@ -923,34 +775,14 @@ class CellTrackHelper:
 
     @staticmethod
     def _clamp_point(point: np.ndarray, width: int, height: int) -> np.ndarray:
-        """
-        Clamp a point to image bounds.
-        
-        Args:
-            point: Point to clamp.
-            width: Image width.
-            height: Image height.
-
-        Returns:
-            np.ndarray: Clamped point within bounds.
-        """
+        """Clamp a point to image bounds."""
         x = float(np.clip(point[0], 0.0, max(width - 1, 0)))
         y = float(np.clip(point[1], 0.0, max(height - 1, 0)))
         return np.array([x, y], dtype=np.float32)
 
     @staticmethod
     def _point_within(point: np.ndarray, width: int, height: int) -> bool:
-        """
-        Check that *point* lies inside image bounds.
-        
-        Args:
-            point: Point to check.
-            width: Image width.
-            height: Image height.
-
-        Returns:
-            bool: True if point lies within bounds, otherwise False.
-        """
+        """Check that *point* lies inside image bounds."""
         x, y = float(point[0]), float(point[1])
         return 0.0 <= x < width and 0.0 <= y < height
 
@@ -980,16 +812,6 @@ class CellTrackTester:
         offsets: Optional[Sequence[Tuple[float, float]]] = None,
         max_refine_distance: float = 120.0,
     ) -> None:
-        """
-        Initialize the CellTrackTester.
-
-        Args:
-            reference_image: Path to the template/reference image.
-            current_image: Path to the current frame image.
-            features: Feature extractor type for PatchMatcher.
-            offsets: Optional segmentation seed offsets.
-            max_refine_distance: Maximum allowed refinement distance in pixels.
-        """
         self.reference_path = Path(reference_image)
         self.current_path = Path(current_image)
         self.reference_image = self._load_image(self.reference_path)
@@ -1048,17 +870,6 @@ class CellTrackTester:
         reference_mask: Optional[np.ndarray],
         reference_centroid: np.ndarray,
     ) -> dict:
-        """
-        Compute LightGlue matching and generate overlay outputs.
-
-        Args:
-            reference_mask: Optional segmentation mask of the template image.
-            reference_centroid: Centroid of the reference object.
-
-        Returns:
-            dict: Dictionary containing match data, coarse_point, overlay image,
-            and optionally warped_mask.
-        """
         tmpl_np = self.reference_image
         curr_np = self.current_image
 
@@ -1070,8 +881,7 @@ class CellTrackTester:
 
         current_center = np.array([curr_width / 2.0, curr_height / 2.0], dtype=np.float32)
         current_center_tuple = (float(current_center[0]), float(current_center[1]))
-        matcher = self.helper._ensure_matcher()
-        match = matcher.find_target(
+        match = self.helper._matcher.find_target(
             self.helper._prepare_match_tensor(tmpl_np),
             self.helper._prepare_match_tensor(curr_np),
             current_center=current_center_tuple,
@@ -1133,15 +943,7 @@ class CellTrackTester:
         self,
         prompt_point: np.ndarray,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """
-        Segment the template image to recover mask + centroid.
-        
-        Args:
-            prompt_point: Seed point for segmentation.
-
-        Returns:
-            Tuple[Optional[np.ndarray], Optional[np.ndarray]]: Mask and centroid.
-        """
+        """Segment the template image to recover mask + centroid."""
         try:
             self.helper._prime_segmentor(self.reference_image)
         except Exception as exc:  # pragma: no cover - external dependency
@@ -1151,8 +953,7 @@ class CellTrackTester:
         pts = np.array([prompt_point], dtype=np.float32)
         labels = np.array([1], dtype=np.int32)
 
-        segmentor = self.helper._ensure_segmentor()
-        mask = segmentor.single_prediction(
+        mask = self.helper.segmentor.single_prediction(
             input_point=pts,
             input_label=labels,
             multimask_output=False,
@@ -1167,15 +968,7 @@ class CellTrackTester:
         self,
         coarse_point: np.ndarray,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """
-        Segmentation refinement around the LightGlue target in the current frame.
-        
-        Args:
-            coarse_point: Initial centroid estimate.
-
-        Returns:
-            Tuple[Optional[np.ndarray], Optional[np.ndarray]]: Best mask and centroid.
-        """
+        """Segmentation refinement around the LightGlue target in the current frame."""
         try:
             self.helper._prime_segmentor(self.current_image)
         except Exception as exc:  # pragma: no cover - external dependency
@@ -1195,8 +988,7 @@ class CellTrackTester:
 
             pts = np.array([seed], dtype=np.float32)
             labels = np.array([1], dtype=np.int32)
-            segmentor = self.helper._ensure_segmentor()
-            mask = segmentor.single_prediction(
+            mask = self.helper.segmentor.single_prediction(
                 input_point=pts,
                 input_label=labels,
                 multimask_output=False,
@@ -1231,18 +1023,6 @@ class CellTrackTester:
         coarse_point: np.ndarray,
         refined_centroid: Optional[np.ndarray],
     ) -> None:
-        """
-        Display matching and segmentation results.
-
-        Args:
-            reference_mask: Mask of reference image.
-            warped_mask: Warped reference mask.
-            current_mask: Mask of current image.
-            overlay_image: Overlay image.
-            reference_centroid: Reference centroid.
-            coarse_point: Coarse centroid estimate.
-            refined_centroid: Refined centroid.
-        """
         template_overlay = self._overlay_mask(self.reference_image.copy(), reference_mask, color=(0, 165, 255))
         if reference_centroid is not None:
             self._draw_marker(template_overlay, reference_centroid, color=(0, 140, 255))
@@ -1303,18 +1083,7 @@ class CellTrackTester:
         color: Tuple[int, int, int] = (0, 255, 0),
         alpha: float = 0.4,
     ) -> np.ndarray:
-        """
-        Overlay *mask* onto *image* using the provided colour.
-        
-        Args:
-            image: Base image.
-            mask: Mask to overlay.
-            color: Overlay color.
-            alpha: Blending factor.
-
-        Returns:
-            np.ndarray: Image with overlay applied.
-        """
+        """Overlay *mask* onto *image* using the provided colour."""
         output = image.copy()
         if mask is None:
             return output
@@ -1344,18 +1113,6 @@ class CellTrackTester:
 
     @staticmethod
     def _load_image(path: Path) -> np.ndarray:
-        """
-        Load an image from disk.
-
-        Args:
-            path: Path to image file.
-
-        Returns:
-            np.ndarray: Loaded image.
-
-        Raises:
-            FileNotFoundError: If image cannot be loaded.
-        """
         img = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if img is None:
             raise FileNotFoundError(f"Unable to load image from {path}")
@@ -1363,27 +1120,10 @@ class CellTrackTester:
 
     @staticmethod
     def _bgr_to_rgb(image: np.ndarray) -> np.ndarray:
-        """
-        Convert a BGR image to RGB.
-
-        Args:
-            image: BGR image.
-
-        Returns:
-            np.ndarray: RGB image.
-        """
         return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
     @staticmethod
     def _draw_marker(image: np.ndarray, point: Optional[np.ndarray], color: Tuple[int, int, int]) -> None:
-        """
-        Draw a marker on an image.
-
-        Args:
-            image: Image to draw on.
-            point: Location to draw marker.
-            color: Marker color.
-        """
         if point is None:
             return
         x, y = int(round(point[0])), int(round(point[1]))

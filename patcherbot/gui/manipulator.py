@@ -9,7 +9,6 @@ from PyQt5.QtGui import QFont
 import numpy as np
 
 
-from patcherbot.interface.pipettes import PipetteInterface
 from patcherbot.utils.RecordingStateManager import RecordingStateManager
 from patcherbot.controller import TaskController
 from patcherbot.gui import CameraGui
@@ -18,37 +17,14 @@ from patcherbot.devices.manipulator.calibratedunit import CalibrationError
 import datetime
 import cv2
 
-class PipetteSignals(QtCore.QObject):
-    """
-    A dedicated container to hold unique signals for a single pipette.
-    This prevents multiple tabs from broadcasting on the same channel.
-    """
-    command = QtCore.pyqtSignal(MethodType, object) 
-    reset = QtCore.pyqtSignal(TaskController)
 
 class ManipulatorGui(CameraGui):
-    """GUI for controlling a manipulator and its associated cameras."""
+
     pipette_command_signal = QtCore.pyqtSignal(MethodType, object)
     pipette_reset_signal = QtCore.pyqtSignal(TaskController)
 
-    def __init__(self, camera, pipette_cameras, pipette_interfaces, with_tracking=False, recording_state_manager: RecordingStateManager = None):
-        """
-        Initialize the manipulator GUI.
-
-        Attributes:
-            microscope_camera: The main microscope camera.
-            pipette_cameras: Auxiliary cameras for pipette view.
-            pipette_interfaces: Manipulator interfaces for pipettes.
-            control_thread: Thread in which the manipulator interfaces run.
-            image_save_number (int): Counter for saved images.
-            show_tip_on (bool): Whether the tip is currently being displayed.
-            tip_x, tip_y: Coordinates of pipette tip.
-            tip_t0: Timestamp when tip display started.
-        """
-        super(ManipulatorGui, self).__init__(camera, pipette_cameras=pipette_cameras, with_tracking=with_tracking, recording_state_manager=recording_state_manager)
-        self.control_threads = {} # Keep track of multiple threads
-        self._unique_pipette_signals = {}
-        
+    def __init__(self, camera, aux_camera, pipette_interface, with_tracking=False, recording_state_manager: RecordingStateManager = None):
+        super(ManipulatorGui, self).__init__(camera, aux_camera=aux_camera, with_tracking=with_tracking, recording_state_manager=recording_state_manager)
         self.setWindowTitle("Pipette GUI")
         self.microscope_camera = camera
         self.pipette_camera = aux_camera
@@ -65,6 +41,7 @@ class ManipulatorGui(CameraGui):
         self.display_edit_funcs.append(self.draw_scale_bar)
         self.display_edit_funcs.append(self.display_manipulator)
         self.display_edit_funcs.append(self.show_tip)
+        self.add_config_gui(self.interface.calibration_config)
 
         self.show_tip_on = False
         self.tip_x, self.tip_y = None, None
@@ -83,9 +60,6 @@ class ManipulatorGui(CameraGui):
     def display_manipulator(self, pixmap):
         '''
         Displays the number of the selected manipulator.
-
-        Args:
-            pixmap (QPixmap): The image to draw on.
         '''
         if getattr(self, 'active_camera_role', 'main') != 'main':
             return
@@ -97,24 +71,12 @@ class ManipulatorGui(CameraGui):
 
     def draw_scale_bar(self, pixmap, text=True, autoscale=True,
                        position=True):
-        """
-        Draw a scale bar on the pixmap to indicate physical distances.
-
-        Args:
-            pixmap (QPixmap): Image to draw the scale bar on.
-            text (bool, optional): Whether to show length text. Defaults to True.
-            autoscale (bool, optional): Whether to automatically scale the bar. Defaults to True.
-            position (bool, optional): Whether to consider position adjustments. Defaults to True.
-
-        Raises:
-            ValueError: If autoscale is True but text is False.
-        """
         if getattr(self, 'active_camera_role', 'main') != 'main':
             return
         if autoscale and not text:
             raise ValueError('Automatic scaling of the bar without showing text '
                              'will not be very helpful...')
-        stage = self.active_pipette.calibrated_stage
+        stage = self.interface.calibrated_stage
         camera_pixel_per_um = getattr(self.camera, 'pixel_per_um', None)
         if stage.calibrated or camera_pixel_per_um:
             pen_width = 4
@@ -153,13 +115,6 @@ class ManipulatorGui(CameraGui):
             painter.end()
 
     def register_commands(self, manipulator_keys = True):
-        """
-        Register keyboard and mouse commands for controlling the manipulator,
-        stage, and cameras.
-
-        Args:
-            manipulator_keys (bool, optional): Whether to register manipulator keybindings. Defaults to True.
-        """
         super(ManipulatorGui, self).register_commands()
 
         if manipulator_keys:
@@ -187,34 +142,34 @@ class ManipulatorGui(CameraGui):
 
             for modifier, distance in zip(modifiers, distances):
                 self.register_key_action(Qt.Key_Up, modifier,
-                                         self.active_pipette.move_stage_vertical,
+                                         self.interface.move_stage_vertical,
                                          argument=-distance, default_doc=False)
                 self.register_key_action(Qt.Key_Down, modifier,
-                                         self.active_pipette.move_stage_vertical,
+                                         self.interface.move_stage_vertical,
                                          argument=distance, default_doc=False)
                 self.register_key_action(Qt.Key_Left, modifier,
-                                         self.active_pipette.move_stage_horizontal,
+                                         self.interface.move_stage_horizontal,
                                          argument=-distance, default_doc=False)
                 self.register_key_action(Qt.Key_Right, modifier,
-                                         self.active_pipette.move_stage_horizontal,
+                                         self.interface.move_stage_horizontal,
                                          argument=distance, default_doc=False)
                 self.register_key_action(Qt.Key_W, modifier,
-                                         self.active_pipette.move_pipette_y,
+                                         self.interface.move_pipette_y,
                                          argument=distance, default_doc=False)
                 self.register_key_action(Qt.Key_S, modifier,
-                                         self.active_pipette.move_pipette_y,
+                                         self.interface.move_pipette_y,
                                          argument=-distance, default_doc=False)
                 self.register_key_action(Qt.Key_A, modifier,
-                                         self.active_pipette.move_pipette_x,
+                                         self.interface.move_pipette_x,
                                          argument=distance, default_doc=False)
                 self.register_key_action(Qt.Key_D, modifier,
-                                         self.active_pipette.move_pipette_x,
+                                         self.interface.move_pipette_x,
                                          argument=-distance, default_doc=False)
                 self.register_key_action(Qt.Key_Q, modifier,
-                                         self.active_pipette.move_pipette_z,
+                                         self.interface.move_pipette_z,
                                          argument=distance, default_doc=False)
                 self.register_key_action(Qt.Key_E, modifier,
-                                         self.active_pipette.move_pipette_z,
+                                         self.interface.move_pipette_z,
                                          argument=-distance, default_doc=False)
 
         # #save image command
@@ -227,35 +182,35 @@ class ManipulatorGui(CameraGui):
 
         # Calibration commands
         self.register_key_action(Qt.Key_C, Qt.ControlModifier,
-                                 self.active_pipette.calibrate_stage)
+                                 self.interface.calibrate_stage)
         self.register_key_action(Qt.Key_C, Qt.NoModifier,
-                                 self.active_pipette.calibrate_manipulator)
+                                 self.interface.calibrate_manipulator)
         self.register_key_action(Qt.Key_F, Qt.ControlModifier,
-                                 self.active_pipette.focus_pipette)
+                                 self.interface.focus_pipette)
 
         # Move pipette by clicking
         self.register_mouse_action(Qt.LeftButton, Qt.ShiftModifier,
-                                   self.active_pipette.move_pipette)
+                                   self.interface.move_pipette)
 
         # Move stage by clicking
         self.register_mouse_action(Qt.RightButton, Qt.NoModifier,
-                                   self.active_pipette.move_stage)
+                                   self.interface.move_stage)
 
         # Microscope control
         self.register_key_action(Qt.Key_PageUp, None,
-                                 self.active_pipette.move_microscope,
+                                 self.interface.move_microscope,
                                  argument=10, default_doc=False)
         self.register_key_action(Qt.Key_PageDown, None,
-                                 self.active_pipette.move_microscope,
+                                 self.interface.move_microscope,
                                  argument=-10, default_doc=False)
         key_string = (QtGui.QKeySequence(Qt.Key_PageUp).toString() + '/' +
                       QtGui.QKeySequence(Qt.Key_PageDown).toString())
         self.help_window.register_custom_action('Microscope', key_string,
                                                 'Move microscope up/down by 10Âµm')
         self.register_key_action(Qt.Key_F, None,
-                                 self.active_pipette.set_floor)
+                                 self.interface.set_floor)
         self.register_key_action(Qt.Key_G, None,
-                                 self.active_pipette.go_to_floor)
+                                 self.interface.go_to_floor)
 
         # Show configuration pane
         self.register_key_action(Qt.Key_P, None,
@@ -268,14 +223,8 @@ class ManipulatorGui(CameraGui):
     @command(category='Manipulators',
              description='Show the tip of selected manipulator')
     def show_tip_switch(self):
-        """
-        Activate display of the pipette tip for one second.
-
-        Raises:
-            CalibrationError: If the manipulator unit is not calibrated.
-        """
         try:
-            self.tip_x, self.tip_y, _ = self.active_pipette.calibrated_unit.reference_position()
+            self.tip_x, self.tip_y, _ = self.interface.calibrated_unit.reference_position()
             self.tip_t0 = time.time()
             self.show_tip_on = True
         except CalibrationError:  # not yet calibrated
@@ -330,10 +279,6 @@ class ManipulatorGui(CameraGui):
     @command(category='Camera',
              description='Save the current image to the outputs folder')
     def save_image(self):
-        """
-        Capture and save the current image from the camera to the outputs folder.
-        Image filenames are indexed using image_save_number.
-        """
         #get the current image
         currImg = self.camera.get_16bit_image()
 
@@ -344,43 +289,15 @@ class ManipulatorGui(CameraGui):
 
 
     def display_timer(self, pixmap):
-        """
-        Draw a runtime timer on the provided pixmap, based on interface timer.
-
-        Args:
-            pixmap (QPixmap): Image to draw the timer on.
-        """
-        interface = self.active_pipette
+        interface = self.interface
         painter = QtGui.QPainter(pixmap)
         pen = QtGui.QPen(QtGui.QColor(200, 0, 0, 125))
         pen.setWidth(1)
         painter.setPen(pen)
         c_x, c_y = pixmap.width() / 20, pixmap.height() / 20
-        t = int(time.time() - interface(0).timer_t0)
+        t = int(time.time() - interface.timer_t0)
         hours = t//3600
         minutes = (t-hours*3600)//60
         seconds = t-hours*3600-minutes*60
         painter.drawText(c_x, c_y, '{}'.format(datetime.time(hours,minutes,seconds)))
         painter.end()
-    
-# def make_dynamic_command(gui_instance, method_name):
-#     """
-#     Creates a proxy function that dynamically calls the active pipette's method,
-#     but preserves the @command metadata required by the help menu generator.
-#     """
-#     def proxy_command(*args, **kwargs):
-#         # Dynamically grab the method from whichever pipette is currently active
-#         method = getattr(gui_instance.active_pipette, method_name)
-#         return method(*args, **kwargs)
-        
-#     # Copy the decorator metadata from the first pipette to satisfy the GUI
-#     sample_method = getattr(gui_instance.active_pipette, method_name)
-#     if hasattr(sample_method, 'category'):
-#         proxy_command.category = sample_method.category
-#     if hasattr(sample_method, 'description'):
-#         proxy_command.description = sample_method.description
-#     if hasattr(sample_method, 'auto_description'):
-#         proxy_command.auto_description = sample_method.auto_description
-#     if hasattr(sample_method, 'is_blocking'):
-#         proxy_command.is_blocking = sample_method.is_blocking
-#     return proxy_command

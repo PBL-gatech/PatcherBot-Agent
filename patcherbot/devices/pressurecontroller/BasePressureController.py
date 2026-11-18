@@ -117,6 +117,8 @@ class _PressureSensorConnection:
     @staticmethod
     def _parse_frame(frame):
         """Validate the entire frame before publishing any of its raw readings."""
+        if not frame.startswith(b'S') or not frame.endswith(b'E'):
+            raise ValueError('invalid pressure sensor frame')
         body = frame[1:-1].decode('ascii')
         if ':' not in body:
             fields = ['0:' + body]  # Original single-sensor firmware.
@@ -135,8 +137,8 @@ class _PressureSensorConnection:
             values[channel] = value
         return values
 
-    def cached(self, channel, max_age=MAX_SAMPLE_AGE):
-        """Read without waiting for serial I/O; raise if missing, faulted, or old."""
+    def cached_sample(self, channel, max_age=MAX_SAMPLE_AGE):
+        """Return one atomic (raw value, frame receipt time) without serial I/O."""
         with self._cache_lock:
             if self._fault is not None:
                 raise RuntimeError('pressure sensor connection faulted; reconnect/reset board') from self._fault
@@ -144,13 +146,17 @@ class _PressureSensorConnection:
                 raise TimeoutError('no fresh pressure sensor measurement available')
             if channel not in self._values:
                 raise ValueError('sensor channel {} missing from response'.format(channel))
-            return self._values[channel]
+            return self._values[channel], self._received_at
 
-    def read(self, channel):
-        """Serialize a complete R transaction, or reuse a recent shared frame."""
+    def cached(self, channel, max_age=MAX_SAMPLE_AGE):
+        """Read without waiting for serial I/O; raise if missing, faulted, or old."""
+        return self.cached_sample(channel, max_age)[0]
+
+    def read_sample(self, channel):
+        """Serialize an R transaction, preserving the receipt time on cache hits."""
         with self._transaction_lock:
             try:
-                return self.cached(channel, self.CACHE_INTERVAL)
+                return self.cached_sample(channel, self.CACHE_INTERVAL)
             except TimeoutError:
                 pass  # First sample or cache due for refresh; request all inputs.
 
@@ -165,7 +171,11 @@ class _PressureSensorConnection:
                 self._received_at = received_at
             # A missing selected channel is a configuration error, not a serial
             # fault. Other controllers can still use the valid returned inputs.
-            return self.cached(channel)
+            return self.cached_sample(channel)
+
+    def read(self, channel):
+        """Return this input from a new or recently cached complete frame."""
+        return self.read_sample(channel)[0]
 
     def _request_frame(self):
         """Wait up to the deadline, but check buffered replies before timing out.
@@ -243,23 +253,16 @@ class PressureAcquisitionThread(threading.Thread):
         """
         while self.running:
             try:
-                # Call the measure() method with no port parameter.
-                pressure = self.controller.measure()
-                # Keep fractional pressure precision; display code can format it.
-                # Instead of creating a dictionary, just store the numeric measurement.
-                self._last_data_queue.append(pressure)
+                # Keep the atomic sample API used by MultiNIDaq's Observer.
+                # Sensor cache reuse retains the original frame receipt time.
+                sample = self.controller._acquire_sample()
+                pressure, _ = sample
+                self._last_data_queue.append(sample)
                 self._last_error = None
                 if self.callback:
                     self.callback(pressure)
             except Exception as e:
-                self._last_data_queue.append(None)  # Do not retain a failed reading.
-                # A shared fault affects both controllers. Report transitions,
-                # rather than flooding the GUI log with the same error at 20 Hz.
-                message = str(e)
-                if message != self._last_error:
-                    self.controller.error("Error in PressureAcquisitionThread: " + message)
-                    self._last_error = message
-                self._last_data_queue.append(None)  # Do not retain a failed reading.
+                self._last_data_queue.append((None, None))
                 # A shared fault affects both controllers. Report transitions,
                 # rather than flooding the GUI log with the same error at 20 Hz.
                 message = str(e)
@@ -275,7 +278,7 @@ class PressureAcquisitionThread(threading.Thread):
         Returns:
             float or None: Last pressure measurement, or None if unavailable.
         """
-        return self._last_data_queue[-1] if self._last_data_queue else None
+        return self._last_data_queue[-1][0] if self._last_data_queue else None
 
     def stop(self):
         self.running = False
@@ -286,6 +289,7 @@ class PressureController(TaskController):
     Base class for pressure controllers with built-in acquisition capabilities.
     """
     _sensor_binding_lock = threading.Lock()
+    MAX_SAMPLE_AGE = _PressureSensorConnection.MAX_SAMPLE_AGE
 
     simulated = False  # True for controllers that drive no real pressure line
 
@@ -338,18 +342,31 @@ class PressureController(TaskController):
         self.sensor_pin = sensor_pin
         self.lastVal = None
 
-    def _measure_serial_pressure(self):
-        """Select and calibrate one input; errors never return an old lastVal."""
+    def _measure_serial_pressure_sample(self):
+        """Calibrate one atomic raw sample; errors never return an old lastVal."""
         try:
-            raw = self._sensor_connection.read(self.sensor_channel)
+            raw, received_at = self._sensor_connection.read_sample(self.sensor_channel)
             pressure = (raw - self.readerOffset) / self.readerScale
             if not math.isfinite(pressure):
                 raise ValueError('sensor calibration produced a nonfinite pressure')
             self.lastVal = pressure
-            return self.lastVal
+            return pressure, received_at
         except Exception:
             self.lastVal = None
             raise
+
+    def _measure_serial_pressure(self):
+        """Return this input's current measured pressure as a scalar."""
+        return self._measure_serial_pressure_sample()[0]
+
+    def _acquire_sample(self):
+        """Preserve fractional values and the actual sensor frame receipt time."""
+        if hasattr(self, '_sensor_connection'):
+            return self._measure_serial_pressure_sample()
+        pressure = float(self.measure())
+        if not math.isfinite(pressure):
+            raise ValueError('pressure measurement must be finite')
+        return pressure, time.monotonic()
 
     def measure(self, port=0):
         """
@@ -358,7 +375,7 @@ class PressureController(TaskController):
 
         Args:
             port (int, optional): Pressure port number. Defaults to 0.
-        
+
         Note: This method must be overriden in sublcass.
         """
         pass
@@ -443,25 +460,35 @@ class PressureController(TaskController):
         Returns:
             float or None: Last measurement, or None if unavailable/stale/faulted.
         """
-        if self._pressure_acq_thread:
-            if hasattr(self, '_sensor_connection'):
-                # Inspect the shared frame directly, without waiting on a serial
-                # transaction or serving a stale per-controller thread queue.
-                try:
-                    raw = self._sensor_connection.cached(self.sensor_channel)
-                    pressure = (raw - self.readerOffset) / self.readerScale
-                    return pressure if math.isfinite(pressure) else None
-                except (RuntimeError, TimeoutError, ValueError):
-                    return None
-            return self._pressure_acq_thread.get_last_data()
-        return None
+        return self.get_last_acquisition_sample()[0]
 
     def get_last_acquisition_sample(self):
-        """Return an atomic (measured pressure, acquisition time) pair."""
+        """Return (measured pressure, monotonic receipt time), or (None, None).
+
+        Hardware samples come from the shared cache, so a fault or pin remapping
+        invalidates every participating controller immediately. Reading does not
+        send a request, refresh an old timestamp, or substitute the setpoint.
+        """
         thread = self._pressure_acq_thread
-        if thread is not None and thread._last_data_queue:
-            return thread._last_data_queue[-1]
-        return None, None
+        if thread is None:
+            return None, None
+        if hasattr(self, '_sensor_connection'):
+            try:
+                raw, received_at = self._sensor_connection.cached_sample(self.sensor_channel)
+                pressure = (raw - self.readerOffset) / self.readerScale
+                if not math.isfinite(pressure):
+                    return None, None
+                return pressure, received_at
+            except (RuntimeError, TimeoutError, ValueError):
+                return None, None
+        if not thread._last_data_queue:
+            return None, None
+        pressure, measured_at = thread._last_data_queue[-1]
+        if pressure is None or measured_at is None:
+            return None, None
+        if not math.isfinite(pressure) or time.monotonic() - measured_at > self.MAX_SAMPLE_AGE:
+            return None, None
+        return pressure, measured_at
 
     def stop_acquisition(self):
         """
@@ -484,6 +511,7 @@ class FakePressureController(PressureController):
     Two instances can share one readerSerial and select sensor_channel 0 and 1.
     Measured pressure then changes only with physical sensor input, not setpoints.
     """
+    simulated = True
     def __init__(self, readerSerial=None, sensor_channel=0,
                  sensor_offset=516.72, sensor_scale=0.3923,
                  serial_cmd_timeout=1, sensor_pin=None):
@@ -526,17 +554,6 @@ class FakePressureController(PressureController):
         if hasattr(self, '_sensor_connection'):
             return self._measure_serial_pressure()
         return self.pressure
-
-    def get_last_acquisition(self):
-        """Keep the fake rig's existing integer GUI interface; None stays missing.
-
-        The current graph initializes an integer QSlider from this getter. Keep
-        that contract until the graph is updated; measure() and the shared raw
-        cache retain fractional precision. This does not convert missing data to
-        zero (the existing GUI still does that itself).
-        """
-        pressure = super().get_last_acquisition()
-        return int(pressure) if pressure is not None else None
 
     def set_pressure(self, pressure, port=0):
         """

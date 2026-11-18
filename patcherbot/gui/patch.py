@@ -8,8 +8,7 @@ import PyQt5.QtGui as QtGui
 import numpy as np
 import logging
 
-from PyQt5.QtWidgets import QFileDialog, QTabWidget, QWidget,QMessageBox
-import qtawesome as qta
+from PyQt5.QtWidgets import QFileDialog, QWidget,QMessageBox
 
 from patcherbot.controller import TaskController
 from patcherbot.utils.pipette_keys import pipette_label
@@ -17,7 +16,6 @@ from patcherbot.gui.tabs.experiment_book_tab import ExperimentBookTab
 from patcherbot.gui.tabs.atlas_widget import AtlasWindow
 from patcherbot.gui.tabs.show_cells import CellListWindow
 from patcherbot.gui.manipulator import ManipulatorGui
-from patcherbot.interface.experimentBookConfig import ExperimentBookConfig
 from patcherbot.interface.patch import AutoPatchInterface
 from patcherbot.interface.pipettes import PipetteInterface
 from patcherbot.gui.ParamConfig import ParamConfig
@@ -30,172 +28,19 @@ import json
 import pickle
 import os
 
-import qdarktheme
-
-PATCH_GUI_COLORS = {
-    "[light]": {
-        # Main application
-        "primary": "#000000",
-        "background": "#F4F6F8",
-        "foreground": "#202428",
-        "border": "#D2D7DD",
-
-        # Panels / windows
-        "background>panel": "#FFFFFF",
-
-        # Inputs / combo boxes
-        "input.background": "#FFFFFF",
-        "border>input": "#C8CED6",
-        "foreground>input.placeholder": "#858C95",
-
-        # Combo popup
-        "background>popup": "#FFFFFF",
-        "popupItem.selectionBackground": "#E6EEF9",
-
-        # Lists / tables
-        "background>list": "#FFFFFF",
-        "list.alternateBackground": "#F7F8FA",
-        "list.hoverBackground": "#EEF2F6",
-
-        "background>table": "#FFFFFF",
-        "table.alternateBackground": "#F7F8FA",
-        "tableSectionHeader.background": "#EEF1F4",
-
-        # Toolbar
-        "toolbar.background": "#ECEFF2",
-        "toolbar.hoverBackground": "#DDE2E7",
-        "toolbar.activeBackground": "#D2D8DE",
-
-        # Tabs
-        "tab.activeBackground": "#FFFFFF",
-        "tab.hoverBackground": "#E9EDF1",
-
-        # Scrollbars
-        "scrollbar.background": "#EFF1F3",
-        "scrollbarSlider.background": "#C1C7CE",
-        "scrollbarSlider.hoverBackground": "#AEB5BD",
-        "scrollbarSlider.activeBackground": "#989FA8",
-
-        # Status bar
-        "statusBar.background": "#ECEFF2",
-    },
-
-    "[dark]": {
-        # Main application
-        "primary": "#A3A3A3",
-        "background": "#0A0A0A",
-        "foreground": "#EDEDED",
-        "border": "#2A2A2A",
-
-        # Panels / secondary surfaces
-        "background>panel": "#111111",
-
-        # Inputs / combo boxes
-        "input.background": "#171717",
-        "border>input": "#303030",
-        "foreground>input.placeholder": "#777777",
-
-        # Combo popup
-        "background>popup": "#141414",
-        "popupItem.selectionBackground": "#2A2A2A",
-
-        # Lists
-        "background>list": "#111111",
-        "list.alternateBackground": "#151515",
-        "list.hoverBackground": "#202020",
-
-        # Tables
-        "background>table": "#111111",
-        "table.alternateBackground": "#151515",
-        "tableSectionHeader.background": "#1C1C1C",
-
-        # Toolbar
-        "toolbar.background": "#0D0D0D",
-        "toolbar.hoverBackground": "#1C1C1C",
-        "toolbar.activeBackground": "#282828",
-
-        # Tabs
-        "tab.activeBackground": "#202020",
-        "tab.hoverBackground": "#191919",
-
-        # Scrollbars
-        "scrollbar.background": "#0D0D0D",
-        "scrollbarSlider.background": "#333333",
-        "scrollbarSlider.hoverBackground": "#484848",
-        "scrollbarSlider.activeBackground": "#5C5C5C",
-
-        # Status bar
-        "statusBar.background": "#0D0D0D",
-    }
-}
-
-PATCH_GUI_QSS = """
-    QToolBar {
-        spacing: 6px;
-        padding: 4px;
-    }
-
-    QToolBar QLabel {
-        margin-left: 6px;
-        margin-right: 2px;
-    }
-
-    QScrollArea {
-        border: none;
-    }
-
-    QSplitter::handle:horizontal {
-        width: 3px;
-    }
-
-    QTabWidget::pane {
-        padding: 2px;
-    }
-    """
-
-class PatchSignals(QtCore.QObject):
-    """
-    A dedicated container to hold unique signals for a single pipette.
-    This prevents multiple tabs from broadcasting on the same channel.
-    """
-    command = QtCore.pyqtSignal(MethodType, object) 
-    reset = QtCore.pyqtSignal(TaskController)
-
 class PatchGui(ManipulatorGui):
-    """
-    GUI class for controlling the automated patch-clamp system. Inherits from ManipulatorGui.
 
-    Provides cell selection display, integration with pipette and patching interfaces, 
-    and configurable controls for manual and automated patching tasks.
-    """
+    patch_command_signal = QtCore.pyqtSignal(MethodType, object)
+    patch_reset_signal = QtCore.pyqtSignal(TaskController)
 
-    def __init__(self, camera, pipette_cameras, pipette_interfaces, patch_interfaces, recording_state_manager: RecordingStateManager, camera_recording_session=None, rig_recorder=None, movement_recorder=None, graph_recorder=None, with_tracking=False):
-        """
-        Initialize the patch GUI.
-
-        Args:
-            camera: Primary camera object for live imaging.
-            aux_camera: Auxiliary camera object.
-            pipette_interfaces (PipetteInterface): Interface for controlling pipette manipulations.
-            patch_interface (AutoPatchInterface): Interface for automated patching operations.
-            recording_state_manager (RecordingStateManager): Manager for recording state and sessions.
-            with_tracking (bool, optional): Whether to enable tracking features. Defaults to False.
-        """
-        super(PatchGui, self).__init__(camera, pipette_cameras, pipette_interfaces, with_tracking=with_tracking, recording_state_manager=recording_state_manager)
+    def __init__(self, camera, aux_camera, pipette_interface: PipetteInterface, patch_interface: AutoPatchInterface, recording_state_manager: RecordingStateManager, with_tracking=False):
+        super(PatchGui, self).__init__(camera, aux_camera, pipette_interface, with_tracking=with_tracking, recording_state_manager=recording_state_manager)
 
         self.setWindowTitle("Patch GUI")
-        self.resize(1200, 1000)
 
-        if not isinstance (pipette_interfaces, dict):
-            self.pipette_interfaces = {"pipette": pipette_interfaces}
-            self.patch_interfaces = {list(self.pipette_interfaces.keys())[0]: patch_interfaces}
-        else:
-            self.pipette_interfaces = pipette_interfaces
-            self.patch_interfaces = patch_interfaces
+        self.patch_interface = patch_interface
+        self.pipette_interface = pipette_interface
         self.recording_state_manager = recording_state_manager
-        self.camera_recording_sessiong = camera_recording_session
-        self.graph_recorder = graph_recorder
-
         self._cell_list_signature = None
         self.cell_list_window = CellListWindow(self)
         self.cell_list_window.closed.connect(self._cells_window_closed)
@@ -475,272 +320,21 @@ class PatchGui(ManipulatorGui):
             book._set_status(f"Details reload failed: {error}", error=True)
 
     def register_commands(self):
-        """
-        Register GUI mouse and keyboard actions to patching interface commands.
-        Overrides parent method to include patch-specific actions.
-        """
         super(PatchGui, self).register_commands()
         # self.register_mouse_action(Qt.LeftButton, Qt.ShiftModifier,
-        #                            self.active_patch_interface.patch_with_move)
+        #                            self.patch_interface.patch_with_move)
         self.register_mouse_action(Qt.LeftButton, Qt.NoModifier,
-                                   self.active_patch_interface.add_cell)
+                                   self.patch_interface.add_cell)
         self.register_mouse_action(Qt.RightButton, Qt.ShiftModifier,
-                                   self.active_patch_interface.handle_corner_right_click)
+                                   self.patch_interface.handle_corner_right_click)
         self.register_key_action(Qt.Key_B, None,
-                                 self.active_patch_interface.break_in)
+                                 self.patch_interface.break_in)
         self.register_key_action(Qt.Key_F2, None,
-                                 self.active_patch_interface.store_cleaning_position)
+                                 self.patch_interface.store_cleaning_position)
         self.register_key_action(Qt.Key_F3, None,
-                                 self.active_patch_interface.store_rinsing_position)
+                                 self.patch_interface.store_rinsing_position)
         self.register_key_action(Qt.Key_F4, None,
-                                 self.active_patch_interface.clean_pipette)
-
-    def toggle_cell_list_window(self, checked=None):
-        """
-        Toggle the visibility of the CellListWindow.
-
-        Args:
-            checked (bool, optional): If True, shows the window; if False, hides it. 
-                If None, uses the current button state.
-        """
-        if checked is None:
-            checked = self.show_cells_button.isChecked()
-        if checked:
-            self.show_cells_button.setText("Hide Cells")
-            self._refresh_cell_list_window(force=True)
-            self.cell_list_window.show()
-            self.cell_list_window.raise_()
-            self.cell_list_window.activateWindow()
-            self._cell_list_timer.start()
-        else:
-            self.cell_list_window.close()
-
-    def _cells_window_closed(self):
-        """
-        Slot called when the CellListWindow is closed. Stops the update timer and
-        resets the toggle button.
-        """
-        self._cell_list_timer.stop()
-        if self.show_cells_button.isChecked():
-            self.show_cells_button.blockSignals(True)
-            self.show_cells_button.setChecked(False)
-            self.show_cells_button.blockSignals(False)
-        self.show_cells_button.setText("Show Cells")
-
-    def _refresh_cell_list_window(self, force=False):
-        """
-        Update the CellListWindow with current cells from patch_interface.
-
-        Args:
-            force (bool, optional): If True, forces a full refresh regardless of previous signature.
-        """
-        if not self.cell_list_window.isVisible():
-            return
-        cells = list(self.active_patch_interface.cells_to_patch)
-        try:
-            stage_reference = self.active_patch_interface.current_autopatcher.calibrated_stage.reference_position()
-        except Exception:
-            stage_reference = None
-        signature = tuple(id(cell) for cell in cells)
-        full_refresh = force or (signature != self._cell_list_signature)
-        self.cell_list_window.update_cells(cells, stage_reference, full_refresh=full_refresh)
-        self._cell_list_signature = signature
-
-    def toggle_pipette_status_window(self, checked=None):
-        """
-        Toggle the visibility of the PipetteStatusWindow.
-    
-        Args:
-            checked (bool, optional): If True, shows the window; if False, hides it. 
-                If None, uses the current button state.
-        """
-        if checked is None:
-            checked = self.show_pipette_status_button.isChecked()
-        if checked:
-            self.show_pipette_status_button.setText("Close")
-            self.pipette_status_window.show()
-            self.pipette_status_window.raise_()
-            self.pipette_status_window.activateWindow()
-            self.pipette_status_timer.start()
-        else:
-            self.pipette_status_window.close()
-
-    def _pipette_status_window_closed(self):
-            """
-            Slot called when the PipetteStatusWindow is closed. Stops the update timer and
-            resets the toggle button.
-            """
-            self.pipette_status_timer.stop()
-            if self.show_pipette_status_button.isChecked():
-                self.show_pipette_status_button.blockSignals(True)
-                self.show_pipette_status_button.setChecked(False)
-                self.show_pipette_status_button.blockSignals(False)
-            self.show_pipette_status_button.setText("Pipette Status")
-
-    def toggle_dark_mode(self):
-        """
-        Toggle the dark mode for the GUI.
-        """
-        self.dark_mode = not self.dark_mode
-
-        theme = "dark" if self.dark_mode else "light"
-        icon_color = "white" if self.dark_mode else "black"
-
-        self.apply_theme(theme)
-
-        for box in self.findChildren(CollapsibleGroupBox):
-
-            if self.dark_mode:
-                if hasattr(box, "dark_style_sheet"):
-                    box.setStyleSheet(
-                        box.dark_style_sheet
-                    )
-
-            else:
-                if hasattr(box, "default_style_sheet"):
-                    box.setStyleSheet(
-                        box.default_style_sheet
-                    )
-
-        for config_gui in self.config_tabs.findChildren(ConfigGui):
-
-            if hasattr(config_gui, "save_button"):
-                config_gui.save_button.setIcon(
-                    qta.icon(
-                        "fa.download",
-                        color=icon_color,
-                    )
-                )
-
-            if hasattr(config_gui, "load_button"):
-                config_gui.load_button.setIcon(
-                    qta.icon(
-                        "fa.upload",
-                        color=icon_color,
-                    )
-                )
-
-        if self.dark_mode:
-            self.task_progress.setStyleSheet(
-                """
-                QProgressBar {
-                    background-color: #121212;
-                    border: 1px solid #444444;
-                    border-radius: 3px;
-                    text-align: center;
-                    color: white;
-                }
-
-                QProgressBar::chunk {
-                    background-color: #0078D7;
-                    border-radius: 2px;
-                }
-                """
-            )
-
-        else:
-            self.task_progress.setStyleSheet("")
-
-        self.task_abort_button.setIcon(
-            qta.icon(
-                "fa.ban",
-                color=icon_color,
-            )
-        )
-
-        self.task_success_button.setIcon(
-            qta.icon(
-                "fa.check",
-                color=icon_color,
-            )
-        )
-
-        self.help_button.setIcon(
-            qta.icon(
-                "fa.question-circle",
-                color=icon_color,
-            )
-        )
-
-        self.log_button.setIcon(
-            qta.icon(
-                "fa.file",
-                color=icon_color,
-            )
-        )
-
-        self.snap_image_button.setIcon(
-            qta.icon(
-                "fa.camera",
-                color=icon_color,
-            )
-        )
-
-        self.config_button.setIcon(
-            qta.icon(
-                "fa.cogs",
-                color=icon_color,
-            )
-        )
-
-        if (
-            hasattr(self, "shared_rig_controls")
-            and hasattr(
-                self.shared_rig_controls,
-                "record_button",
-            )
-        ):
-            self.shared_rig_controls.record_button.setIcon(
-                qta.icon(
-                    "fa.video-camera",
-                    color=icon_color,
-                )
-            )
-
-    def apply_theme(self, theme: str):
-        qdarktheme.setup_theme(
-            theme=theme,
-            corner_shape="rounded",
-            custom_colors=PATCH_GUI_COLORS,
-            additional_qss=PATCH_GUI_QSS,
-        )
-
-    def switch_active_pipette(self, id):
-        """
-        Switch the globally active pipette.
-
-        Shared rig controls are unaffected.
-        """
-        if id not in self.pipette_interfaces:
-            return
-
-        self.active_pipette = (
-            self.pipette_interfaces[id]
-        )
-
-        self.active_patch_interface = (
-            self.patch_interfaces[id]
-        )
-
-        self.key_actions.clear()
-        self.mouse_actions.clear()
-
-        self.register_commands()
-
-    def complete_task(self):
-        """Overrides parent method to target the active patch interface."""
-        if self.active_patch_interface is None:
-            return
-        self.task_success_button.setEnabled(False)
-        self.active_patch_interface.complete_task()
-
-    def abort_task(self):
-        """Overrides parent method to target the active patch interface."""
-        if self.active_patch_interface is None:
-            return
-        self.task_abort_button.setEnabled(False)
-        self.task_success_button.setEnabled(False)
-        self.active_patch_interface.abort_task()
+                                 self.patch_interface.clean_pipette)
 
     def _save_atlas_image(self):
         atlas = self.atlas_window.atlas_widget
@@ -815,24 +409,16 @@ class PatchGui(ManipulatorGui):
         self._cell_list_signature = signature
 
 class CollapsibleGroupBox(QtWidgets.QGroupBox):
-    """A QGroupBox subclass with collapsible content area and custom styling."""
     def __init__(self, title="", parent=None):
-        """
-        Initialize a collapsible group box.
-
-        Args:
-            title (str, optional): The title text of the collapsible group. Defaults to "".
-            parent (QWidget, optional): Parent widget. Defaults to None.
-        """
         super(CollapsibleGroupBox, self).__init__(parent)
         self.setTitle("")  # Set the group box title to be blank to allow custom styling
 
         # Apply styles for rounded corners, grey borders, and consistent font
-        self.default_style_sheet = ("""
+        self.setStyleSheet("""
             QGroupBox {
                 border: 1px solid lightgray;  /* Light grey border */
                 border-radius: 8px;           /* Rounded corners with 8px radius */
-                margin-top: 6px;             /* Adjust top margin for visual separation */
+                margin-top: 10px;             /* Adjust top margin for visual separation */
                 font-family: Arial, Helvetica, sans-serif;  /* Consistent font family */
                 font-size: 14px;              /* Consistent font size for the group box */
             }
@@ -849,10 +435,10 @@ class CollapsibleGroupBox(QtWidgets.QGroupBox):
                 font-size: 14px;              /* Consistent font size for content area */
             }
             QPushButton {
-                background-color: white;     /* white for buttons */
+                background-color: #ffffff;     /* White background for buttons */
                 border: 1px solid lightgray;   /* Light grey border for buttons */
                 border-radius: 6px;            /* Slightly rounded corners for buttons */
-                padding: 3px;                  /* Padding for a better button look */
+                padding: 6px;                  /* Padding for a better button look */
                 font-family: Arial, Helvetica, sans-serif;  /* Consistent font family */
                 font-size: 14px;               /* Adjusted font size for buttons */
                 outline: none;                 /* Remove default focus outline */
@@ -869,54 +455,6 @@ class CollapsibleGroupBox(QtWidgets.QGroupBox):
                 outline: none;                  /* Remove blue edge or highlight on focus */
             }
         """)
-
-        # Apply styles for dark mode
-        self.dark_style_sheet = ("""
-            QGroupBox {
-                border: 1px white;  /* White border */
-                border-radius: 8px;           /* Rounded corners with 8px radius */
-                margin-top: 6px;             /* Adjust top margin for visual separation */
-                font-family: Arial, Helvetica, sans-serif;  /* Consistent font family */
-                font-size: 14px;              /* Consistent font size for the group box */
-                color: white
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top center;
-                padding: 0 3px;
-                font-weight: bold;            /* Bold for the group box title */
-                color: white
-            }
-            QWidget {
-                background-color: black;    /* Black background for the content area */
-                border-radius: 8px;
-                font-family: Arial, Helvetica, sans-serif;  /* Consistent font family */
-                font-size: 14px;              /* Consistent font size for content area */
-                color: white
-            }
-            QPushButton {
-                background-color: black;     /* black for buttons */
-                border: 1px solid white;   /* white border for buttons */
-                border-radius: 6px;            /* Slightly rounded corners for buttons */
-                padding: 3px;                  /* Padding for a better button look */
-                font-family: Arial, Helvetica, sans-serif;  /* Consistent font family */
-                font-size: 14px;               /* Adjusted font size for buttons */
-                outline: none;                 /* Remove default focus outline */
-                color: white;
-            }
-            QPushButton:hover {
-                background-color: rgba(173, 216, 230, 0.5);  /* Light blue with 50% transparency on hover */
-                border: 1px solid #87CEEB;       /* Soft blue border on hover */
-            }
-            QPushButton:pressed {
-                background-color: #d1e7ff;     /* Light blue when pressed for a subtle effect */
-            }
-            QPushButton:focus {
-                border: 1px solid #87CEEB;      /* Consistent border color on focus (soft blue) */
-                outline: none;                  /* Remove blue edge or highlight on focus */
-            }
-        """)
-        self.setStyleSheet(self.default_style_sheet)
 
         # Create a toggle button (arrow) for expanding/collapsing
         self.toggle_button = QtWidgets.QToolButton()
@@ -946,9 +484,6 @@ class CollapsibleGroupBox(QtWidgets.QGroupBox):
         self.setLayout(self.main_layout)
 
     def on_toggle(self):
-        """
-        Slot triggered by toggle_button click to show or hide the content area.
-        """
         if self.toggle_button.isChecked():
             self.content_area.show()
             self.toggle_button.setArrowType(Qt.DownArrow)
@@ -957,12 +492,6 @@ class CollapsibleGroupBox(QtWidgets.QGroupBox):
             self.toggle_button.setArrowType(Qt.RightArrow)
 
     def setContentLayout(self, layout):
-        """
-        Set the layout for the collapsible content area.
-
-        Args:
-            layout (QtWidgets.QLayout): The layout to set in the content area.
-        """
         # Remove existing layout if any
         while self.content_layout.count():
             child = self.content_layout.takeAt(0)
@@ -970,249 +499,10 @@ class CollapsibleGroupBox(QtWidgets.QGroupBox):
                 child.widget().setParent(None)
         self.content_layout.addLayout(layout)
 
-    def update_theme(self):
-        if not self.dark_mode:
-            self.dark_mode = True
-            self.setStyleSheet(self.dark_style_sheet)
-        else:
-            self.dark_mode = False
-            self.setStyleSheet(self.dark_style_sheet)
-
-class PipetteStackTab(QtWidgets.QWidget):
-    """
-    Displays one pipette-specific widget at a time.
-
-    Each pipette widget is constructed once and stored in a
-    QStackedWidget. The selector only changes visibility.
-    """
-
-    pipette_changed = QtCore.pyqtSignal(str)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-
-        self.widgets = {}
-        self.index_by_id = {}
-
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-
-        # -------------------------
-        # Pipette selector
-        # -------------------------
-
-        selector_layout = QtWidgets.QHBoxLayout()
-
-        selector_layout.addWidget(
-            QtWidgets.QLabel("Pipette:")
-        )
-
-        self.selector = NoWheelComboBox()
-
-        selector_layout.addWidget(
-            self.selector
-        )
-
-        selector_layout.addStretch()
-
-        layout.addLayout(
-            selector_layout
-        )
-
-        # -------------------------
-        # Pipette-specific contents
-        # -------------------------
-
-        self.stack = QtWidgets.QStackedWidget()
-
-        layout.addWidget(
-            self.stack,
-            1,
-        )
-
-        self.selector.currentIndexChanged.connect(
-            self._selection_changed
-        )
-
-    def add_pipette_widget(
-        self,
-        pipette_id,
-        widget,
-    ):
-        pipette_id = str(pipette_id)
-
-        if pipette_id in self.widgets:
-            raise ValueError(
-                f"Duplicate pipette ID: {pipette_id}"
-            )
-
-        index = self.stack.addWidget(widget)
-
-        self.widgets[pipette_id] = widget
-        self.index_by_id[pipette_id] = index
-
-        self.selector.addItem(
-            pipette_id,
-            pipette_id,
-        )
-
-        if len(self.widgets) == 1:
-            self.stack.setCurrentIndex(index)
-
-    def _selection_changed(self, selector_index):
-        pipette_id = self.selector.itemData(
-            selector_index
-        )
-
-        if pipette_id is None:
-            return
-
-        pipette_id = str(pipette_id)
-
-        stack_index = self.index_by_id.get(
-            pipette_id
-        )
-
-        if stack_index is None:
-            return
-
-        self.stack.setCurrentIndex(
-            stack_index
-        )
-
-        self.pipette_changed.emit(
-            pipette_id
-        )
-
-    def set_pipette(self, pipette_id):
-        pipette_id = str(pipette_id)
-
-        index = self.selector.findData(
-            pipette_id
-        )
-
-        if index < 0:
-            return False
-
-        self.selector.setCurrentIndex(index)
-        return True
-
-    def current_pipette_id(self):
-        return self.selector.currentData()
-
-
-class PipetteStatusWindow(QtWidgets.QWidget):
-    """A collapsible widget that displays the status of all connected pipettes."""
-    closed = QtCore.pyqtSignal()
-    
-    def __init__(self, interfaces, parent=None):
-        super().__init__(parent=parent)
-        self.interfaces = interfaces
-        
-        self.setWindowFlags(Qt.Window)
-        self.setWindowTitle("Pipette Status")
-        self.resize(800, 400)
-
-        self.layout = QtWidgets.QVBoxLayout(self)
-        
-        
-        # 2. The Status Table (Hidden by default)
-        self.table = QtWidgets.QTableWidget(len(self.interfaces), 4)
-        self.table.setHorizontalHeaderLabels(["Pipette", "Status", "Action", "Last Updated"])
-        self.table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
-        
-        # Populate initial rows
-        for row, (p_id, interface) in enumerate(self.interfaces.items()):
-            self.table.setItem(row, 0, QtWidgets.QTableWidgetItem(str(p_id)))
-            self.table.setItem(row, 1, QtWidgets.QTableWidgetItem("Initializing..."))
-            raw_timestamp = time.time()
-            display_timestamp = datetime.fromtimestamp(raw_timestamp).strftime("%H:%M:%S")
-            self.table.setItem(row, 3, QtWidgets.QTableWidgetItem(display_timestamp))
-            
-            # Action buttons
-            btn_widget = QtWidgets.QWidget()
-            btn_layout = QtWidgets.QHBoxLayout(btn_widget)
-            btn_layout.setContentsMargins(0, 0, 0, 0)
-            
-            abort_btn = QtWidgets.QPushButton("Abort")
-            abort_btn.clicked.connect(interface.abort_task)
-            btn_layout.addWidget(abort_btn)
-
-            success_btn = QtWidgets.QPushButton("Complete")
-            success_btn.clicked.connect(interface.complete_task)
-            btn_layout.addWidget(success_btn)
-            self.table.setCellWidget(row, 2, btn_widget)
-
-        self.layout.addWidget(self.table)
-
-        self.row_map = {} # ADD THIS
-        for row, (p_id, interface) in enumerate(self.interfaces.items()):
-            self.row_map[p_id] = row
-        
-        # self.poll_timer = QtCore.QTimer(self)
-        # self.poll_timer.timeout.connect(self.update_status)
-        # self.poll_timer.start(500)
-        
-        # # Start open and polling
-        # self.poll_timer.start(500)
-        # self.update_status()
-
-    def closeEvent(self, event):
-            """
-            Overridden close event to emit the 'closed' signal.
-    
-            Args:
-                event (QCloseEvent): Close event.
-            """
-            self.closed.emit()
-            super().closeEvent(event)
-
-    def update_status(self):
-        """Polls the global interfaces and updates the table."""
-        for p_id, interface in self.interfaces.items():
-            if p_id not in self.row_map:
-                continue
-            row = self.row_map[p_id]
-
-            status_msg = getattr(interface, 'last_status_msg', "Awaiting command")
-            error_msg = getattr(interface, 'last_error_msg', None)
-            warning_msg = getattr(interface, 'last_warning_msg', None)
-            raw_timestamp = getattr(interface, 'latest_log_time', None)
-            
-            if error_msg:
-                display_text = f"ERROR: {error_msg}"
-            elif status_msg:
-                display_text = str(status_msg)
-            elif warning_msg:
-                display_text = f"WARNING: {warning_msg}"
-            else:
-                display_text = "Awaiting command"
-            
-            item = self.table.item(row, 1)
-            if item:
-                if error_msg:
-                    item.setForeground(QtGui.QBrush(QtCore.Qt.red))
-                elif warning_msg:
-                    item.setForeground(QtGui.QBrush(QtCore.Qt.darkYellow))
-                else:
-                    item.setData(QtCore.Qt.ForegroundRole, None)
-                item.setText(display_text)
-
-            time_item = self.table.item(row, 3)
-            if time_item and raw_timestamp:
-                display_timestamp = datetime.fromtimestamp(raw_timestamp).strftime("%H:%M:%S")
-                time_item.setText(display_timestamp)
 
 
 class ButtonTabWidget(QtWidgets.QWidget):
-    """
-    A QWidget subclass for organizing buttons, position displays, and sequential command execution 
-    in a GUI. Supports collapsible sections, dynamic button styling, and periodic updates of position labels.
-    """
     def __init__(self):
-        """
-        Initialize a button tab widget.
-        """
         super().__init__()
         self.pos_update_timers = []
         self.pos_labels = []
@@ -1221,26 +511,14 @@ class ButtonTabWidget(QtWidgets.QWidget):
         self.section_buttons = {}  # Dictionary to store buttons by section
         self.section_button_map = {}  # section -> {button_name: button}
         self.active_buttons_by_section = {}  # section -> set(button_name)
-        self.section_button_map = {}  # section -> {button_name: button}
-        self.active_buttons_by_section = {}  # section -> set(button_name)
         self.color_change_sections = []  # Sections that should change color on completion
         self.section_colors = {}  # Store custom colors for different sections
 
 
     def do_nothing(self):
-        """Dummy function for buttons that are not yet implemented."""
         pass  # a dummy function for buttons that aren't implemented yet
     
     def run_sequential_commands(self, cmds, button=None, section=None, button_name=None, repeat=1):
-        """
-        Executes a list of commands sequentially, handling both synchronous and asynchronous commands.
-
-        Args:
-            cmds (list or callable): Commands to execute sequentially. Can be nested lists.
-            button (QPushButton, optional): The button that triggered the commands.
-            section (str, optional): The section name for styling and color logic.
-            button_name (str, optional): The name of the button triggering the commands.
-        """
         # Ensure cmds is a list
         if not isinstance(cmds, list):
             cmds = [cmds]
@@ -1281,15 +559,6 @@ class ButtonTabWidget(QtWidgets.QWidget):
         self._run_next_seq_command()
 
     def _flatten_sequential_cmds(self, cmds):
-        """
-        Recursively flattens nested lists of commands into a single list.
-
-        Args:
-            cmds (list): A (possibly nested) list of commands.
-
-        Returns:
-            list: Flattened list of commands.
-        """
         flat_cmds = []
         for cmd in cmds:
             if isinstance(cmd, list):
@@ -1299,22 +568,13 @@ class ButtonTabWidget(QtWidgets.QWidget):
         return flat_cmds
 
     def _reset_section_button_colors(self, section):
-        """
-        Reset colors for all buttons in a section
-        
-        Args:
-            section (str): The section whose buttons should be reset.
-        """
+        """Reset colors for all buttons in a section"""
         if section in self.section_buttons:
             for button_info in self.section_buttons[section]:
                 button = button_info[0]
                 button.setStyleSheet("")  # This will revert to the style from CollapsibleGroupBox
 
     def _run_next_seq_command(self):
-        """
-        Executes the next command in a stored sequential command list, handling asynchronous completion
-        signals and updating button styles.
-        """
         if self._seq_index >= len(self._seq_cmds):
             # No more commands; sequence complete
             # Update button color if this section should change colors and it's not a reset button
@@ -1382,12 +642,6 @@ class ButtonTabWidget(QtWidgets.QWidget):
     
 
     def execute_command(self, cmd):
-        """
-        Executes a single command, handling asynchronous commands with task_description attribute.
-
-        Args:
-            cmd (callable): Command to execute.
-        """
         logging.info(f"Executing command: {cmd}")
         if hasattr(cmd, 'task_description'):
             self.start_task(cmd.task_description, cmd.__self__)
@@ -1425,16 +679,6 @@ class ButtonTabWidget(QtWidgets.QWidget):
         self._set_button_completion_style(button, color)
 
     def addPositionBox(self, name: str, layout, update_func, tare_func=None, axes=['x', 'y', 'z']):
-        """
-        Adds a collapsible box displaying position labels for each axis, with optional tare button.
-
-        Args:
-            name (str): Title of the box.
-            layout (QLayout): Parent layout to add the box to.
-            update_func (callable): Function to update position labels, accepts list of label indices.
-            tare_func (callable, optional): Function to tare the manipulator.
-            axes (list of str, optional): Axes to display. Defaults to ['x', 'y', 'z'].
-        """
         # Use CollapsibleGroupBox instead of QGroupBox
         box = CollapsibleGroupBox(name)
         row = QtWidgets.QHBoxLayout()
@@ -1463,16 +707,6 @@ class ButtonTabWidget(QtWidgets.QWidget):
         self.pos_update_timers.append(pos_timer)
 
     def positionAndTareBox(self, name: str, layout, update_func, tare_funcs, axes=['x', 'y', 'z']):
-        """
-        Adds a collapsible box displaying individual axis positions with separate tare buttons per axis.
-
-        Args:
-            name (str): Title of the box.
-            layout (QLayout): Parent layout to add the box to.
-            update_func (callable): Function to update position labels, accepts list of label indices.
-            tare_funcs (list of callables): Tare functions, one per axis.
-            axes (list of str, optional): Axes to display. Defaults to ['x', 'y', 'z'].
-        """
         # Use CollapsibleGroupBox instead of QGroupBox
         box = CollapsibleGroupBox(name)
         main_layout = QtWidgets.QHBoxLayout()
@@ -1527,7 +761,7 @@ class ButtonTabWidget(QtWidgets.QWidget):
                 button = QtWidgets.QPushButton(button_name)
                 button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
                 button.setMinimumWidth(50)
-                button.setMinimumHeight(30)
+                button.setMinimumHeight(50)
 
                 button_freq = 1
                 if freq is not None and i < len(freq) and j < len(freq[i]):
@@ -1538,7 +772,6 @@ class ButtonTabWidget(QtWidgets.QWidget):
                 
                 # Track this button for this section
                 section_buttons.append((button, i, j, button_name))
-                self.section_button_map.setdefault(box_name, {})[button_name] = button
                 self.section_button_map.setdefault(box_name, {})[button_name] = button
 
                 # Use a lambda function with default arguments to correctly capture the command
@@ -1571,28 +804,16 @@ class ButtonTabWidget(QtWidgets.QWidget):
         return section_buttons
 
     def get_section_button(self, section: str, name: str):
-        """
-        Retrieves a QPushButton object by section and button name.
+        return self.section_button_map.get(section, {}).get(name)
 
-        Args:
-            section (str): Section name.
-            name (str): Button name.
-
-        Returns:
-            QPushButton or None: The button object if found, else None.
-        """
-        return self.section_button_map.get(section, {}).get(name)        
 
 class FileSelector(QWidget):
-    """A widget that provides a file selection dialog and emits the selected file path."""
     fileSelected = pyqtSignal(str)  # Signal to emit the selected file path
 
     def __init__(self):
-        """Initializes the FileSelector widget."""
         super().__init__()
 
     def open_file_dialog(self):
-        """Opens a file dialog for selecting a CSV file and emits the selected file path."""
         # Open the file dialog in non-blocking mode
         options = QFileDialog.Options()
         options |= QFileDialog.ReadOnly
@@ -1618,19 +839,29 @@ class ClassicPatchButtons(ButtonTabWidget):
 
         self.recording_state_manager = recording_state_manager
 
-        self.shared_rig_controls = shared_rig_controls
-
         layout = QtWidgets.QVBoxLayout()
         layout.setAlignment(Qt.AlignTop)
 
+        self.stage_xy = [0, 0]
+        self.stage_z = 0
         self.pipette_xyz = [0, 0, 0]
         self.tare_pipette_pos = [0, 0, 0]
+
+        self.currx_stage_pos = [0, 0, 0]
+        self.curry_stage_pos = [0, 0, 0]
+        self.currz_stage_pos = [0, 0, 0]
 
         self.file_selector = FileSelector()
 
 
-        self.recorder = movement_recorder
+        self.recorder = FileLogger(self.recording_state_manager, folder_path="experiments/Data/rig_recorder_data/", recorder_filename="movement_recording")
 
+        self.positionAndTareBox(
+            'stage position (um)',
+            layout,
+            self.update_stage_pos_labels,
+            tare_funcs=[self.tare_stage_x, self.tare_stage_y, self.tare_stage_z]
+        )
         self.addPositionBox(
             'pipette position (um)',
             layout,
@@ -1682,115 +913,24 @@ class ClassicPatchButtons(ButtonTabWidget):
 
         # Add a box for movement commands 
         buttonList = [
-            ["Calibrate Pipette"],
-            [
-                "Store Cleaning Position",
-                "Clear Calibration",
-            ],
+            ['Move to Safe Position','Move to Home Position'],
+            ['Move to cell plane','Focus Stage'],
+            ['Store corners', 'Start Scan'],
+            ['Move group up', 'Move group down'],
+            ['Center Pipette','Clean pipette','Focus Pipette'],
         ]
-
         cmds = [
-            [
-                self.pipette_calibration,
-            ],
-            [
-                [
-                    self.pipette_cleaning_calibration
-                ],
-                [
-                    self.load_calibration,
-                    self.patch_interface.clear_positions,
-                ],
-            ],
-        ]
+            [self.patch_interface.move_to_safe_space, self.patch_interface.move_to_home_space],
 
-        self.addButtonList(
-            "Pipette Calibration",
-            layout,
-            buttonList,
-            cmds,
-            sequential=True,
-            change_color_on_complete=True,
-            completion_color="rgba(173, 216, 230, 0.5)",
-        )
-
-        # --------------------------------------------------
-        # Coordinated Rig Movement
-        #
-        # Selected pipette matters, but these actions may
-        # also move or depend on the shared stage.
-        # --------------------------------------------------
-
-        buttonList = [
-            [
-                "Move to Safe Position",
-                "Move to Home Position",
-            ],
-            [
-                "Store Corners",
-                "Start Scan",
-            ],
-            [
-                "Move Group Up",
-                "Move Group Down",
-            ],
-        ]
-
-        cmds = [
-            [
-                self.patch_interface.move_to_safe_space,
-                self.patch_interface.move_to_home_space,
-            ],
+            [self.pipette_interface.go_to_floor,self.pipette_interface.focus_stage],
             [
                 self.patch_interface.start_selecting_corners,
-                [[
-                    self.patch_interface.move_to_scan_start,
-                    self.shared_rig_controls.start_recording,
-                    self.patch_interface.start_scan,
-                    self.shared_rig_controls.stop_recording,
-                ]],
+                [[self.patch_interface.move_to_scan_start, self.start_recording, self.patch_interface.start_scan, self.stop_recording]],
             ],
-            [
-                self.patch_interface.move_group_up,
-                self.patch_interface.move_group_down,
-            ],
+            [self.patch_interface.move_group_up, self.patch_interface.move_group_down],
+            [self.pipette_interface.center_pipette,self.patch_interface.clean_pipette,self.pipette_interface.focus_pipette]
         ]
-
-        self.addButtonList(
-            "Coordinated Rig Movement",
-            layout,
-            buttonList,
-            cmds,
-            sequential=True,
-        )
-
-        # --------------------------------------------------
-        # Pipette-only movement
-        # --------------------------------------------------
-
-        buttonList = [
-            [
-                "Center Pipette",
-                "Clean Pipette",
-                "Focus Pipette",
-            ],
-        ]
-
-        cmds = [
-            [
-                self.pipette_interface.center_pipette,
-                self.patch_interface.clean_pipette,
-                self.pipette_interface.focus_pipette,
-            ],
-        ]
-
-        self.addButtonList(
-            "Pipette Movement",
-            layout,
-            buttonList,
-            cmds,
-            sequential=True,
-        )
+        self.addButtonList('movement', layout, buttonList, cmds, sequential=True)
 
         # Find Pipette path
         self.pipette_location = [self.pipette_interface.center_pipette,self.pipette_interface.focus_pipette,self.pipette_interface.move_pipette_random,self.patch_interface.find_pipette]
@@ -1835,6 +975,14 @@ class ClassicPatchButtons(ButtonTabWidget):
             'Escape Cell',
             'Run Protocols',
         })
+
+        # Add a box for Rig Recorder
+        self.record_button = QtWidgets.QPushButton("Start Recording")
+        self.record_button.clicked.connect(self.toggle_recording)
+        self.record_button.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.record_button.setMinimumWidth(50)
+        self.record_button.setMinimumHeight(50)
+        layout.addWidget(self.record_button)
 
         self.setLayout(layout)
 
@@ -1919,7 +1067,6 @@ class ClassicPatchButtons(ButtonTabWidget):
         self.execute_command(self.pipette_interface.detect_pipette)
 
     def test_movement(self):
-        """Opens a movement file for testing. Starts recording if not already enabled."""
         # check if recording is enabled
         if self.recording_state_manager.is_recording_enabled():
             # Opens the file selector dialog without blocking the main thread
@@ -1927,28 +1074,36 @@ class ClassicPatchButtons(ButtonTabWidget):
             self.file_selector.open_file_dialog()
         else:
             # if not recording then start recording
-            self.shared_rig_controls.start_recording()
+            self.toggle_recording()
             # Opens the file selector dialog without blocking the main thread
             self.file_selector.open_file_dialog()
         
     def load_movement_file(self, file_path):
-        """
-        Loads a movement file and sends it to the patch interface.
-
-        Args:
-            file_path (str): Path to the movement file.
-        """
         logging.info(f"Loading movement file: {file_path}")
         # # send file to the pipette interface
         self.patch_interface.send_movement_file(file_path)
 
-    def _update_cell_sorter_led_button_style(self, enabled: bool):
-        """
-        Updates the visual style of the LED toggle button.
+        
+    def toggle_recording(self):
+        if self.recording_state_manager.is_recording_enabled():
+            self.stop_recording()
+        else:
+            self.start_recording()
 
-        Args:
-            enabled (bool): Whether the LED is enabled.
-        """
+    def start_recording(self):
+        self.recording_state_manager.set_recording(True)
+        self.record_button.setText("Stop Recording")
+        self.record_button.setStyleSheet("background-color: red; color: white;border-radius: 5px; padding: 5px;")
+        logging.info("Recording started")
+
+    def stop_recording(self):
+        self.recording_state_manager.set_recording(False)
+        self.recorder.handle_recording_stopped()
+        self.record_button.setText("Start Recording")
+        self.record_button.setStyleSheet("")
+        logging.info("Recording stopped")
+
+    def _update_cell_sorter_led_button_style(self, enabled: bool):
         if self.cell_sorter_led_button is None:
             return
         if enabled:
@@ -1999,20 +1154,14 @@ class ClassicPatchButtons(ButtonTabWidget):
 
 
     def close(self):
-        """Closes the widget and releases recorder resources."""
+        self.recorder.close()
         super(ClassicPatchButtons, self).close()
 
     def closeEvent(self, event):
-        """
-        Handles the widget close event and ensures recorder cleanup.
-
-        Args:
-            event (QCloseEvent): Close event.
-        """
+        self.recorder.close()
         super(ClassicPatchButtons, self).closeEvent(event)
 
     def tare_pipette(self):
-        """Sets the current pipette position as the zero reference."""
         currPos = self.pipette_interface.calibrated_unit.unit.position()
         self.tare_pipette_pos = currPos
         self.pipette_interface.tare_pipette = np.array(self.tare_pipette_pos)
@@ -2020,12 +1169,6 @@ class ClassicPatchButtons(ButtonTabWidget):
         self.pipette_interface.write_tare()
 
     def update_pipette_pos_labels(self, indices):
-        """
-        Updates pipette position labels and logs movement data if recording.
-
-        Args:
-            indices (list[int]): Indices of label widgets to update.
-        """
         # Update the position labels
         # start_time = time.perf_counter_ns()
         # currPos = self.pipette_interface.calibrated_unit.unit.position()
@@ -2037,12 +1180,12 @@ class ClassicPatchButtons(ButtonTabWidget):
             # logging.info(f"the current time is {timestamp}")
             self.recorder.write_movement_data_batch(
                 timestamp,
-                self.shared_rig_controls.stage_xy[0],
-                self.shared_rig_controls.stage_xy[1],
-                self.shared_rig_controls.stage_z,
+                self.stage_xy[0],
+                self.stage_xy[1],
+                self.stage_z,
                 recPos[0],
                 recPos[1],
-                recPos[2],
+                recPos[2]
             )
 
         self.pipette_xyz = currPos
@@ -2052,13 +1195,32 @@ class ClassicPatchButtons(ButtonTabWidget):
             label = self.pos_labels[ind]
             label.setText(f'{label.text().split(":")[0]}: {currPos[i]:.2f}')
 
-    def update_stage_pos_labels(self, indices):
-        """
-        Updates stage position labels relative to tare values.
+    def tare_stage_x(self):
+        xPos = self.pipette_interface.calibrated_stage.position(0)
+        self.currx_stage_pos = [xPos, 0, 0]
+        # update pipette controller stage tare at x position as a numpy array
+        self.pipette_interface.tare_stage[0] = xPos
+        print("Tare stage x: ", self.currx_stage_pos)
+        self.pipette_interface.write_tare()
 
-        Args:
-            indices (list[int]): Indices of label widgets to update.
-        """
+    def tare_stage_y(self):
+        yPos = self.pipette_interface.calibrated_stage.position(1)
+        self.curry_stage_pos = [0, yPos, 0]
+        # update pipette controller stage tare at y position as a numpy array
+        self.pipette_interface.tare_stage[1] = yPos
+        print("Tare stage y: ", self.curry_stage_pos)
+        self.pipette_interface.write_tare()
+
+    def tare_stage_z(self):
+        zPos = self.pipette_interface.microscope.position()
+        self.currz_stage_pos = [0, 0, zPos]
+        # update pipette controller stage tare at z position as a numpy array
+        z_scale = self.pipette_interface.calibrated_unit.config.microscope_units_per_um
+        self.pipette_interface.tare_stage[2] = zPos / z_scale
+        print("Tare stage z: ", self.currz_stage_pos)
+        self.pipette_interface.write_tare()
+
+    def update_stage_pos_labels(self, indices):
         xyRecPos = self.pipette_interface.calibrated_stage.position()
         zRecPos = self.pipette_interface.microscope.position()
         xyPos = xyRecPos - self.currx_stage_pos[0:2] - self.curry_stage_pos[0:2]
@@ -2074,373 +1236,4 @@ class ClassicPatchButtons(ButtonTabWidget):
                 z_scale = self.pipette_interface.calibrated_unit.config.microscope_units_per_um
                 label.setText(f'{label.text().split(":")[0]}: {zPos / z_scale:.2f}')
 
-class SharedRigControls(ButtonTabWidget):
-    """
-    Controls hardware/state shared by the entire rig.
 
-    Owns:
-        - stage position display / stage tare
-        - fluorescence controls
-        - global recording state
-
-    Does not depend on the currently selected pipette.
-    """
-
-    def __init__(
-        self,
-        pipette_interfaces,
-        patch_interfaces,
-        start_task,
-        interface_signals,
-        recording_state_manager,
-        movement_recorder,
-        graph_recorder,
-    ):
-        super().__init__()
-
-        if not isinstance(pipette_interfaces, dict):
-            pipette_interfaces = {
-                "pipette": pipette_interfaces
-            }
-
-        if not isinstance(patch_interfaces, dict):
-            patch_interfaces = {
-                next(iter(pipette_interfaces)): patch_interfaces
-            }
-
-        self.pipette_interfaces = pipette_interfaces
-        self.patch_interfaces = patch_interfaces
-
-        # All PipetteInterfaces reference the same physical stage/microscope.
-        self.stage_interface = next(
-            iter(self.pipette_interfaces.values())
-        )
-
-        # All AutoPatchInterfaces reference the same fluorescence hardware.
-        self.shared_patch_interface = next(
-            iter(self.patch_interfaces.values())
-        )
-
-        self.start_task = start_task
-        self.interface_signals = interface_signals
-
-        self.recording_state_manager = (
-            recording_state_manager
-        )
-        self.movement_recorder = movement_recorder
-        self.graph_recorder = graph_recorder
-
-        self.stage_xy = [0, 0]
-        self.stage_z = 0
-
-        self.currx_stage_pos = [0, 0, 0]
-        self.curry_stage_pos = [0, 0, 0]
-        self.currz_stage_pos = [0, 0, 0]
-
-        layout = QtWidgets.QVBoxLayout()
-        layout.setAlignment(Qt.AlignTop)
-
-        title = QtWidgets.QLabel("Shared Rig Controls")
-        title.setStyleSheet(
-            "font-weight: bold; font-size: 14px;"
-        )
-        layout.addWidget(title)
-
-        # ---------------------------------
-        # Shared stage position
-        # ---------------------------------
-
-        self.positionAndTareBox(
-            "Stage Position (um)",
-            layout,
-            self.update_stage_pos_labels,
-            tare_funcs=[
-                self.tare_stage_x,
-                self.tare_stage_y,
-                self.tare_stage_z,
-            ],
-        )
-
-        # --------------------------------------------------
-        # Shared Stage Actions
-        # --------------------------------------------------
-
-        self.stage_calibration = [
-            self.stage_interface.set_floor,
-            self.stage_interface.calibrate_stage,
-            lambda: self.stage_interface.move_microscope(
-                float(
-                    self.stage_interface
-                    .calibrated_unit
-                    .config
-                    .home_position_delta_um
-                )
-            ),
-        ]
-
-        stage_buttons = [
-            ["Calibrate Stage"],
-            ["Move to Cell Plane", "Focus Stage"],
-        ]
-
-        stage_cmds = [
-            [
-                self.stage_calibration,
-            ],
-            [
-                self.stage_interface.go_to_floor,
-                self.stage_interface.focus_stage,
-            ],
-        ]
-
-        self.addButtonList(
-            "Stage Controls",
-            layout,
-            stage_buttons,
-            stage_cmds,
-            sequential=True,
-            change_color_on_complete=True,
-            completion_color="rgba(173, 216, 230, 0.5)",
-        )
-
-        # ---------------------------------
-        # Shared fluorescence
-        # ---------------------------------
-
-        button_list = [
-            ["Toggle Shutter", "Toggle Fluorescence"],
-            ["Move Cube Left", "Move Cube Right"],
-        ]
-
-        commands = [
-            [
-                self.shared_patch_interface.toggle_shutter,
-                self.shared_patch_interface.toggle_fluorescence,
-            ],
-            [
-                self.shared_patch_interface.move_cube_left,
-                self.shared_patch_interface.move_cube_right,
-            ],
-        ]
-
-        self.addButtonList(
-            "Fluorescence",
-            layout,
-            button_list,
-            commands,
-            sequential=True,
-        )
-
-        # ---------------------------------
-        # Shared recording
-        # ---------------------------------
-
-        self.record_button = QtWidgets.QPushButton(
-            "Start Recording"
-        )
-
-        self.record_button.clicked.connect(
-            self.toggle_recording
-        )
-
-        self.record_button.setMinimumHeight(30)
-
-        layout.addWidget(self.record_button)
-
-        self.setLayout(layout)
-        
-
-    # =========================================================
-    # Recording
-    # =========================================================
-
-    def toggle_recording(self):
-        if self.recording_state_manager.is_recording_enabled():
-            self.stop_recording()
-        else:
-            self.start_recording()
-
-    def start_recording(self):
-        if self.recording_state_manager.is_recording_enabled():
-            return
-
-        self.recording_state_manager.set_recording(True)
-
-        self.record_button.setText(
-            "Stop Recording"
-        )
-
-        self.record_button.setStyleSheet(
-            "background-color: red; "
-            "color: white; "
-            "border-radius: 5px; "
-            "padding: 5px;"
-        )
-
-        logging.info("Recording started")
-
-    def stop_recording(self):
-        if (
-            self.recording_state_manager
-            .is_recording_enabled()
-        ):
-            self.recording_state_manager.set_recording(
-                False
-            )
-
-            if self.graph_recorder is not None:
-                self.graph_recorder.handle_recording_stopped()
-
-            if self.movement_recorder is not None:
-                self.movement_recorder.handle_recording_stopped()
-
-        self.record_button.setText(
-            "Start Recording"
-        )
-
-        self.record_button.setStyleSheet("")
-
-        logging.info(
-            "Recording stopped"
-        )
-
-    # =========================================================
-    # Shared stage position
-    # =========================================================
-
-    def update_stage_pos_labels(self, indices):
-        xy_rec_pos = (
-            self.stage_interface.calibrated_stage.position()
-        )
-
-        z_rec_pos = (
-            self.stage_interface.microscope.position()
-        )
-
-        xy_pos = (
-            xy_rec_pos
-            - self.currx_stage_pos[0:2]
-            - self.curry_stage_pos[0:2]
-        )
-
-        z_pos = (
-            z_rec_pos
-            - self.currz_stage_pos[2]
-        )
-
-        # Raw stage coordinates used by movement logging.
-        self.stage_xy = xy_rec_pos
-        self.stage_z = z_rec_pos
-
-        for i, ind in enumerate(indices):
-            label = self.pos_labels[ind]
-            name = label.text().split(":")[0]
-
-            if i < 2:
-                label.setText(
-                    f"{name}: {xy_pos[i]:.2f}"
-                )
-            else:
-                z_scale = (
-                    self.stage_interface
-                    .calibrated_unit
-                    .config
-                    .microscope_units_per_um
-                )
-
-                label.setText(
-                    f"{name}: {z_pos / z_scale:.2f}"
-                )
-
-    def tare_stage_x(self):
-        x_pos = (
-            self.stage_interface
-            .calibrated_stage
-            .position(0)
-        )
-
-        self.currx_stage_pos = [
-            x_pos,
-            0,
-            0,
-        ]
-
-        self._set_stage_tare_for_all(
-            axis=0,
-            value=x_pos,
-        )
-
-    def tare_stage_y(self):
-        y_pos = (
-            self.stage_interface
-            .calibrated_stage
-            .position(1)
-        )
-
-        self.curry_stage_pos = [
-            0,
-            y_pos,
-            0,
-        ]
-
-        self._set_stage_tare_for_all(
-            axis=1,
-            value=y_pos,
-        )
-
-    def tare_stage_z(self):
-        z_pos = (
-            self.stage_interface
-            .microscope
-            .position()
-        )
-
-        self.currz_stage_pos = [
-            0,
-            0,
-            z_pos,
-        ]
-
-        z_scale = (
-            self.stage_interface
-            .calibrated_unit
-            .config
-            .microscope_units_per_um
-        )
-
-        self._set_stage_tare_for_all(
-            axis=2,
-            value=z_pos / z_scale,
-        )
-
-    def _set_stage_tare_for_all(
-        self,
-        axis,
-        value,
-    ):
-        """
-        Keep every PipetteInterface synchronized with the
-        shared physical stage tare.
-        """
-        for interface in self.pipette_interfaces.values():
-            interface.tare_stage[axis] = value
-            interface.write_tare()
-
-        logging.info(
-            "Shared stage axis %s tared to %s",
-            axis,
-            value,
-        )
-
-class NoWheelComboBox(QtWidgets.QComboBox):
-    """QComboBox that ignores mouse-wheel input."""
-
-    def wheelEvent(self, event):
-        event.ignore()
-
-
-class NoWheelTabBar(QtWidgets.QTabBar):
-    """QTabBar that ignores mouse-wheel input."""
-
-    def wheelEvent(self, event):
-        event.ignore()

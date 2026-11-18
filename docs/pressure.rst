@@ -124,3 +124,31 @@ For development purposes, a `.FakePressureController` is implemented.
 It behaves as a pressure controller, except it is not connected to an
 actual device.
 
+Multiple pipettes with one reader
+--------------------------------
+Keep one pressure controller entry per pipette. Set their ``sensor_channel``
+values to distinct logical inputs and give them identical ``readerSerial``
+settings. The rig loader opens that reader once, waits for ``boot_delay`` once,
+and shares the full sensor response between all selected pipettes. Output
+channels use ``channel`` and can share a separate ``controllerSerial`` port.
+
+``Norwich_multiple_rig.json`` contains two pressure outputs (1 and 2 on COM4)
+and two reader inputs (0/A0 and 1/A1 on COM13), alongside the MultiNIDaq
+MultiClamp configuration. ``Norwich_pressure_test_rig.json`` keeps the same
+pressure setup with a simulated amplifier for pressure testing; its microscope
+camera, manipulators, DAQ and pressure devices still use configured hardware. Explicit ``sensor_pin``
+settings require the configurable MultiPressureRR firmware described above.
+
+The calibration overlay supplies the shared defaults. To calibrate sensors
+independently, put ``reader_offset`` and ``reader_scale`` overrides in
+``pressure_calibrations[0]`` and ``pressure_calibrations[1]`` in the calibration
+file. Hardware-sensing fake controllers instead take ``sensor_offset`` and
+``sensor_scale`` directly in their device parameters. The default fake rig
+continues to run without serial hardware.
+
+Live pressure values and their monotonic measurement times are kept together.
+Missing, stale or failed sensor readings appear as N/A in the electrophysiology
+controls and gaps in the plot. They are not replaced with the commanded
+setpoint or a zero measurement. Normal shutdown and failed rig construction
+stop acquisition before the loader releases the shared serial connections.
+

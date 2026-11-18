@@ -2,15 +2,13 @@ import time
 import csv
 import json
 from pathlib import Path
-from enum import Enum
 import numpy as np
 from patcherbot.devices.amplifier.amplifier import Amplifier
-from patcherbot.devices.amplifier.DAQ import DAQ, FakeDAQ, NiDAQ
+from patcherbot.devices.amplifier.DAQ import DAQ
 from patcherbot.devices.manipulator.calibratedunit import CalibratedUnit, CalibratedStage
 from patcherbot.devices.manipulator.microscope import Microscope
 from patcherbot.devices.pressurecontroller import PressureController
 from patcherbot.devices.lamp import Lamp
-from patcherbot.devices.laser import Laser
 from patcherbot.devices.manipulator.helpers.AgentHelper import AgentHelper
 from patcherbot.devices.manipulator.helpers.Observer import Observer
 from patcherbot.utils.StateMachineLogger import StateMachineLogger, record_state
@@ -29,30 +27,8 @@ from .phases.gigaseal import GigasealPhase
 from .phases.break_in import BreakInPhase
 import threading
 # import locking package
-from threading import Lock
 
 
-class AutopatchError(Exception):
-    """
-    Exception raised for errors during the automatic patching process.
-    """
-    def __init__(self, message = 'Automatic patching error'):
-        """
-        Initialize the AutopatchError.
-
-        Args:
-            message (str, optional): Error message describing the failure.
-        """
-        self.message = message
-
-    def __str__(self):
-        """
-        Return the string representation of the error.
-
-        Returns:
-            str: The error message.
-        """
-        return self.message
 
 
 class AutoPatcher(TaskController):
@@ -75,14 +51,11 @@ class AutoPatcher(TaskController):
         self.protocol_config = protocol_config if protocol_config is not None else ProtocolConfig(name="Protocols")
         self.amplifier = amplifier
         self.daq = daq
-        if isinstance(self.daq, FakeDAQ):
-            self.daq.pressureController = pressure
         self.pressure = pressure
         self.calibrated_unit = calibrated_unit
         self.calibrated_stage = calibrated_stage
         self.microscope = microscope
         self.lamp = lamp
-        self.laser = laser
         self.laser = laser
         self.safe_position = None
         self.safe_stage_position = None
@@ -174,40 +147,7 @@ class AutoPatcher(TaskController):
         record = request["logger"].write_origin(record)
         request["completed"](record, frame)
 
-        self._last_status_msg = None
-        self._last_error_msg = None
-        self._last_warning_msg = None
-        self.last_log_time = 0
-        
-
-    def _microscope_z_um(self) -> float:
-        """
-        Get the current microscope Z position.
-
-        Returns:
-            float: Microscope Z position in micrometers.
-        """
-        return float(self.microscope.position())
-
-    def _microscope_z_um(self) -> float:
-        """
-        Get the current microscope Z position.
-
-        Returns:
-            float: Microscope Z position in micrometers.
-        """
-        return float(self.microscope.position())
-
     def _get_state_recorder(self) -> StateMachineLogger:
-        """
-        Retrieve or initialize the state machine logger for the current attempt.
-
-        If no recorder exists, a new one is created and the attempt counter
-        is incremented.
-
-        Returns:
-            StateMachineLogger: Recorder instance for logging state transitions.
-        """
         if self._state_recorder is None:
             self.attempt_counter += 1
             self.observer = Observer(self, attempt_id=self.attempt_counter)
@@ -955,10 +895,6 @@ class AutoPatcher(TaskController):
 
     @record_state("run_protocols")
     def run_protocols(self):
-        """
-        Execute a sequence of electrophysiological protocols based on the
-        current protocol configuration.
-        """
         # Each prepare_*/finish_* sets the cell mode its protocol needs.
         holding = self.getHolding()
         if self.protocol_config.voltage_protocol:
@@ -1051,10 +987,6 @@ class AutoPatcher(TaskController):
             finish()
 
     def run_voltage_protocol(self):
-        """
-        Execute a voltage clamp membrane test protocol, including automatic
-        capacitance compensation and data acquisition.
-        """
         self._run_split_protocol(self.prepare_voltage_protocol, self.finish_voltage_protocol)
 
     def prepare_voltage_protocol(self):
@@ -1092,7 +1024,6 @@ class AutoPatcher(TaskController):
         self.info('finished running voltage membrane test')
 
     def run_voltage_sweep_protocol(self):
-        """Execute a voltage clamp sweep protocol with optional P/4 leak subtraction."""
         self._run_split_protocol(self.prepare_voltage_sweep_protocol, self.finish_voltage_sweep_protocol)
 
     def prepare_voltage_sweep_protocol(self):
@@ -1125,10 +1056,6 @@ class AutoPatcher(TaskController):
         self.info('finished running voltage sweep protocol')
 
     def run_current_protocol(self):
-        """
-        Execute a current clamp protocol, including capacitance compensation,
-        optional neutralization, and bridge balance.
-        """
         self._run_split_protocol(self.prepare_current_protocol, self.finish_current_protocol)
 
     def prepare_current_protocol(self):
@@ -1210,7 +1137,6 @@ class AutoPatcher(TaskController):
         self.daq.setCellMode(True)
 
     def run_holding_protocol(self):
-        """Execute a holding (E/I PSC) protocol in voltage clamp mode."""
         self._run_split_protocol(self.prepare_holding_protocol, self.finish_holding_protocol)
 
     def prepare_holding_protocol(self):
@@ -1383,29 +1309,11 @@ class AutoPatcher(TaskController):
         * If **every** reading in a window is invalid, run ``_adjustTrace``
           **once per window** and retry.
         * Retries *max_windows* times (default = 3).  After that, raises.
-
-        Args:
-            read_fn (callable):
-                Function that returns a measurement value.
-            num_measurements (int):
-                Number of samples per averaging window.
-            interval (float):
-                Time interval (seconds) between measurements.
-
-        Returns:
-            float:
-                Mean of valid readings.
-
-        Raises:
-            RuntimeError:
-                If all readings are invalid after maximum retries.
         """
         max_windows = 3
         for attempt in range(max_windows):
             readings = []
             for _ in range(num_measurements):
-                if self.abort_requested:
-                    raise AutopatchError("Seal attempt aborted.")
                 val = read_fn()
                 # Guard against NaN/None without raising TypeError on None
                 if val is None or (isinstance(val, (float, np.floating)) and np.isnan(val)):
@@ -1429,7 +1337,8 @@ class AutoPatcher(TaskController):
     
     def _adjustTrace(self):
         '''
-        Run capacitance compensation if fitting is failing.
+        run capacitance compensation if fitting is failing.
+
         '''
         self.daq.setCellMode(False)
         self.amplifier.auto_fast_compensation()
@@ -1548,9 +1457,6 @@ class AutoPatcher(TaskController):
     def move_to_safe_space(self):
         '''
         Moves the pipette to the safe space.
-
-        Raises:
-            ValueError: If safe_position is not set.
         '''
         if self.safe_position is None:
             raise ValueError('Safe position has not been set')
@@ -1588,9 +1494,6 @@ class AutoPatcher(TaskController):
     def move_to_home_space(self):
         '''
         Moves the pipette and stage to the home space.
-
-        Raises:
-            ValueError: If home_position is not set.
         '''
         if self.home_position is None:
             raise ValueError('Home position has not been set')
@@ -1624,12 +1527,9 @@ class AutoPatcher(TaskController):
         finally:
             pass
 
-    def move_group_down(self,dist = 25):
+    def move_group_down(self,dist = 100):
         '''
         Moves the microsope and manipulator down by input distance in the z axis
-        
-        Args:
-            dist (float): Distance to move in micrometers. Defaults to 25 µm.
         '''
 
         self.info('MOVING GROUP DOWN')
@@ -1642,12 +1542,9 @@ class AutoPatcher(TaskController):
         finally:
             pass
     
-    def move_group_up(self,dist = 25):
+    def move_group_up(self,dist = 100):
         '''
         Moves the microscope and manipulator up by input distance in the z axis
-        
-        Args:
-            dist (float): Distance to move in micrometers. Defaults to 25 µm.
         '''
         self.info('MOVING GROUP UP')
     
@@ -1685,45 +1582,10 @@ class AutoPatcher(TaskController):
             self.calibrated_stage.wait_until_still(1)
         finally:
             pass
-
-    def move_group_in_x(self,dist = 25):
-        '''
-        Moves the pipette and stage in x axis by input distance
-
-        Args:
-            dist (float): Distance to move in micrometers. Defaults to 25 µm.
-        '''
-    
-        try:
-            self.calibrated_unit.relative_move(dist, axis=0)
-            self.calibrated_unit.wait_until_still(0)
-            self.calibrated_stage.relative_move(dist, axis=0)
-            self.calibrated_stage.wait_until_still(0)
-        finally:
-            pass
-    def move_group_in_y(self,dist = 500):
-        '''
-        Moves the pipette and stage in y axis by input distance
-        
-        Args:
-            dist (float): Distance to move in micrometers. Defaults to 500 µm.
-        '''
-    
-        try:
-            self.calibrated_unit.relative_move(dist, axis=1)
-            self.calibrated_unit.wait_until_still(1)
-            #rotate for pipette motion in around z
-            self.calibrated_stage.relative_move(dist, axis=1)
-            self.calibrated_stage.wait_until_still(1)
-        finally:
-            pass
     
     def move_pipette_up(self, dist = 5000):
         '''
         Moves the pipette up by input distance in the z axis
-        
-        Args:
-            dist (float): Distance to move in micrometers. Defaults to 5000 µm.
         '''
         try:
             self.calibrated_unit.relative_move(-dist, axis=2)
@@ -1741,11 +1603,6 @@ class AutoPatcher(TaskController):
         The file must be semicolon‑delimited with a header row::
 
             timestamp;st_x;st_y;st_z;pi_x;pi_y;pi_z
-
-        Args:
-            path (str): Path to semicolon-delimited CSV with columns:
-                        'timestamp;st_x;st_y;st_z;pi_x;pi_y;pi_z'.
-            target_frequency (int): Frequency in Hz to update positions. Defaults to 12 Hz.
         """
         # --- Step 1 — Rapid parse with csv.DictReader -------------------------
         data = {h: [] for h in (
@@ -1783,16 +1640,7 @@ class AutoPatcher(TaskController):
             self.movement_thread.join()
 
     def _downsample_data(self, data: dict, target_frequency: int = 12) -> dict:
-        """
-        Return a *new* dict containing rows sampled at ``target_frequency`` Hz.
-        
-        Args:
-            data (dict): Dictionary with keys 'timestamp', 'st_x', 'st_y', 'st_z', 'pi_x', 'pi_y', 'pi_z'.
-            target_frequency (int): Desired sampling frequency in Hz. Defaults to 12 Hz.
-
-        Returns:
-            dict: New dictionary containing downsampled data.
-        """
+        """Return a *new* dict containing rows sampled at ``target_frequency`` Hz."""
         timestamps = data['timestamp']
         t0 = timestamps[0]
         # Normalise to start at 0 seconds
@@ -1821,12 +1669,7 @@ class AutoPatcher(TaskController):
         return filtered
 
     def _movement_loop(self, data: dict):
-        """
-        Executes calibrated moves at each timestamp in *data*.
-        
-        Args:
-            data (dict): Downsampled dictionary of positions and timestamps.
-        """
+        """Executes calibrated moves at each timestamp in *data*."""
         start = time.perf_counter()
         count = len(data['timestamp'])
 
@@ -1853,9 +1696,6 @@ class AutoPatcher(TaskController):
 
     # region Illumination and laser controls
     def toggle_shutter(self):
-        """
-        Toggles the lamp shutter open or closed.
-        """
         # Toggle the Lamp shutter on or off.
         try:
             current_state = self.lamp.get_shutter_state()
@@ -1893,12 +1733,8 @@ class AutoPatcher(TaskController):
             target = fluo
 
         self.lamp.set_filter(target)
-        self.sleep(0.1)
 
     def move_cube_left(self):
-        """
-        Moves the filter cube one slot to the left.
-        """
         current = self.lamp.get_filter()
 
         if current is None:
@@ -1907,9 +1743,7 @@ class AutoPatcher(TaskController):
         self.lamp.set_filter(new_slot)
 
     def move_cube_right(self):
-        """
-        Moves the filter cube one slot to the left.
-        """
+
         current = self.lamp.get_filter()
         if current is None:
             current = 1

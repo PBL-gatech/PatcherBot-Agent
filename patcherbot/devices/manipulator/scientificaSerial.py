@@ -8,9 +8,6 @@ import re
 __all__ = ['ScientificaSerial']
 
 class SerialCommands():
-    """
-    Holds command templates for communicating with Scientifica stages.
-    """
     GET_X_POS = 'PX\r'
     GET_Y_POS = 'PY\r'
     GET_Z_POS = 'PZ\r'
@@ -39,14 +36,133 @@ class SerialCommands():
     SET_BAUD = 'BAUD {}\r'
 
     STOP = 'STOP\r'
+    SET_OBJECTIVE = 'OBJ {}\r'
+
+
+_number_re = re.compile(r'-?\d+')
+
+
+def _parse_scientifica_int(response):
+    if response is None:
+        return None
+    resp = str(response).strip()
+    if not resp or resp.startswith('E,'):
+        return None
+    match = _number_re.search(resp)
+    if match is None:
+        return None
+    return int(match.group(0))
+
+
+class EncoderCorrectionAcquisitionThread(threading.Thread):
+    """Background encoder + stage polling for ScientificaSerialEncoder."""
+
+    def __init__(self, parent, z_axis_port, polling_freq):
+        super().__init__(daemon=True, name="encoder_correction_thread")
+        self._parent = parent
+        self._z_axis_port = z_axis_port
+        self._polling_freq = polling_freq
+        self._encoder_seq = 0
+        self._encoder_lock = threading.Lock()
+        self._encoder_buffer = bytearray()
+        self._encoder_expect_value = False
+        self._stage_pos = [0, 0, 0]
+
+    def run(self):
+        self.run_loop()
+
+    def run_loop(self, freq=None):
+        if freq is None:
+            freq = self._polling_freq
+        while True:
+            start_time = time.time()
+            try:
+                self._poll_encoder_stream()
+            except Exception:
+                pass
+
+            try:
+                xyz = self._parent._sendCmd(SerialCommands.GET_X_Y_Z)
+                xyz = xyz.split('\t')
+                x_pos = int(xyz[0]) / 10.0
+                y_pos = int(xyz[1]) / 10.0
+                z_pos = int(xyz[2]) / 10.0
+                self._stage_pos = [x_pos, y_pos, z_pos]
+            except Exception:
+                print('error reading position')
+
+            encoder_z, _ = self.get_encoder_state()
+            self._parent.current_pos = [self._stage_pos[0], self._stage_pos[1], encoder_z]
+
+            sleep_time = 1 / freq - (time.time() - start_time)
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+    def get_encoder_state(self):
+        with self._encoder_lock:
+            return self._parent.encoderZ, self._encoder_seq
+
+    def get_stage_z(self):
+        return self._stage_pos[2]
+
+    def wait_for_update(self, last_seq, timeout_s):
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            _, seq = self.get_encoder_state()
+            if seq != last_seq:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def _update_encoder_from_count(self, count):
+        with self._encoder_lock:
+            self._parent.encoderZ = count * self._parent.stageUnitsPerEncoderPulse
+            self._encoder_seq += 1
+
+    def _consume_encoder_bytes(self, data):
+        if not data:
+            return
+        self._encoder_buffer.extend(data)
+        while b'\n' in self._encoder_buffer:
+            line, _, remainder = self._encoder_buffer.partition(b'\n')
+            self._encoder_buffer = remainder
+            line = line.strip()
+            if not line:
+                continue
+            if line == b'ENC':
+                self._encoder_expect_value = True
+                continue
+            if self._encoder_expect_value:
+                self._encoder_expect_value = False
+                try:
+                    count = int(line.decode('ascii', errors='ignore').strip())
+                except ValueError:
+                    continue
+                self._update_encoder_from_count(count)
+                continue
+
+            # Backward compatibility: support plain integer line streams.
+            try:
+                count = int(line.decode('ascii', errors='ignore').strip())
+            except ValueError:
+                continue
+            self._update_encoder_from_count(count)
+
+    def _poll_encoder_stream(self):
+        try:
+            waiting = self._z_axis_port.in_waiting
+        except Exception:
+            return
+        if not waiting:
+            return
+        try:
+            data = self._z_axis_port.read(waiting)
+        except Exception:
+            return
+        self._consume_encoder_bytes(data)
+
 
 class ScientificaSerialEncoder(Manipulator):
-    """
-    Represents a Scientifica stage with Z-axis encoder correction.
-
-    Handles serial communication, movement commands, and encoder-based Z
-    position correction.
-    """
     DEFAULT_STAGE_UNITS_PER_ENCODER_PULSE = 1.45
     DEFAULT_MAX_SPEED = 10000
     DEFAULT_MAX_ACCEL = 100
@@ -97,17 +213,12 @@ class ScientificaSerialEncoder(Manipulator):
         '''
         gets the baud rate of the serial port
 
-        Returns:
-            str: Current baud rate as reported by the stage.
         '''
         resp = self._sendCmd(SerialCommands.GET_BAUD)
         return (resp)
 
     def set_baud_rate(self, baud_rate : int):
         '''Sets the baud rate of the serial port.  
-        
-        Args:
-            baud_rate (int): Desired baud rate.
         '''
         self._sendCmd(SerialCommands.SET_BAUD.format(int(baud_rate)))
 
@@ -168,9 +279,6 @@ class ScientificaSerialEncoder(Manipulator):
 
 
     def __del__(self):
-        """
-        Closes serial ports on deletion.
-        """
         try:
             if hasattr(self, "comPort") and self.comPort:
                 self.comPort.close()
@@ -179,12 +287,6 @@ class ScientificaSerialEncoder(Manipulator):
 
     def _sendCmd(self, cmd):
         '''Sends a command to the stage and returns the response
-
-        Args:
-            cmd (str): Command string.
-
-        Returns:
-            str: Response from the stage.
         '''
         with self._lock:
             self.comPort.write(cmd.encode())
@@ -194,15 +296,6 @@ class ScientificaSerialEncoder(Manipulator):
         return resp.decode()
 
     def position(self, axis=None):
-        """
-        Returns current position of the stage.
-
-        Args:
-            axis (int, optional): Axis index (1=X, 2=Y, 3=Z). If None, returns [X, Y, Z].
-
-        Returns:
-            float or list: Position along requested axis, or full [X, Y, Z].
-        """
         if axis == 1:
             return self.current_pos[0]
         if axis == 2:
@@ -217,23 +310,10 @@ class ScientificaSerialEncoder(Manipulator):
         
     def update_pos_continuous(self, freq=None):
         '''constantly polls the device's position and updates the current_pos variable
-        
-        Args:
-            freq (float, optional): Polling frequency in Hz.
         '''
         self._encoder_acq.run_loop(freq=freq)
 
     def absolute_move(self, pos, axis):
-        """
-        Moves a single axis to an absolute position.
-
-        Args:
-            pos (float): Target position.
-            axis (int): Axis index (1=X, 2=Y, 3=Z).
-
-        Raises:
-            RuntimeError: If Z-axis correction fails after max retries.
-        """
         print(f'[OBJDBG] {self.__class__.__name__}.absolute_move axis={axis} pos_um={pos}')
 
         if axis == 1:
@@ -264,17 +344,6 @@ class ScientificaSerialEncoder(Manipulator):
                     print('retrying')
     
     def absolute_move_group(self, x, axes, speed=None):
-        """
-        Moves multiple axes to absolute positions simultaneously.
-
-        Args:
-            x (list[float]): Target positions corresponding to each axis in `axes`.
-            axes (list[int]): List of axes to move (1=X, 2=Y, 3=Z).
-            speed (float, optional): Desired speed for the move (currently unused).
-
-        Raises:
-            NotImplementedError: If the axis combination is not supported.
-        """
         x = list(x)
         axes = list(axes)
 
@@ -304,11 +373,6 @@ class ScientificaSerialEncoder(Manipulator):
         """
         Relative multi‑axis move using Scientifica's `rel` command.
         Mirrors absolute_move_group but sends deltas instead of targets.
-
-        Args:
-            x (list[float]): Relative distances for each axis in `axes`.
-            axes (list[int]): List of axes to move (1=X, 2=Y, 3=Z).
-            speed (float, optional): Desired speed for the move (currently unused).
         """
         x = list(x)
         axes = list(axes)
@@ -332,18 +396,7 @@ class ScientificaSerialEncoder(Manipulator):
         else:
             print(f'unimplemented move group {x} {axes}')
 
-    def absolute_move_group_velocity(self,vel,axes):
-        """
-        Sets the movement velocity for multiple axes simultaneously.
-
-        Args:
-            vel (list[float]): Velocity values for each axis in `axes`.
-            axes (list[int]): List of axes (1=X, 2=Y, 3=Z).
-
-        Raises:
-            ValueError: If a specified axis is not 1, 2, or 3.
-            Exception: If the velocity command fails to send.
-        """   
+    def absolute_move_group_velocity(self,vel,axes):   
         try: 
          self.info(f"Setting velocity to {vel} on axes {axes}")
          vel = list(vel)
@@ -363,13 +416,6 @@ class ScientificaSerialEncoder(Manipulator):
         self.absolute_move_group_velocity(vel, axes)
 
     def wait_until_still(self, axes = None, axis = None):
-        """
-        Blocks execution until the stage reports it is no longer busy.
-
-        Args:
-            axes (list or None): Ignored, for compatibility.
-            axis (int or None): Ignored, for compatibility.
-        """
         while True:
             resp = self._sendCmd(SerialCommands.GET_IS_BUSY)
             busy = resp != '0'
@@ -378,9 +424,6 @@ class ScientificaSerialEncoder(Manipulator):
                 break
 
     def stop(self):
-        """
-        Stops all motion immediately.
-        """
         self._sendCmd(SerialCommands.STOP)
 
     def get_current_objective(self):
@@ -418,9 +461,6 @@ class ScientificaSerialEncoder(Manipulator):
         print(f'[OBJDBG] {self.__class__.__name__}.switch_objective done current={self._current_objective}')
 
 class ScientificaSerialNoEncoder(Manipulator):
-    DEFAULT_MAX_SPEED = 100000
-    DEFAULT_MAX_ACCEL = 1000
-    DEFAULT_POLLING_FREQ = 100
 
     def __init__(self, comPort: serial.Serial, objective_lift_um=None):
         self.comPort : serial.Serial = comPort
@@ -482,12 +522,6 @@ class ScientificaSerialNoEncoder(Manipulator):
         return min(xy_accel, z_accel) if z_accel is not None else xy_accel
 
     def set_max_speed(self, speed):
-        '''Sets the max speed for the Scientifica Stage.  
-           It seems like the range for this is around (1000, 100000)
-        
-        Args:
-            speed (float): Maximum speed.
-        '''
         speed = int(speed)
         resp = self._sendCmd(SerialCommands.SET_MAX_SPEED.format(speed))
         if str(resp).startswith('E,'):
@@ -496,12 +530,6 @@ class ScientificaSerialNoEncoder(Manipulator):
         self._set_optional_stage_profile_value(SerialCommands.SET_MAX_SPEED_Z.format(speed))
 
     def set_max_accel(self, accel):
-        '''Sets the max acceleration for the Scientifica Stage.
-           It seems like the range for this is around (10, 10000)
-
-        Args:
-            accel (float): Maximum acceleration.
-        '''
         accel = int(accel)
         resp = self._sendCmd(SerialCommands.SET_MAX_ACCEL.format(accel))
         if str(resp).startswith('E,'):
@@ -510,19 +538,10 @@ class ScientificaSerialNoEncoder(Manipulator):
         self._set_optional_stage_profile_value(SerialCommands.SET_MAX_ACCEL_Z.format(accel))
 
     def __del__(self):
-        """
-        Destructor; closes the serial port.
-        """
         self.comPort.close()
 
     def _sendCmd(self, cmd):
         '''Sends a command to the stage and returns the response
-
-        Args:
-            cmd (str): Command string to send.
-
-        Returns:
-            str: Response from the stage.
         '''
         with self._lock:
             # start  = time.perf_counter_ns()
@@ -536,15 +555,6 @@ class ScientificaSerialNoEncoder(Manipulator):
         return resp.decode()
 
     def position(self, axis=None):
-        """
-        Returns the current position of the stage.
-
-        Args:
-            axis (int, optional): Axis to query (1=X, 2=Y, 3=Z). If None, returns all axes.
-
-        Returns:
-            float or list[float]: Position of the specified axis, or [X, Y, Z] if axis=None.
-        """
         if axis == 1:
             return self.current_pos[0]
         if axis == 2:
@@ -554,14 +564,9 @@ class ScientificaSerialNoEncoder(Manipulator):
         if axis == None:
             return self.current_pos
         
-    def update_pos_continuous(self, freq=None):
+    def update_pos_continuous(self, freq=100):
         '''constantly polls the device's position and updates the current_pos variable
-        
-        Args:
-            freq (float, optional): Polling frequency in Hz. Defaults to `_polling_freq`.
         '''
-        if freq is None:
-            freq = self._polling_freq
         while True:
             startTime = time.time()
             xyz = self._sendCmd(SerialCommands.GET_X_Y_Z)
@@ -582,14 +587,6 @@ class ScientificaSerialNoEncoder(Manipulator):
     def absolute_move(self, pos, axis, speed=None):
         print(f'[OBJDBG] {self.__class__.__name__}.absolute_move axis={axis} pos_um={pos}')
         '''Moves the device to an absolute position in um.
-        
-        Args:
-            pos (float): Target position in um.
-            axis (int): Axis number (1=X, 2=Y, 3=Z).
-            speed (float, optional): Movement speed (unused).
-
-        Raises:
-            Exception: If move fails.
         '''
         # print(f"absolute move {pos} {axis}")
         try: 
@@ -607,11 +604,10 @@ class ScientificaSerialNoEncoder(Manipulator):
     def absolute_move_group(self, x, axes, speed=None):
         '''
         Moves the device group of axes to position x.
-
-        Args:
-            x (list[float]): Target positions in um.
-            axes (list[int]): Axes to move (1=X, 2=Y, 3=Z).
-            speed (float, optional): Movement speed (unused).
+        Parameters
+        ----------
+        axes : list of axis numbers
+        x : target position in um (vector or list).
         '''
         # self.abort_if_requested()
         x = list(x)
@@ -639,12 +635,9 @@ class ScientificaSerialNoEncoder(Manipulator):
     def absolute_move_group_velocity(self, vel):
         '''
         Moves the device in um/s.
-        
-        Args:
-            vel (list[float]): Velocities [x, y, z] in um/s.
-
-        Raises:
-            ValueError: If vel is not length 3.
+        Parameters
+        ----------
+        vel : list of velocities for each axis
         '''
         # self.abort_if_requested()   
         try: 
@@ -666,11 +659,6 @@ class ScientificaSerialNoEncoder(Manipulator):
         """
         Relative multi‑axis move using the 2‑ or 3‑axis `rel` commands.
         Mirrors absolute_move_group but sends deltas instead of targets.
-
-        Args:
-            x (list[float]): Relative movements for each axis in `axes`.
-            axes (list[int]): Axes to move (1=X, 2=Y, 3=Z).
-            speed (float, optional): Movement speed (unused).
         """
         x = list(x)
         axes = list(axes)
@@ -693,13 +681,6 @@ class ScientificaSerialNoEncoder(Manipulator):
             print(f'unimplemented move group {x} {axes}')
 
     def wait_until_still(self, axes = None, axis = None):
-        """
-        Blocks until the stage reports it is no longer moving.
-
-        Args:
-            axes (list[int], optional): Axes to wait for (unused).
-            axis (int, optional): Single axis to wait for (unused).
-        """
         while True:
             resp = self._sendCmd(SerialCommands.GET_IS_BUSY)
             busy = resp != '0'
@@ -708,9 +689,6 @@ class ScientificaSerialNoEncoder(Manipulator):
                 break
 
     def stop(self):
-        """
-        Stops any ongoing movement immediately.
-        """
         self._sendCmd(SerialCommands.STOP)
 
     def get_current_objective(self):

@@ -185,12 +185,6 @@ class PipetteFocuser:
           - Scale pixel values to [0, 1].
           - Normalize with mean and std.
           - Rearrange dimensions from HWC to CHW and add a batch dimension.
-        
-        Args:
-            img (np.ndarray): Input image in BGR format.
-
-        Returns:
-            np.ndarray: Preprocessed image of shape (1, 3, imgSize, imgSize).
         """
         working_img = img
         if working_img.ndim == 2:
@@ -208,13 +202,7 @@ class PipetteFocuser:
 
     def get_pipette_focus_value(self, img):
         """
-        Runs the ONNX model on a preprocessed image and returns the defocus value in microns.
-        
-        Args:
-            img (np.ndarray): Input image in BGR format.
-
-        Returns:
-            float: Predicted defocus value in microns.
+        Run the loaded model on a preprocessed image and return the defocus value in microns.
         """
         input_tensor = self.preprocess(img)
         start_time = time.time()

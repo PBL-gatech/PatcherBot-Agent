@@ -14,8 +14,7 @@
         }
       }
     },
-    "pipette_controller": [
-        {
+    "pipette_controller": {
       "class": "patcherbot.devices.manipulator.scientificaSerial.ScientificaSerialNoEncoder",
       "params": {
         "serial": {
@@ -24,25 +23,12 @@
         }
       }
     },
-      {
-      "class": "patcherbot.devices.manipulator.scientificaSerial.ScientificaSerialNoEncoder",
-      "params": {
-        "serial": {
-          "port": "COM4",
-          "baudrate": 9600
-        },
-        "max_speed": 100000,
-        "max_accel": 1000,
-        "polling_freq": 100
-        }
-    }
-    ],
     "camera": {
       "class": "patcherbot.devices.camera.pcocamera.PcoCamera",
       "params": {}
     },
     "pipette_camera": {
-      "class": "patcherbot.devices.camera.camera.FakeCamera",
+      "class": "patcherbot.devices.camera.PipetteCamera.PipetteCamera",
       "params": {}
     },
     "cell_sorter_controller": {
@@ -53,39 +39,15 @@
       "class": "patcherbot.devices.cellsorter.CellSorter.FakeCellSorterManip",
       "params": {}
     },
-    "pressure": {
-      "class": "patcherbot.devices.pressurecontroller.MoscowPressureController.MoscowPressureController",
-      "params": {
-        "channel": 4,
-        "controllerSerial": {
-          "port": "COM5",
-          "baudrate": 9600,
-          "timeout": 0
-        },
-        "readerSerial": {
-          "port": "COM9",
-          "baudrate": 9600,
-          "timeout": 0
-        },
-        "validProducts": [
-          "USB Serial"
-        ],
-        "validVIDs": [
-          6790,
-          1027
-        ],
-        "serialCmdTimeout": 1.0
-      }
-    },
     "daq": {
       "class": "patcherbot.devices.amplifier.DAQ.NiDAQ",
       "params": {
-        "cmdChannel": "ao0",
-        "cmdDev": "cDaq1Mod4",
-        "readChannel": "ai0",
         "readDev": "cDAQ1Mod1",
-        "respChannel": "ai3",
-        "respDev": "cDaq1Mod1"
+        "readChannel": "ai0",
+        "cmdDev": "cDaq1Mod4",
+        "cmdChannel": "ao0",
+        "respDev": "cDaq1Mod1",
+        "respChannel": "ai3"
       }
     },
     "amplifier": {

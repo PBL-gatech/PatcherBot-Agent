@@ -54,6 +54,15 @@ def _pipette_shades(position, fractions):
     return [to_hex(cmap(float(fraction))) for fraction in fractions]
 
 
+def _finite_pressure(value):
+    """Keep unavailable or invalid pressure readings out of plots and readouts."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) else None
+
+
 class _PipetteTraces:
     """One pipette's data source, logger and plotted items in a protocol window."""
 
@@ -183,12 +192,7 @@ class ProtocolGraph(QWidget):
         return item
 
     def update_plot(self):
-        """
-        Abstract method to update the graph with new data.
-
-        Raises:
-            NotImplementedError: Must be implemented in subclasses.
-        """
+        """This method should be overridden by subclasses."""
         raise NotImplementedError("Subclasses must implement update_plot()")
 
 
@@ -771,11 +775,9 @@ class PipetteEphysPanel(QWidget):
 
     def refresh(self):
         """Fetch this pipette's latest pressure and DAQ packet, plot and record them."""
-        pressure = self.graph_interface.get_last_pressure()
-        # No measurement yet (e.g. right after start-up): show 0 mbar.
-        pressure = int(pressure) if pressure is not None else 0
+        pressure = _finite_pressure(self.graph_interface.get_last_pressure())
         self.last_pressure = pressure
-        self.pressureData.append(pressure)
+        self.pressureData.append(np.nan if pressure is None else pressure)
         pressureX = [i * self.update_dt_ms / 1000 for i in range(len(self.pressureData))]
         self.pressurePlot.clear()
         self.pressurePlot.plot(pressureX, list(self.pressureData))
@@ -820,10 +822,6 @@ class PipetteEphysPanel(QWidget):
 
 
 class EPhysGraph(QWidget):
-    """
-    GUI for electrophysiology experiments with live plotting, pressure control, laser control,
-    and data logging.
-    """
     pressureLowerBound = -450
     pressureUpperBound = 730
     laserPowerLowerBound = 0
@@ -913,8 +911,9 @@ class EPhysGraph(QWidget):
         self.pressureCommandBox = QLineEdit()
         self.pressureCommandBox.setMaxLength(5)
         self.pressureCommandBox.setFixedWidth(100)
-        initial_pressure = self.graph_interface.get_last_pressure() or 0
-        self.pressureCommandBox.setPlaceholderText(f"{initial_pressure} mbar")
+        initial_pressure = _finite_pressure(self.graph_interface.get_last_pressure())
+        initial_text = "N/A" if initial_pressure is None else f"{initial_pressure:.2f} mbar"
+        self.pressureCommandBox.setPlaceholderText(initial_text)
         self.pressureCommandBox.setValidator(QtGui.QIntValidator(self.pressureLowerBound, self.pressureUpperBound))
         self.pressureCommandBox.returnPressed.connect(self.pressureCommandBoxReturnPressed)
         bottomBarLayout.addWidget(self.pressureCommandBox)
@@ -923,7 +922,7 @@ class EPhysGraph(QWidget):
         self.pressureCommandSlider = QSlider(QtCore.Qt.Horizontal)
         self.pressureCommandSlider.setMinimum(self.pressureLowerBound)
         self.pressureCommandSlider.setMaximum(self.pressureUpperBound)
-        self.pressureCommandSlider.setValue(initial_pressure)
+        self.pressureCommandSlider.setValue(0 if initial_pressure is None else int(initial_pressure))
         self.pressureCommandSlider.setTickInterval(100)
         self.pressureCommandSlider.setTickPosition(QSlider.TicksBelow)
         self.pressureCommandSlider.sliderReleased.connect(self.pressureCommandSliderChanged)
@@ -1026,6 +1025,9 @@ class EPhysGraph(QWidget):
         self.updateTimer.timeout.connect(self.update_plot)
         self.updateTimer.start(self.updateDt)
 
+        self.noiseGraph = NoiseGraph(self.graph_interface)
+        self.noiseGraph.noise_state_changed.connect(self.updateNoiseButton)
+
         self.show()
         self.raise_()
 
@@ -1071,15 +1073,18 @@ class EPhysGraph(QWidget):
         """Show the controlled pipette's latest pressure and DAQ readouts in the bar."""
         panel = self.selected_panel
         pressure = panel.last_pressure
+        pressure_set = _finite_pressure(self.graph_interface.get_pressure())
+        setpoint_text = "Set to: N/A" if pressure_set is None else f"Set to: {int(pressure_set)} mbar"
+        self.pressureCommandBox.setPlaceholderText(setpoint_text)
+        simulated = " (simulated)" if self.graph_interface.pressure_is_simulated() else ""
         if pressure is not None:
-            pressure_set = int(self.graph_interface.get_pressure())
             # Update the slider only if the user is not interacting with it.
             if not self.pressureCommandSlider.isSliderDown():
-                self.pressureCommandSlider.setValue(pressure)
-            self.pressureCommandBox.setPlaceholderText(f"Set to: {pressure_set} mbar")
-            simulated = " (simulated)" if self.graph_interface.pressure_is_simulated() else ""
+                self.pressureCommandSlider.setValue(int(pressure))
             self.pressureLabel.setText(f"Pressure{simulated}: {pressure:.2f} mbar")
-            self.updatePressureATM()
+        else:
+            self.pressureLabel.setText(f"Pressure{simulated}: N/A")
+        self.updatePressureATM()
 
         daq_data = panel.last_packet
         if daq_data is None:
@@ -1111,6 +1116,7 @@ class EPhysGraph(QWidget):
         """
         When a pressure value is entered in the text box, update the setpoint.
         it triggers the slider to change which updates the pressure.
+
         """
         try:
             text = self.pressureCommandBox.text().replace("Set to:", "").replace("mbar", "").strip()
@@ -1126,9 +1132,6 @@ class EPhysGraph(QWidget):
             logging.error(f"Error in pressureCommandBoxReturnPressed: {e}")
 
     def incrementPressure(self):
-        """
-        Increase the pressure slider by 5 units without exceeding the upper bound.
-        """
         current_value = self.pressureCommandSlider.value()
         new_value = current_value + 5
         if new_value <= self.pressureUpperBound:
@@ -1136,9 +1139,6 @@ class EPhysGraph(QWidget):
             self.pressureCommandSlider.sliderReleased.emit()
 
     def decrementPressure(self):
-        """
-        Decrease the pressure slider by 5 units without going below the lower bound.
-        """
         current_value = self.pressureCommandSlider.value()
         new_value = current_value - 5
         if new_value >= self.pressureLowerBound:
@@ -1186,9 +1186,6 @@ class EPhysGraph(QWidget):
         self.graph_interface.setCellMode(not mode)
 
     def updateModeType(self):
-        """
-        Update the mode toggle button to reflect the current cell/bath mode.
-        """
         if self.graph_interface.getCellMode():
             self.modelType.setStyleSheet("background-color: green; color: white; border-radius: 5px; padding: 5px;")
             self.modelType.setText("Cell Mode")
@@ -1206,9 +1203,6 @@ class EPhysGraph(QWidget):
         QtCore.QTimer.singleShot(250, self.reset_zap_button)
 
     def reset_zap_button(self):
-        """
-        Reset the zap button appearance after zap execution.
-        """
         self.zapButton.setStyleSheet("")
 
     def handle_zap_duration_change(self):
@@ -1321,68 +1315,3 @@ class EPhysGraph(QWidget):
     def handle_laser_toggle(self):
         self.graph_interface.toggle_laser_output()
         self.update_laser_controls()
-
-    def _record_latest_graph_sample(self):
-        """
-        Record the newest DAQ acquisition exactly once.
-
-        The GUI timer may process the same acquisition multiple times,
-        so GraphRecorder deduplicates using acquisition_id.
-        """
-
-        if not (
-            self.recording_state_manager
-            .is_recording_enabled()
-        ):
-            return
-
-        daq = getattr(
-            self.graph_interface,
-            "daq",
-            None,
-        )
-
-        if daq is None:
-            return
-
-        packet = daq.get_last_acquisition()
-
-        if not packet:
-            return
-
-        acquisition_id = packet.get(
-            "acquisition_id"
-        )
-
-        timestamp = packet.get(
-            "timestamp"
-        )
-
-        if timestamp is None:
-            timestamp = time.time()
-
-        pressure = (
-            self.graph_interface
-            .get_last_pressure()
-        )
-
-        self.graph_recorder.record_sample(
-            pipette_id=self.pipette_id,
-
-            timestamp=timestamp,
-            acquisition_id=acquisition_id,
-
-            pressure=pressure,
-
-            resistance=packet.get(
-                "totalResistance"
-            ),
-
-            current=packet.get(
-                "respData"
-            ),
-
-            voltage=packet.get(
-                "readData"
-            ),
-        )

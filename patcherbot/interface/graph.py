@@ -9,7 +9,6 @@ from patcherbot.interface import TaskInterface, command, blocking_command
 from patcherbot.devices.pressurecontroller.BasePressureController import PressureController
 from patcherbot.devices.amplifier.amplifier import Amplifier
 from patcherbot.devices.amplifier.DAQ import DAQ
-from patcherbot.devices.laser import Laser
 from PyQt5 import QtCore
 import time
 
@@ -17,21 +16,14 @@ import time
 __all__ = ['GraphInterface']
 
 class GraphInterface(TaskInterface):
-    """
-    Interface for interacting with acquisition hardware including DAQ,
-    amplifier, pressure controller, and optional laser system.
-    """
-    def __init__(self, amplifier: Amplifier, daq: DAQ, pressure: PressureController, recording_state_manager, laser: Laser | None = None):
-        """
-        Initialize the GraphInterface with hardware components.
-
-        Args:
-            amplifier (Amplifier): Amplifier device for electrical stimulation.
-            daq (DAQ): Data acquisition device.
-            pressure (PressureController): Pressure controller device.
-            recording_state_manager (object): Manages recording state.
-            laser (Laser, optional): Laser device for optogenetic control.
-        """
+    def __init__(
+        self,
+        amplifier: Amplifier,
+        daq: DAQ,
+        pressure: PressureController,
+        recording_state_manager,
+        laser=None,
+    ):
         super().__init__()
         self.amplifier = amplifier
         self.daq = daq
@@ -44,23 +36,11 @@ class GraphInterface(TaskInterface):
     @command(category='Pressure', 
               description='obtain current pressure value')
     def get_last_pressure(self):
-        """
-        Retrieve the most recent pressure measurement.
-
-        Returns:
-            object: Latest pressure acquisition value.
-        """
         return self.pressure.get_last_acquisition()
     @command(category='Pressure',
               description='change pressure setpoint',
               default_arg=0)
     def set_pressure(self, pressure):
-        """
-        Set the pressure controller setpoint.
-
-        Args:
-            pressure (float): Desired pressure value.
-        """
         self.execute(self.pressure.set_pressure, argument=pressure)
 
     def pressure_is_simulated(self):
@@ -70,37 +50,16 @@ class GraphInterface(TaskInterface):
     @command(category='Pressure',
               description='get pressure setpoint')
     def get_pressure(self):
-        """
-        Retrieve the current pressure setpoint.
-
-        Returns:
-            float: Current pressure value.
-        """
         return self.pressure.get_pressure()
     @command(category='Pressure',
                 description='switch pressure on or off',
                 default_arg=False) 
     def set_ATM(self, atm):
-        """
-        Enable or disable atmospheric pressure control.
-
-        Args:
-            atm (bool): True to enable, False to disable.
-        """
         self.execute(self.pressure.set_ATM,argument=atm)
     @command(category='Pressure',
                     description='obtain current pressure state') 
     def get_ATM(self):
-        """
-        Retrieve the current atmospheric pressure control state.
-
-        Args:
-            None
-
-        Returns:
-            bool: Current ATM state.
-        """
-        return self.pressure.get_ATM()
+            return self.pressure.get_ATM()
         
     @command(category='DAQ',
                 description='get last Data from DAQ')
@@ -114,19 +73,6 @@ class GraphInterface(TaskInterface):
     def get_noise_metrics(self, timeData=None, respData=None,
                           window_start=0.004, window_end=0.010,
                           avg_p2p_window=0.001):
-        """
-        Compute noise metrics from DAQ response data.
-
-        Args:
-            timeData (array-like, optional): Time series data.
-            respData (array-like, optional): Response signal data.
-            window_start (float, optional): Start time for analysis window.
-            window_end (float, optional): End time for analysis window.
-            avg_p2p_window (float, optional): Window size for peak-to-peak averaging.
-
-        Returns:
-            object: Computed noise metrics.
-        """
         if not hasattr(self.daq, "compute_noise_metrics"):
             return None
         return self.daq.compute_noise_metrics(
@@ -140,47 +86,23 @@ class GraphInterface(TaskInterface):
     @command(category='DAQ',
                 description='get last optogenetic protocol data')
     def get_last_optogenetic_data(self):
-        """
-        Retrieve the last recorded optogenetic protocol data.
-
-        Returns:
-            object: Optogenetic data or None if unavailable.
-        """
         return getattr(self.daq, "optogenetic_protocol_data", None)
         
     @command(category='DAQ',
                 description='obtain acquision mode')
     def getCellMode(self):
-        """
-        Get the current acquisition mode of the DAQ.
-
-        Returns:
-            object: Current cell/acquisition mode.
-        """
         return self.daq.getCellMode()
     
     @command(category='DAQ',
                 description=' set the acquisition mode',
                 default_arg=False)
     def setCellMode(self, cellMode):
-        """
-        Set the acquisition mode of the DAQ.
-
-        Args:
-            cellMode (object): Desired acquisition mode.
-        """
         self.execute(self.daq.setCellMode, argument=cellMode)
 
     @command(category = 'Amplifier',
                       description='set the Zap duration',
                       default_arg=0.5)
     def set_zap_duration(self, duration):
-        """
-        Set the duration of the amplifier zap pulse.
-
-        Args:
-            duration (float): Zap duration in seconds.
-        """
         self.execute(self.amplifier.set_zap_duration, argument=duration)
 
     @command(category = 'Amplifier',
@@ -188,7 +110,6 @@ class GraphInterface(TaskInterface):
                       success_message ='Zap done')
 
     def zap(self):
-        """Trigger a zap pulse using the amplifier."""
         self.execute(self.amplifier.zap)
 
     @command(category='Laser',

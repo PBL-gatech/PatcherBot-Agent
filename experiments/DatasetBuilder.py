@@ -11,9 +11,6 @@ import hashlib
 
 ATL_TO_UTC_TIME_DELTA = 4 #March 9 - Nov 1: 4 hours, otherwise 5 hours
 class DatasetBuilder():
-    """
-    Class for building and processing datasets from rig-recorder demonstrations.
-    """
     def __init__(self,
              dataset_name,
              calfile = None,
@@ -32,26 +29,9 @@ class DatasetBuilder():
              filter_same_per_demo: bool = False
              ):
         """
-        Initializes a DatasetBuilder for preprocessing and constructing experiment datasets.
+        Parameters
+        ----------
 
-        Configures dataset metadata, data splitting, stage/pipette alignment, image filtering,
-        and optional preprocessing parameters.
-
-        Args:
-            dataset_name (str): Name of the dataset.
-            calfile (optional, file): Calibration file for experimental measurements.
-            val_ratio (float): Fraction of the dataset to use as validation.
-            omit_stage_movement (bool): Whether to skip stage movement data.
-            random_seed (int): Seed for reproducible dataset generation.
-            rotate_valid (bool): Whether to rotate validation images.
-            stage_y_axis_flip (bool): Flip the Y-axis of stage coordinates.
-            pipette_rotation_deg (float): Angle to rotate pipette coordinates.
-            load_next_obs (bool): Pre-load the next observation for efficiency.
-            frequency_mod (int): Sampling frequency modifier.
-            enable_random_filter (bool): Enable random image filtering.
-            image_filter_prob (float): Probability of applying the random filter.
-            filter_train_only (bool): Apply filtering only to training images.
-            filter_same_per_demo (bool): Apply the same filter to all images in a demo.
         """
         self.dataset_name = dataset_name
         self.calfile = calfile
@@ -115,15 +95,10 @@ class DatasetBuilder():
         2.  Rotate raw pipette XY by `self.pipette_rotation_deg`.  
         3.  Add the transformed stage coordinates to the rotated pipette
             coordinates.
-            
-        Args:
-            stage_positions (np.ndarray): Array of shape (N, 3) with the stage X, Y, Z
-                coordinates.
-            pipette_positions (np.ndarray): Array of shape (N, 3) with raw pipette
-                X, Y, Z coordinates.    
-        Returns:
-            np.ndarray: Array of shape (N, 3) which pipette coordinates expressed
-                in stage frame.
+
+        Returns
+        -------
+        np.ndarray      shape (N, 3)
         """
         stage_adj = stage_positions.copy()
         if self.stage_y_axis_flip:
@@ -148,16 +123,8 @@ class DatasetBuilder():
         2. multiply matrix transform to stage coordinates.
         3. add offset to stage coordinates.
         
-        Args:
-            stage_positions (np.ndarray): Array of shape (N, 3) with the stage X, Y, Z
-                coordinates.
-            pipette_positions (np.ndarray): Array of shape (N, 3) with raw pipette
-                X, Y, Z coordinates.    
-        Returns:
-            Tuple[np.ndarray, np.ndarray]: Array of shape (N, 3) which pipette 
-                coordinates expressed in camera frame.
-        
         """
+
         #load file and extract matrix
 
         M,r0 = self._load_calfile()
@@ -189,10 +156,6 @@ class DatasetBuilder():
         """
         apply M matrix tranformation to the X and Y coordinates of the pipette and stage
 
-        Args:
-            stage_positions (np.ndarray): Array of stage coordinates (e.g., X, Y).
-            pipette_positions (np.ndarray): Array of pipette coordinates (e.g., X, Y).
-            M (np.ndarray): Calibration transformation matrix.
         """
         stage_pixels = np.dot()
 
@@ -227,13 +190,6 @@ class DatasetBuilder():
         """
         Rotate x and y coordinates in a positions array by angle_degrees.
         Assumes positions is an array of shape (n, 3) where column 0 is x and column 1 is y.
-
-        Args:
-            positions (np.ndarray): Array of shape (N, 3), columns 0 and 1 are X and Y coordinates.
-            angle_degrees (float): Rotation angle in degrees.
-
-        Returns:
-            np.ndarray: Array of shape (N, 3) with rotated X and Y coordinates; Z remains unchanged.
         """
         rad = np.deg2rad(angle_degrees)
         cos_val = np.cos(rad)
@@ -248,15 +204,6 @@ class DatasetBuilder():
         Rotates the (x, y) components of each action vector by the specified angle.
         Assumes actions is an (N, D) array where columns 0 is x, 1 is y, 2 is z (z unchanged).
         Any extra dimensions are passed through unchanged.
-
-        Args:
-            actions (np.ndarray): Array of shape (N, D) where columns 0 and 1 are X, Y of stage,
-                column 2 is Z, columns 3 and 4 (optional) are X, Y of pipette.
-            angle_degrees (float): Rotation angle in degrees.
-
-        Returns:
-            np.ndarray: Array of same shape as `actions` with rotated XY components for stage
-                and pipette. Z and any extra dimensions are unchanged.
         """
         rad = np.deg2rad(angle_degrees)
         cos_val = np.cos(rad)
@@ -280,15 +227,6 @@ class DatasetBuilder():
         """
         Vectorised run-length detection of ≥ self.inaction consecutive zero-rows.
         Much faster than the original while-loop; behaviour is unchanged.
-        
-        Args:
-            actions (np.ndarray): Array of shape (N, D) containing action vectors.
-            *arrays (np.ndarray): Optional additional arrays of length N to filter alongside
-                actions.
-
-        Returns:
-            Tuple[np.ndarray, ...]: Tuple containing the filtered actions and corresponding
-                filtered arrays.
         """
         if self.inaction == 0:
             return (actions,) + tuple(arrays)
@@ -315,16 +253,6 @@ class DatasetBuilder():
 
         The final index is optionally forced in so terminal flags (e.g., dones)
         are preserved even if the length isn't divisible by the stride.
-        
-        Args:
-            *arrays (np.ndarray): Arrays of equals length along axis 0 to decimate.
-            keep_last (bool, optional): If True, ensure the last index is included.
-                Defaults to True.
-        
-        Returns:
-            Tuple[Tuple[np.ndarray, ...], np.ndarray | None]:
-                - Decimated arrays in the same order as inputs (None inputs preserved).
-                - The indices used for decimation (or None if no decimation applied).
         """
         step = int(getattr(self, "frequency_mod", 1) or 1)
         if step <= 1:
@@ -393,21 +321,6 @@ class DatasetBuilder():
         return out
 
     def convert_graph_recording_csv_to_new_format(self, demo_file_path):
-        """
-        Converts a raw graph recording CSV to a semicolon-delimited format.
-
-        The source file is parsed using a colon delimiter, numeric fields are
-        trimmed of trailing precision or formatting characters. The resulting
-        rows are rewritten using the standardized column structure:
-
-            timestamp;pressure;resistance;current;voltage
-
-        The converted data overwrites the original file.
-
-        Args:
-            demo_file_path (str): Name of folder containing the graph recording file
-                inside the rig recorder data directory.
-        """
         graph_recording_file = open(f'experiments/Data/rig_recorder_data/{demo_file_path}/graph_recording.csv')
         graph_values = pd.read_csv(graph_recording_file, delimiter=':') #.to_numpy()
 
@@ -439,20 +352,6 @@ class DatasetBuilder():
         print(graph_values_new)
 
     def convert_movement_recording_csv_to_new_format(self, demo_file_path):
-        """
-        Converts a legacy movement recording CSV to a semicolon-delimited format.
-
-        The source file is parsed using a colon delimter, numeric fields are trimmed of trailing precision
-        characters. The resulting rows are rewritten using the standardized column structure:
-
-            timestamp;st_x;st_y;st_z;pi_x;pi_y;pi_z
-
-        The converted data overwrites the original file.
-
-        Args:
-            demo_file_path (str): Name of folder containing the movement recording file inside the rid recorder
-            data directory
-        """
         movement_recording_file = open(f'experiments/Data/rig_recorder_data/{demo_file_path}/movement_recording.csv')
         movement_values = pd.read_csv(movement_recording_file, delimiter=':') #.to_numpy()
 
@@ -645,22 +544,11 @@ class DatasetBuilder():
 
     def truncate_graph_values(self, graph_values, first_timestamp, last_timestamp):
         """
-        Truncate a 2D array of graph values to a specified timestamp range.
-
         Optimised by replacing the row-by-row scan with two np.searchsorted calls
         (binary search) on the monotonic timestamp column.  Output is identical.
 
         Alternative considered: np.argmin(abs(timestamps-ts)) for each boundary
         (still O(N)); rejected in favour of searchsorted.
-
-        Args:
-            graph_values (np.ndarray): Array with timestamps in column 0.
-            first_timestamp (float): Lower bound timestamp (inclusive).
-            last_timestamp (float): Upper bound timestamp (inclusive).
-
-        Returns:
-            np.ndarray: Subarray of `graph_values` containing only rows within the
-                timestamp range.
         """
         ts = graph_values[:, 0]
 
@@ -682,19 +570,9 @@ class DatasetBuilder():
 
     def associate_attempt_movement_and_graph_values(self, attempt_graph_values, movement_values):
         """
-        Align graph timestamps with movement data using nearest-neighbor search.
-
         Uses np.searchsorted to find, for each graph timestamp, the closest movement
         timestamp in O(T log M) total.  Eliminates the nested Python loops while
         returning identical alignments.
-
-        Args:
-            attempt_graph_values (np.ndarray): Graph data with timestamps in column 0.
-            movement_values (np.ndarray): Movement data with timestamps in column 0.
-
-        Returns:
-            np.ndarray: Rows from `movement_values` corresponding to the closest timestamps
-                for each graph value.
         """
         g_ts = attempt_graph_values[:, 0]
         m_ts = movement_values[:, 0]
@@ -779,13 +657,6 @@ class DatasetBuilder():
         """
         Parses JSON once per row via list-comprehension, pads in NumPy
         (no per-element .append loops).  Output exactly matches the original.
-
-        Args:
-            attempt_graph_values (np.ndarray): Graph array where column 3 contains JSON-encoded
-                current lists.
-
-        Returns:
-            np.ndarray: 2D array of floats, padded to the maximum list length.
         """
         lists = [json.loads(s) for s in attempt_graph_values[:, 3]]
         max_len = max(len(lst) for lst in lists)
@@ -795,13 +666,6 @@ class DatasetBuilder():
     def get_attempt_voltage_values(self, attempt_graph_values):
         """
         Same optimisation as for current values: fast JSON parse & vectorised pad.
-
-        Args:
-            attempt_graph_values (np.ndarray): Graph array where column 3 contains JSON-encoded
-                current lists.
-
-        Returns:
-            np.ndarray: 2D array of floats, padded to the maximum list length.
         """
         lists = [json.loads(s) for s in attempt_graph_values[:, 4]]
         max_len = max(len(lst) for lst in lists)
@@ -855,38 +719,10 @@ class DatasetBuilder():
     
 
     def _stable_int_seed(self, *parts) -> int:
-        """
-        Return a deterministic integer seed derived from the provided parts.
-
-        The inputs are concatenated, hashed with SHA-256, and the first 4 bytes of the 
-        digest are converted to a 32-bit integer. Identical inputs produce the same seed.
-
-        Args:
-            *parts: Any values used to generate the seed. Each value is converted to a string
-            and included in the hash.
-
-        Returns:
-            int: a deterministic 32-bit integer derived from the SHA-256 hash of the provided
-            inputs.
-        """
         data = ("||".join(map(str, parts))).encode("utf-8")
         return int.from_bytes(hashlib.sha256(data).digest()[:4], "big")
 
     def _begin_demo_filter_context(self, split_label: str, demo_seed: int) -> None:
-        """
-        Initializes the image filtering configuration for a demo.
-
-        Determines whether random image filtering should be applied for the current demo based
-        on configuration flags. If filtering is enabled and configured to be consistent across a demo, 
-        an Albumentations ReplayCompose pipeline is created to apply a randomly selected filter 
-        (e.g., Gaussian blur, color shift, or sharpening).
-
-        Randomness is seeded using 'demo_seed' to ensure deterministic behavior across runs.
-
-        Args:
-            split_label (str): Dataset split label.
-            demo_seed (int): Seed used to make filter selection replicable.
-        """
         if not self.enable_random_filter:
             self._filter_active_for_demo = False
             self._albu_replay_comp = None
@@ -914,34 +750,11 @@ class DatasetBuilder():
             self._albu_replay_state = None
 
     def _end_demo_filter_context(self) -> None:
-        """
-        Disables image filtering for the current demo and reset the related state.
-
-        This clears the augmentation pipeline and replay state so that subsequent
-        demos can start with a clean configuration.
-        """
         self._filter_active_for_demo = False
         self._albu_replay_comp = None
         self._albu_replay_state = None
 
     def _apply_albu_filter_to_pil(self, pil_image: Image.Image) -> Image.Image:
-        """
-        Applies the Albumentations filter pipeline to a PIL image if filtering is active.
-
-        Depending of the current demo configuration, this function either:
-        - applies a replayable augmentation pipeline (_albu_replay_comp) to ensure consistent
-          transformations across all images in the demo, or
-        - applies a single-use augmentation (_albu_filter) to the image.
-
-        If filtering is inactive or no filter is configured, the original image is returned
-        unchanged.
-
-        Args:
-            pil_image (Image.Image): Input image to augment
-
-        Returns:
-            Image.Image: The filtered image, or the original if no filtering is applied
-        """
         if not self._filter_active_for_demo:
             return pil_image
         if self._albu_filter is None and self._albu_replay_comp is None:
@@ -959,23 +772,6 @@ class DatasetBuilder():
         return Image.fromarray(np_img)
 
     def get_attempt_camera_frames(self, rig_recorder_data_folder, attempt_graph_values, rotation_angle=None):
-        """
-        Retrieve and process camera frames corresponding to a single attempt.
-
-        For each timestamp in 'attempt_graph_values', finds the camera from with the closest
-        timestamp, applies optional Albumentations filtering, rotation, center cropping, and 
-        resizes to 85x85 pixels.
-
-        Args:
-            rig_recorder_data_folder (str): Folder name containing rig recorder data
-            attempt_graph_values (List[Tuple[float, ...]]): Time series of graph values; the
-                first element of each tuple is used as the target timestamp.
-            rotation_angle (float, optional): Angle to rotate each image, in degrees. Defaults
-                to none.
-
-        Returns:
-            np.ndarray: Array of processed framed with shape (num_frames, 85, 85, 3).
-        """
         camera_files = os.listdir(f'experiments/Data/rig_recorder_data/{rig_recorder_data_folder}/camera_frames')
         camera_files.sort()
         frames_list = []
@@ -1045,31 +841,6 @@ class DatasetBuilder():
         return pil_image.crop((left, top, right, bottom))
 
     def get_attempt_observations(self, attempt_graph_values, attempt_movement_values, rig_recorder_data_folder, include_camera=True, rotation_angle=None):
-        """
-        Collect all relevant observations for a single experiment attempt.
-
-        This includes pressure, resistance, current, voltage, stage positions, pipette
-        positions, and optionally aligned camera frames. Positions can optionally be 
-        rotated to match a specified reference frame.
-
-        Args:
-            attempt_graph_values (List[Tuple[float, ...]]): Time-aligned graph values.
-            attempt_movement_values (List[Tuple[float, ...]]): Stage/pipette movement data.
-            rig_recorder_data_folder (str): Folder containing camera frame images.
-            include_camera (bool, optional): Whether to include camera frames. Defaults to True.
-            rotation_angle (float, optional): Angle (degrees) to rotate positions and camera frames.
-                Defaults to none.
-        
-        Returns:
-            Tuple:
-                pressure_values (np.ndarray)
-                resistance_values (np.ndarray)
-                current_values (np.ndarray)
-                voltage_values (np.ndarray)
-                stage_positions (np.ndarray)
-                pipette positions (np.ndarray)
-                camera_frames (np.ndarray, optional)
-        """
         # Pressure
         pressure_values = self.get_attempt_pressure_values(attempt_graph_values)
         # Resistance
@@ -1169,8 +940,6 @@ class DatasetBuilder():
                             log_values,
                             include_high_level_actions: bool = False):
         """
-        Compute low-level and optional high-level actions for an attempt.
-
         Low-level actions  (Δstage + Δpipette)  
         • Stage-Y may be flipped.  
         • Pipette-XY is first rotated by `self.pipette_rotation_deg`
@@ -1178,18 +947,6 @@ class DatasetBuilder():
         • Pipette-Z **never** receives any stage-Z contribution.
 
         Optionally appends one extra column with a hashed high-level command.
-
-        Args:
-            attempt_movement_values (np.ndarray): Array of stage + pipette positions (N, 7) with timestamp
-                in column 0.
-            attempt_graph_values (np.ndarray): Array of graph values with timestamps in column 0.
-            log_values (pd.DataFrame): Log DataFrame containing messages and timestamps.
-            include_high_level_actions (bool, optional): Whether to append a hashed high-level command column.
-                Defaults to False.
-        
-        Returns:
-            np.ndarray: Action array of shape (N, 6) for low level actions, or
-                (N, 7) if high-level column is included.
         """
         # ───────────────────── raw frame deltas ────────────────────────
         movement_actions_list = list(
@@ -1383,10 +1140,6 @@ class DatasetBuilder():
         Parse one rig-recorder folder, extract each successful hunt-cell attempt,
         and store them as demos with a train / valid split.  Rotation augmentation
         is optional for validation demos, controlled by `self.rotate_valid`.
-
-        Args:
-            rig_recorder_data_folder (Path): Path to the folder containing rig-recorder CSV/log data.
-            record_to_file (bool, optional): Whether to write demos to disk. Defaults to False.
         """
         print(f"Adding demos from rig_recorder_data_folder: {rig_recorder_data_folder}")
 

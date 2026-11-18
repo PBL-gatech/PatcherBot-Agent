@@ -2,9 +2,7 @@
 from __future__ import absolute_import
 
 import collections
-
-from patcherbot.interface.experimentBookConfig import ExperimentBookConfig
-from patcherbot.utils.FileLogger import FileLogger
+import ast
 # Support older versions of Python
 try:
     from collections.abc import Sequence
@@ -21,7 +19,7 @@ from types import MethodType
 
 import param
 from PyQt5 import QtCore, QtWidgets, QtGui
-from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (QDialog, QPushButton, QDialogButtonBox, QHBoxLayout, QVBoxLayout,
                              QLabel, QLineEdit, QStyle, QFileDialog, QSpinBox)
 import qtawesome as qta
@@ -34,14 +32,7 @@ from .livefeed import LiveFeedQt
 
 
 class Logger(QtCore.QAbstractTableModel, logging.Handler):
-    """
-    A Qt table model that also acts as a logging handler.
-
-    Stores log messages in a table format suitable for display in a QTableView.
-    Can save messages to a file and color-code by log level.
-    """
     def __init__(self):
-        """Initialize the Logger model and logging handler."""
         super(Logger, self).__init__()
         # We do not actually use the formatter, but the asctime attribute is
         # available if the formatter requires it
@@ -49,12 +40,6 @@ class Logger(QtCore.QAbstractTableModel, logging.Handler):
         self.messages = []
 
     def emit(self, record):
-        """
-        Process a log record and insert it into the table model.
-
-        Args:
-            record (logging.LogRecord): Log record to process.
-        """
         self.format(record)
         entry = (record.levelno,
                  datetime.datetime.strptime(record.asctime, '%Y-%m-%d %H:%M:%S,%f'),
@@ -68,57 +53,18 @@ class Logger(QtCore.QAbstractTableModel, logging.Handler):
         self.endInsertRows()
 
     def rowCount(self, parent=None):
-        """
-        Return the number of rows in the table model.
-
-        Args:
-            parent: Qt parent index (ignored).
-
-        Returns:
-            int: Number of log messages.
-        """
         return len(self.messages)
 
     def columnCount(self, parent=None):
-        """
-        Return the number of rows in the table model.
-
-        Args:
-            parent: Qt parent index (ignored).
-
-        Returns:
-            int: Number of log messages.
-        """
         return 4
 
     def headerData(self, section, orientation, role):
-        """
-        Return header text for a column.
-
-        Args:
-            section (int): Column index.
-            orientation (Qt.Orientation): Horizontal or vertical.
-            role (Qt.ItemDataRole): Role requesting the data.
-
-        Returns:
-            str or None: Header label if role is DisplayRole, otherwise None.
-        """
         if role != Qt.DisplayRole:
             return
         if orientation == Qt.Horizontal:
             return ['', 'time', 'origin', 'message'][section]
 
     def data(self, index, role):
-        """
-        Return data for a given table index and role.
-
-        Args:
-            index (QModelIndex): Table index.
-            role (Qt.ItemDataRole): Data role.
-
-        Returns:
-            object: Display value or color depending on role.
-        """
         if not index.isValid():
             return None
         if index.row() >= len(self.messages) or index.row() < 0:
@@ -158,15 +104,6 @@ class Logger(QtCore.QAbstractTableModel, logging.Handler):
                 return QtGui.QColor('darkred')
 
     def save_to_file(self, filename):
-        """
-        Save all logged messages to a text file.
-
-        Args:
-            filename (str): Path to save file.
-
-        Raises:
-            OSError, IOError: If file cannot be written.
-        """
         with open(filename, 'w') as f:
             for entry in self.messages:
                 level, asctime, name, message, exc_info, thread = entry
@@ -185,12 +122,6 @@ class Logger(QtCore.QAbstractTableModel, logging.Handler):
 
 
 class LogViewerWindow(QtWidgets.QMainWindow):
-    """
-    A main window displaying logs using a Logger model.
-
-    Provides filtering by log level, saving logs to file, and scrolls
-    automatically when new messages are added.
-    """
     close_signal = QtCore.pyqtSignal()
     levels = collections.OrderedDict([('DEBUG',logging.DEBUG),
                                       ('INFO', logging.INFO),
@@ -198,12 +129,6 @@ class LogViewerWindow(QtWidgets.QMainWindow):
                                       ('ERROR', logging.ERROR)])
 
     def __init__(self, parent):
-        """
-        Initialize the LogViewerWindow.
-       
-        Args:
-            parent: Parent Qt widget.
-        """
         super(LogViewerWindow, self).__init__(parent=parent)
         self.setWindowTitle('Log')
         self.setAttribute(Qt.WA_ShowWithoutActivating)
@@ -236,24 +161,10 @@ class LogViewerWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central_widget)
 
     def closeEvent(self, event):
-        """
-        Handle the window close event.
-
-        Emits the `close_signal`.
-
-        Args:
-            event (QCloseEvent): Close event.
-        """
         self.close_signal.emit()
         super(LogViewerWindow, self).closeEvent(event)
 
     def set_level(self, level_idx):
-        """
-        Filter log messages by log level.
-
-        Args:
-            level_idx (int): Index of selected level in levels combobox.
-        """
         levelno = list(self.levels.values())[level_idx]
         if self.current_levelno == levelno:
             return
@@ -265,7 +176,6 @@ class LogViewerWindow(QtWidgets.QMainWindow):
         self.current_levelno = levelno
 
     def save_log(self):
-        """Open a file dialog to save the log contents to a file."""
         filename, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save Log File',
                                                             filter='Text files(*.txt)',
                                                             options=QtWidgets.QFileDialog.DontUseNativeDialog)
@@ -279,22 +189,10 @@ class LogViewerWindow(QtWidgets.QMainWindow):
 
 
 class KeyboardHelpWindow(QtWidgets.QMainWindow):
-    """
-    A help window for displaying keyboard and mouse actions.
-
-    Supports registering key actions, mouse actions, and custom actions,
-    organized by categories.
-    """
 
     close_signal = QtCore.pyqtSignal()
 
     def __init__(self, parent):
-        """
-        Initialize the KeyboardHelpWindow.
-
-        Args:
-            parent: Parent Qt widget.
-        """
         super(KeyboardHelpWindow, self).__init__(parent=parent)
         self.setWindowTitle('Keyboard/mouse commands')
         self.setAttribute(Qt.WA_ShowWithoutActivating)
@@ -306,60 +204,27 @@ class KeyboardHelpWindow(QtWidgets.QMainWindow):
         self.custom_catalog = collections.OrderedDict()
 
     def keyPressEvent(self, event):
-        """
-        Forward key press events to the parent window.
-
-        Args:
-            event (QKeyEvent): Key press event.
-        """
         # Forward key presses to the parent window
         return self.parent().keyPressEvent(event)
 
     def register_key_action(self, key, modifier, category, description):
-        """
-        Register a key action for the help window.
-
-        Args:
-            key (int): Qt key code.
-            modifier (Qt.KeyboardModifier): Optional modifier.
-            category (str): Category of the action.
-            description (str): Description of the action.
-        """
         if category not in self.key_catalog:
             self.key_catalog[category] = []
         self.key_catalog[category].append((key, modifier, description))
         self.update_text()
 
     def register_mouse_action(self, click_type, modifier, category, description):
-        """
-        Register a mouse action for the help window.
-
-        Args:
-            click_type (Qt.MouseButton): Type of mouse click.
-            modifier (Qt.KeyboardModifier): Optional modifier.
-            category (str): Action category.
-            description (str): Description of the action.
-        """
         if category not in self.mouse_catalog:
             self.mouse_catalog[category] = []
         self.mouse_catalog[category].append((click_type, modifier, description))
         self.update_text()
 
     def register_custom_action(self, category, action, description):
-        """
-        Register a custom (non-key/mouse) action.
-
-        Args:
-            category (str): Action category.
-            action (str): Action name.
-            description (str): Description of the action.
-        """
         if category not in self.custom_catalog:
             self.custom_catalog[category] = []
         self.custom_catalog[category].append((action, description))
 
     def update_text(self):
-        """Update the displayed HTML table of all registered actions."""
         lines = []
         # Keys
         for category, key_info in self.key_catalog.items():
@@ -401,16 +266,6 @@ class KeyboardHelpWindow(QtWidgets.QMainWindow):
         self.label.setText(text)
 
     def _format_action(self, action, description):
-        """
-        Format a single action/description pair as HTML table rows.
-
-        Args:
-            action (str): Action key or mouse description.
-            description (str): Action description.
-
-        Returns:
-            list: List of HTML strings representing the table row.
-        """
         lines = ['<tr>',
                  '<td style="font-family: monospace; font-weight: bold; align: center; padding-right: 1ex">{}</td>'
                  '<td>{}</td>'.format(action, description),
@@ -418,39 +273,16 @@ class KeyboardHelpWindow(QtWidgets.QMainWindow):
         return lines
 
     def closeEvent(self, event):
-        """
-        Handle the window close event.
-
-        Emits the `close_signal`.
-
-        Args:
-            event (QCloseEvent): Close event.
-        """
         self.close_signal.emit()
         super(KeyboardHelpWindow, self).closeEvent(event)
 
 
 class LogNotifyHandler(logging.Handler):
-    """
-    A logging handler that emits messages through a Qt signal.
-    """
     def __init__(self, signal):
-        """
-        Initialize the LogNotifyHandler.
-
-        Args:
-            signal: Qt signal used to emit log messages.
-        """
         super(LogNotifyHandler, self).__init__()
         self.signal = signal
 
     def emit(self, record):
-        """
-        Emit a log message through the provided Qt signal.
-
-        Args:
-            record (logging.LogRecord): Log record.
-        """
         self.format(record)
         if record.exc_info is None:
             message = record.message
@@ -461,20 +293,7 @@ class LogNotifyHandler(logging.Handler):
 
 
 class RecordingDialog(QDialog):
-    """
-    Dialog for configuring video recording settings.
-    """
     def __init__(self, base_directory, frame_rate, pixels, settings, parent=None):
-        """
-        Initialize the RecordingDialog.
-
-        Args:
-            base_directory (str): Base directory for saving recordings.
-            frame_rate (float): Camera frame rate.
-            pixels (int): Number of pixels per frame.
-            settings (dict): Existing recording settings.
-            parent: Parent Qt widget.
-        """
         super(RecordingDialog, self).__init__(parent=parent)
 
         self.frame_rate = frame_rate
@@ -542,16 +361,9 @@ class RecordingDialog(QDialog):
         self.setLayout(self.layout)
     
     def prefix_edited(self):
-        """Update the prefix preview label when the prefix is changed."""
         self.prefix_preview.setText('<i>{}_00000.tiff</i>'.format(self.prefix_edit.text()))
 
     def skip_edited(self, value):
-        """
-        Update frame rate label based on skip frames value.
-        
-        Args:
-            value (int): Number of frames to skip.
-        """
         if self.frame_rate > 0:
             rate = '~{:.1f}'.format(self.frame_rate / (value + 1))
         else:
@@ -559,28 +371,15 @@ class RecordingDialog(QDialog):
         self.frame_rate_label.setText('<i>{} frames per second</i>'.format(rate))
 
     def memory_edited(self, value):
-        """
-        Update the estimated number of frames in memory queue.
-
-        Args:
-            value (int): Memory size in MB.
-        """
         self.file_queue_frames.setText('<i>space for ~{} frames in queue'.format(int(value*1e6/self.pixels)))
 
     def directory_clicked(self):
-        """Open a folder selection dialog and update the directory edit."""
         folder = self.select_folder()
         if folder is not None:
             print(folder, folder)
             self.directory_edit.setText(folder)
 
     def select_folder(self):
-        """
-        Open a QFileDialog to select a folder.
-
-        Returns:
-            str or None: Selected folder path, or None if cancelled.
-        """
         dialog = QFileDialog(self)
         dialog.setFileMode(QFileDialog.Directory)
         dialog.setOption(QFileDialog.ShowDirsOnly)
@@ -589,9 +388,6 @@ class RecordingDialog(QDialog):
         if dialog.exec_():
             return dialog.selectedFiles()[0]
 
-class CameraSignals(QtCore.QObject):
-    command = QtCore.pyqtSignal(MethodType, object)
-    reset = QtCore.pyqtSignal(TaskController)
 
 class CameraGui(QtWidgets.QMainWindow):
     '''
@@ -617,62 +413,20 @@ class CameraGui(QtWidgets.QMainWindow):
     log_signal = QtCore.pyqtSignal('QString')
     camera_signal = QtCore.pyqtSignal(MethodType, object)
     camera_reset_signal = QtCore.pyqtSignal(TaskController)
+    aux_camera_signal = QtCore.pyqtSignal(MethodType, object)
+    aux_camera_reset_signal = QtCore.pyqtSignal(TaskController)
     snapshot_captured = QtCore.pyqtSignal(object)
 
 
-    def __init__(self, camera, pipette_cameras=None, recording_state_manager=None,
-                 camera_recording_session=None,
+    def __init__(self, camera, aux_camera=None, recording_state_manager=None,
                  image_edit=None, display_edit=None,
                  with_tracking=False, base_directory='.'):
-        """
-        Initialize the CameraGui.
-
-        Args:
-            camera: Primary camera object.
-            aux_camera: Optional auxiliary camera.
-            recording_state_manager: Manager controlling recording state.
-            image_edit (callable or list, optional): Image processing functions.
-            display_edit (callable or list, optional): Display overlay functions.
-            with_tracking (bool): Enable object tracking interface.
-            base_directory (str): Base directory for recordings.
-
-        Raises:
-            ValueError: If recording_state_manager is not provided.
-        """
         super().__init__()
         self.main_camera = camera
-
-        # Normalize pipette cameras to a keyed collection.
-        if pipette_cameras is None:
-            self.pipette_cameras = {}
-
-        elif isinstance(pipette_cameras, dict):
-            self.pipette_cameras = dict(pipette_cameras)
-
-        else:
-            # Single-pipette backwards compatibility.
-            self.pipette_cameras = {
-                "pipette_camera_0": pipette_cameras
-            }
-
-        self.active_pipette_camera_id = (
-            next(iter(self.pipette_cameras))
-            if self.pipette_cameras
-            else None
-        )
-
+        self.aux_camera = aux_camera
         self.recording_state_manager = recording_state_manager
-        self.camera_recording_session = camera_recording_session
         if self.recording_state_manager is None:
             raise ValueError("RecordingStateManager must be provided")
-        self.snap_image_recorder = FileLogger(
-                    self.recording_state_manager,
-                    folder_path="experiments/Data/snap_image_data/",
-                    isVideo=True,
-                    filetype="csv",
-                    recorder_filename="snap_images",
-                    frame_batch_size=2,
-                )
         self.base_directory = base_directory
         self.with_tracking = with_tracking
         self.show_overlay = True
@@ -680,54 +434,22 @@ class CameraGui(QtWidgets.QMainWindow):
 
         self.main_interface = None
         if self.main_camera is not None:
-            self.main_interface = CameraInterface(
-                self.main_camera,
-                self.snap_image_recorder,
-                source_id="main_camera",
-                with_tracking=with_tracking,
-                status_category="Main Camera",
-            )
-        self.pipette_camera_interfaces = {}
+            self.main_interface = CameraInterface(self.main_camera,
+                                                  with_tracking=with_tracking,
+                                                  status_category='Main Camera')
+        self.aux_interface = None
+        if self.aux_camera is not None:
+            self.aux_interface = CameraInterface(self.aux_camera,
+                                                 with_tracking=False,
+                                                 status_category='Aux Camera')
 
-        for camera_id, pipette_camera in self.pipette_cameras.items():
-            self.pipette_camera_interfaces[camera_id] = CameraInterface(
-                pipette_camera,
-                self.snap_image_recorder,
-                source_id=camera_id,
-                with_tracking=False,
-                status_category=f"Pipette Camera {camera_id}",
-            )
-
-
-        if self.main_camera is not None:
-            self.active_camera_role = "main"
-            self.active_camera = self.main_camera
-            self.active_interface = self.main_interface
-
-        elif self.selected_pipette_camera is not None:
-            self.active_camera_role = "pipette"
-            self.active_camera = self.selected_pipette_camera
-            self.active_interface = self.selected_pipette_camera_interface
-
-        else:
-            self.active_camera_role = None
-            self.active_camera = None
-            self.active_interface = None
-
+        self.active_camera_role = 'main' if self.main_camera is not None else 'aux'
+        self.active_camera = self.main_camera if self.active_camera_role == 'main' else self.aux_camera
         self.camera = self.active_camera
+        self.active_interface = self.main_interface if self.active_camera_role == 'main' else self.aux_interface
         self.camera_interface = self.active_interface
 
-        self.main_toolbar = QtWidgets.QToolBar("Main Controls")
-        self.addToolBar(Qt.TopToolBarArea, self.main_toolbar)
-
-        
-
         self.status_bar = QtWidgets.QStatusBar()
-        self.setStatusBar(self.status_bar)
-
-        self.status_label = QtWidgets.QLabel()
-        self.status_bar.addPermanentWidget(self.status_label)
-
         self.task_abort_button = QtWidgets.QToolButton(clicked=self.abort_task)
         self.task_abort_button.setIcon(qta.icon('fa.ban'))
         self.task_abort_button.setVisible(False)
@@ -794,23 +516,16 @@ class CameraGui(QtWidgets.QMainWindow):
 
         self.switch_view_button = QtWidgets.QPushButton()
         self.switch_view_button.clicked.connect(self.toggle_camera_view)
-        self.switch_view_button.setEnabled(self.main_camera is not None and bool(self.pipette_cameras))
+        self.switch_view_button.setEnabled(self.aux_camera is not None)
         self._update_switch_button_text()
 
         self.setexposure_edit = QtWidgets.QLineEdit()
         self.setexposure_edit.setMaximumWidth(200)
-
+        self.setexposure_edit.setPlaceholderText('Exposure time (ms)')
         # convert the text to a float and set the exposure time if the user presses enter and clear the text box
         self.setexposure_edit.returnPressed.connect(self.apply_active_exposure)
 
         self.status_bar.addPermanentWidget(self.switch_view_button)
-
-        self.dark_mode = False
-        self.toggle_dark_mode_button = QtWidgets.QPushButton("Dark mode")
-        self.toggle_dark_mode_button.clicked.connect(self.toggle_dark_mode)
-        self.status_bar.addPermanentWidget(self.toggle_dark_mode_button)
- 
-        self.setexposure_edit.setPlaceholderText('Exposure time (ms)')
         self.status_bar.addPermanentWidget(self.setexposure_edit)
         self.status_bar.addPermanentWidget(self.help_button)
         self.status_bar.addPermanentWidget(self.log_button)
@@ -823,7 +538,6 @@ class CameraGui(QtWidgets.QMainWindow):
 
         self.status_bar.setSizeGripEnabled(False)
         self.setStatusBar(self.status_bar)
-
         self.status_bar.messageChanged.connect(self.status_message_updated)
         self.status_messages = collections.OrderedDict()
         self.key_actions = {}
@@ -841,20 +555,6 @@ class CameraGui(QtWidgets.QMainWindow):
         self.running_task_interface = None
         self.config_button = None  # see initialize
         self.setWindowTitle("Camera GUI")
-
-        self.status_bar.addWidget(self.task_abort_button)
-        self.status_bar.addWidget(self.task_progress, 1)
-        self.status_bar.addWidget(self.task_success_button)
-        self.main_toolbar.addWidget(self.switch_view_button)
-        self.main_toolbar.addWidget(self.toggle_dark_mode_button)
-        self.main_toolbar.addWidget(self.setexposure_edit)
-        self.main_toolbar.addSeparator() # Adds a nice vertical line
-        self.main_toolbar.addWidget(self.snap_image_button)
-        self.main_toolbar.addWidget(self.autoexposure_button)
-        self.main_toolbar.addWidget(self.unnormalize_button)
-        self.main_toolbar.addWidget(self.autonormalize_checkbox)
-        self.main_toolbar.addSeparator()
-        self.main_toolbar.addWidget(self.help_button)
 
         self.display_edit_funcs = []
         if display_edit is None:
@@ -877,59 +577,43 @@ class CameraGui(QtWidgets.QMainWindow):
                                          image_edit=self.image_edit,
                                          display_edit=functools.partial(self.display_edit, camera=self.main_camera),
                                          mouse_handler=self.video_mouse_press,
-                                         )
-        self.pipette_video = None
-        if self.selected_pipette_camera is not None:
-            self.pipette_video = LiveFeedQt(self.selected_pipette_camera,
+                                         recording_state_manager=self.recording_state_manager,
+                                         frame_folder_name='camera_frames')
+        self.aux_video = None
+        if self.aux_camera is not None:
+            self.aux_video = LiveFeedQt(self.aux_camera,
                                         image_edit=self.image_edit,
                                         display_edit=functools.partial(self.display_edit, camera=self.aux_camera),
                                         mouse_handler=self.video_mouse_press,
-                                        )
+                                        recording_state_manager=self.recording_state_manager,
+                                        frame_folder_name='aux_camera_frames')
 
         self.video_stack = QtWidgets.QStackedWidget()
         if self.main_video is not None:
             self.video_stack.addWidget(self.main_video)
-        if self.pipette_video is not None:
-            self.video_stack.addWidget(self.pipette_video)
-        self.active_video = self.main_video if self.active_camera_role == 'main' else self.pipette_video
+        if self.aux_video is not None:
+            self.video_stack.addWidget(self.aux_video)
+        self.active_video = self.main_video if self.active_camera_role == 'main' else self.aux_video
         if self.active_video is not None:
             self.video_stack.setCurrentWidget(self.active_video)
-        self.video_stack.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-        self.video_stack.setMinimumSize(200, 150)
 
         self.recording_settings = {}
         self.setFocus()  # Need this to handle arrow keys, etc.
         self.interface_signals = {}
-        self._pipette_camera_signals = {}
-
         if self.main_interface is not None:
-            self.interface_signals[self.main_interface] = (
-                self.camera_signal,
-                self.camera_reset_signal,
-            )
+            self.interface_signals[self.main_interface] = (self.camera_signal,
+                                                           self.camera_reset_signal)
+        if self.aux_interface is not None:
+            self.interface_signals[self.aux_interface] = (self.aux_camera_signal,
+                                                          self.aux_camera_reset_signal)
 
-        for camera_id, interface in (
-            self.pipette_camera_interfaces.items()
-        ):
-            signals = CameraSignals()
-
-            self._pipette_camera_signals[camera_id] = signals
-
-            self.interface_signals[interface] = (
-                signals.command,
-                signals.reset,
-            )
-            
         self.splitter = QtWidgets.QSplitter()
         self.splitter.addWidget(self.video_stack)
-        self.config_tabs = {}
+        self.config_tab = QtWidgets.QTabWidget()
+        self.splitter.addWidget(self.config_tab)
         self.setCentralWidget(self.splitter)
         self.splitter.setSizes([1, 0])
         self.splitter.splitterMoved.connect(self.splitter_size_changed)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setMinimumSize(200, 300)
-
-        self.config_scroll_area = None
 
         # Display error messages directly in the status bar
         handler = LogNotifyHandler(self.log_signal)
@@ -938,47 +622,28 @@ class CameraGui(QtWidgets.QMainWindow):
         logging.getLogger('patcherbot').addHandler(handler)
         self.log_signal.connect(self.error_status, Qt.QueuedConnection)
 
-        self.status_timer = QTimer(self)
-        self.status_timer.setSingleShot(True)
-        self.status_timer.timeout.connect(self.status_label.clear)
-
     def _update_switch_button_text(self):
-        """Updates the label of the switch view button based on the current active camera."""
-        if (
-            not hasattr(self, "switch_view_button")
-            or self.switch_view_button is None
-        ):
+        if not hasattr(self, 'switch_view_button') or self.switch_view_button is None:
             return
-
-        if not self.pipette_cameras:
-            self.switch_view_button.setText(
-                "Switch View"
-            )
+        if self.aux_camera is None:
+            self.switch_view_button.setText('Switch View')
             return
-
-        if self.active_camera_role == "main":
-            self.switch_view_button.setText(
-                "Switch to Pipette View"
-            )
+        if self.active_camera_role == 'main':
+            self.switch_view_button.setText('Switch to Pipette View')
         else:
-            self.switch_view_button.setText(
-                "Switch to Microscope View"
-            )
+            self.switch_view_button.setText('Switch to Microscope View')
 
     def normalize_active_camera(self):
-        """Normalize the active camera’s image."""
         if self.active_interface is None:
             return
         self.active_interface.normalize()
 
     def unnormalize_active_camera(self):
-        """Unnormalize the active camera’s image."""
         if self.active_interface is None:
             return
         self.active_interface.unnormalize()
 
     def snap_active_camera_image(self):
-        """Take a snapshot from the active camera."""
         if self.active_interface is None:
             return
         snapshot = self.active_interface.snap_image()
@@ -986,28 +651,15 @@ class CameraGui(QtWidgets.QMainWindow):
             return
         snapshot = dict(snapshot)
         snapshot["camera_role"] = self.active_camera_role
-
-        snapshot["camera_id"] = (
-            self.active_pipette_camera_id
-            if self.active_camera_role == "pipette"
-            else "main_camera"
-        )
         self.snapshot_captured.emit(snapshot)
         return snapshot
 
     def handle_autonormalize_change(self, state):
-        """
-        Enable or disable auto-normalization when the checkbox changes.
-
-        Args:
-            state (int): Qt checkbox state (0=unchecked, 2=checked).
-        """
         if self.active_interface is None:
             return
         self.active_interface.autonormalize(bool(state))
 
     def apply_active_exposure(self):
-        """Apply the exposure time entered in the setexposure_edit box to the active camera."""
         if self.active_interface is None:
             self.setexposure_edit.clear()
             return
@@ -1020,78 +672,39 @@ class CameraGui(QtWidgets.QMainWindow):
         self.setexposure_edit.clear()
 
     def toggle_camera_view(self):
-        """Switch between main and auxiliary camera views."""
-        if not self.pipette_cameras:
+        if self.aux_camera is None:
             return
-
-        target_role = (
-            "pipette"
-            if self.active_camera_role == "main"
-            else "main"
-        )
-
+        target_role = 'aux' if self.active_camera_role == 'main' else 'main'
         self._set_active_camera(target_role)
 
     def _set_active_camera(self, role):
-        """
-        Switch between the microscope camera and selected pipette camera.
-        """
-        if role not in ("main", "pipette"):
+        if role not in ('main', 'aux'):
             return
-
-        if role == "main":
-            camera = self.main_camera
-            interface = self.main_interface
-            video = self.main_video
-
-        else:
-            camera = self.selected_pipette_camera
-            interface = self.selected_pipette_camera_interface
-            video = self.pipette_video
-
-        if camera is None or interface is None:
+        if role == 'main' and self.main_camera is None:
             return
-
+        if role == 'aux' and self.aux_camera is None:
+            return
         if role == self.active_camera_role:
             return
-
         self.active_camera_role = role
-
-        self.active_camera = camera
-        self.camera = camera
-
-        self.active_interface = interface
-        self.camera_interface = interface
-
-        self.active_video = video
-
-        if video is not None:
-            self.video_stack.setCurrentWidget(video)
-
+        self.active_camera = self.main_camera if role == 'main' else self.aux_camera
+        self.camera = self.active_camera
+        self.active_interface = self.main_interface if role == 'main' else self.aux_interface
+        self.camera_interface = self.active_interface
+        self.active_video = self.main_video if role == 'main' else self.aux_video
+        if self.active_video is not None:
+            self.video_stack.setCurrentWidget(self.active_video)
         self._update_switch_button_text()
         self._rebind_camera_key_actions()
         self._sync_interface_activity()
 
     def _sync_interface_activity(self):
-        """
-        Enable only the currently selected camera interface.
-        """
         if self.main_interface is not None:
-            self.main_interface.set_active(
-                self.active_camera_role == "main"
-            )
-
-        for camera_id, interface in (
-            self.pipette_camera_interfaces.items()
-        ):
-            interface.set_active(
-                self.active_camera_role == "pipette"
-                and camera_id
-                == self.active_pipette_camera_id
-            )
+            self.main_interface.set_active(self.active_camera_role == 'main')
+        if self.aux_interface is not None:
+            self.aux_interface.set_active(self.active_camera_role == 'aux')
 
     def _rebind_camera_key_actions(self):
-        """Rebinds stored camera key actions to the currently active camera interface."""
         if self.active_interface is None:
             return
         for key, modifier, method_name, argument, _ in self._camera_key_bindings:
@@ -1101,16 +714,6 @@ class CameraGui(QtWidgets.QMainWindow):
             self.register_key_action(key, modifier, command, argument, default_doc=False)
 
     def register_camera_key_action(self, key, modifier, method_name, argument=None, default_doc=True):
-        """
-        Registers a key binding for a camera-specific action.
-
-        Args:
-            key (Qt.Key): Key to bind.
-            modifier (Qt.Modifier or None): Modifier key required for the binding.
-            method_name (str): Name of the method to invoke on the camera interface.
-            argument (Any, optional): Argument to pass to the method.
-            default_doc (bool, optional): Whether to include in help documentation.
-        """
         binding = (key, modifier, method_name, argument, default_doc)
         if binding not in self._camera_key_bindings:
             self._camera_key_bindings.append(binding)
@@ -1122,12 +725,6 @@ class CameraGui(QtWidgets.QMainWindow):
         self.register_key_action(key, modifier, command, argument, default_doc=default_doc)
 
     def _current_video_widget(self):
-        """
-        Retrieves the currently active video widget.
-
-        Returns:
-            QWidget or None: The active video widget, if available.
-        """
         return getattr(self, 'active_video', None)
 
     # Add a cross to the display
@@ -1136,8 +733,10 @@ class CameraGui(QtWidgets.QMainWindow):
         Draws a cross at the center. Meant to be used as a ``display_edit``
         function.
 
-        Args:
-            pixmap (QPixmap): The pixmap to draw on.
+        Parameters
+        ----------
+        pixmap : `QPixmap`
+            The pixmap to draw on.
         '''
         painter = QtGui.QPainter(pixmap)
         pen = QtGui.QPen(QtGui.QColor(0, 0, 0, 125))
@@ -1154,8 +753,10 @@ class CameraGui(QtWidgets.QMainWindow):
         Draws a circle at the center. Meant to be used as a ``display_edit``
         function.
 
-        Args:
-            pixmap (QPixmap): The pixmap to draw on.
+        Parameters
+        ----------
+        pixmap : `QPixmap`
+            The pixmap to draw on.
         '''
         painter = QtGui.QPainter(pixmap)
         pen = QtGui.QPen(QtGui.QColor(0, 0, 0, 125))
@@ -1172,8 +773,10 @@ class CameraGui(QtWidgets.QMainWindow):
         Applies the functions stored in `~.CameraGui.display_edit_funcs` to the
         video image pixmap.
 
-        Args:
-            pixmap (QPixmap): The pixmap to draw on.
+        Parameters
+        ----------
+        pixmap : `QPixmap`
+            The pixmap to draw on.
         '''
         if camera is not None and camera is not self.active_camera:
             return
@@ -1186,135 +789,75 @@ class CameraGui(QtWidgets.QMainWindow):
         Applies the functions stored in `~.CameraGui.image_edit_funcs` to the
         video image. Each function works on the result of the previous function
 
-        Args:
-            image (~numpy.ndarray):
-                The original video image  or the image returned by a previously
-                called function.
+        Parameters
+        ----------
+        image : `~numpy.ndarray`
+            The original video image  or the image returned by a previously
+            called function.
 
-        Returns:
-            new_image (~numpy.ndarray):
-                The post-processed image. Should be of the same size and data type
-                as the original image.
+        Returns
+        -------
+        new_image : `~numpy.ndarray`
+            The post-processed image. Should be of the same size and data type
+            as the original image.
         '''
         for func in self.image_edit_funcs:
             image = func(image)
         return image
 
     def closeEvent(self, evt):
-       """
-       Handles the Qt close event for the window.
-
-        Args:
-            evt (QCloseEvent): Close event.
-       """
        self.close()
        return super(CameraGui, self).closeEvent(evt)
 
     @command(category='General',
              description='Exit the application')
     def exit(self):
-        """Closes the application."""
         self.close()
 
-    @command(
-        category="Camera",
-        description="Toggle recording image files to disk",
-    )
+    @command(category='Camera',
+             description='Toggle recording image files to disk')
     def toggle_recording(self, *args):
-
-        if self.camera_recording_session is None:
-            logging.error(
-                "CameraRecordingSession is not configured."
-            )
-            return
-
         if self.is_recording:
-            self.camera_recording_session.stop_recording()
-
+            for cam in filter(None, [self.main_camera, self.aux_camera]):
+                stop_method = getattr(cam, 'stop_recording', None)
+                if stop_method is not None:
+                    stop_method()
+            if self.recording_state_manager is not None:
+                self.recording_state_manager.set_recording(False)
+            if self.main_video is not None:
+                self.main_video.recorder.handle_recording_stopped()
+            if self.aux_video is not None:
+                self.aux_video.recorder.handle_recording_stopped()
             self.is_recording = False
-            self.record_button.setChecked(False)
-            return
-
-        active_cam = self.active_camera
-
-        if active_cam is None:
-            cameras = self._all_cameras()
-
-            if not cameras:
+        else:
+            active_cam = self.active_camera or self.main_camera or self.aux_camera
+            if active_cam is None:
                 return
-
-            active_cam = cameras[0]
-
-        frame_rate = getattr(
-            active_cam,
-            "get_frame_rate",
-            lambda: 0,
-        )()
-
-        pixels = (
-            getattr(active_cam, "width", 0)
-            * getattr(active_cam, "height", 0)
-        )
-
-        dlg = RecordingDialog(
-            self.base_directory,
-            frame_rate=frame_rate,
-            pixels=pixels,
-            settings=self.recording_settings,
-            parent=self,
-        )
-
-        if not dlg.exec_():
-            self.record_button.setChecked(False)
-            return
-
-        directory = os.path.abspath(
-            dlg.directory_edit.text()
-        )
-
-        prefix = dlg.prefix_edit.text()
-        memory = dlg.memory_spin.value()
-        skip_frames = dlg.skip_spin.value()
-
-        self.recording_settings["prefix"] = prefix
-        self.recording_settings["memory"] = memory
-        self.recording_settings["skip_frames"] = skip_frames
-
-        self.camera_recording_session.start_recording(
-            directory=directory,
-            file_prefix=prefix,
-            skip_frames=skip_frames,
-            memory_mb=memory,
-        )
-
-        self.is_recording = True
-        self.record_button.setChecked(True)
-
-    def _all_cameras(self):
-        cameras = []
-
-        if self.main_camera is not None:
-            cameras.append(self.main_camera)
-
-        cameras.extend(
-            camera
-            for camera in self.pipette_cameras.values()
-            if camera is not None
-        )
-
-        unique_cameras = []
-        seen = set()
-
-        for camera in cameras:
-            identity = id(camera)
-
-            if identity in seen:
-                continue
-
-            seen.add(identity)
-            unique_cameras.append(camera)
-
-        return unique_cameras
+            frame_rate = getattr(active_cam, 'get_frame_rate', lambda: 0)()
+            pixels = getattr(active_cam, 'width', 0) * getattr(active_cam, 'height', 0)
+            dlg = RecordingDialog(self.base_directory, frame_rate=frame_rate,
+                                  pixels=pixels,
+                                  settings=self.recording_settings, parent=self)
+            if dlg.exec_():
+                directory = os.path.abspath(dlg.directory_edit.text())
+                prefix = dlg.prefix_edit.text()
+                self.recording_settings['prefix'] = prefix
+                memory = dlg.memory_spin.value()
+                self.recording_settings['memory'] = memory
+                skip_frames = dlg.skip_spin.value()
+                self.recording_settings['skip_frames'] = skip_frames
+                for cam in filter(None, [self.main_camera, self.aux_camera]):
+                    width = getattr(cam, 'width', getattr(active_cam, 'width', 1))
+                    height = getattr(cam, 'height', getattr(active_cam, 'height', 1))
+                    queue_size = int(memory * 1e6 / (width * height)) + 1 if width and height else 1
+                    start_method = getattr(cam, 'start_recording', None)
+                    if start_method is not None:
+                        start_method(directory=directory, file_prefix=prefix,
+                                     skip_frames=skip_frames, queue_size=queue_size)
+                if self.recording_state_manager is not None:
+                    self.recording_state_manager.set_recording(True)
+                self.is_recording = True
+        self.record_button.setChecked(self.is_recording)
 
     def register_commands(self):
         '''
@@ -1341,45 +884,35 @@ class CameraGui(QtWidgets.QMainWindow):
                                  self.toggle_recording)
 
     def close(self):
-        logging.info("closing GUI")
-
-        if self.camera_recording_session is not None:
-            self.camera_recording_session.close()
-
-        if self.movement_recorder is not None:
-            self.movement_recorder.close()
-
-        for cam in self._all_cameras():
-            stop_acq = getattr(
-                cam,
-                "stop_acquisition",
-                None,
-            )
-
+        '''
+        Close the GUI.
+        '''
+        logging.info('closing GUI')
+        for attr_name in ('main_camera', 'aux_camera'):
+            cam = getattr(self, attr_name, None)
+            if cam is None:
+                continue
+            stop_acq = getattr(cam, 'stop_acquisition', None)
             if stop_acq is not None:
                 stop_acq()
-
-            close_cam = getattr(
-                cam,
-                "close",
-                None,
-            )
-
+            stop_recording = getattr(cam, 'stop_recording', None)
+            if stop_recording is not None:
+                stop_recording()
+            close_cam = getattr(cam, 'close', None)
             if close_cam is not None:
                 close_cam()
-
-        self.main_camera = None
-        self.pipette_cameras.clear()
-        self.pipette_camera_interfaces.clear()
-
-        self.active_pipette_camera_id = None
-
+            setattr(self, attr_name, None)
+        for video_attr in ('main_video', 'aux_video'):
+            video_widget = getattr(self, video_attr, None)
+            if video_widget is not None:
+                video_widget.recorder.close()
+        if self.recording_state_manager is not None:
+            self.recording_state_manager.set_recording(False)
         self.camera = None
         self.active_camera = None
         self.active_interface = None
         self.camera_interface = None
         self.active_video = None
-
         super(CameraGui, self).close()
 
     def register_mouse_action(self, click_type, modifier, command,
@@ -1387,23 +920,24 @@ class CameraGui(QtWidgets.QMainWindow):
         '''
         Link a mouse click on the camera image to an action.
 
-        Args:
-            click_type (.Qt.MouseButton):
-                The type of click that should be handled as a ``Qt`` constant, e.g.
-                `.Qt.LeftButton` or `.Qt.RightButton`.
-            modifier (.Qt.Modifer or `None`):
-                The modifier that needs to be pressed at the same time to trigger
-                the action. The modifier needs to be given as a ``Qt`` constant,
-                e.g. `.Qt.ShiftModifier` or `.Qt.ControlModifier`. Alternatively,
-                ``None`` can be used to specify that the mouse click should lead to
-                the action independent of the modifier.
-            command (method):
-                A method implementing the action that has been annotated with the
-                `@command <.command>` or `@blocking_command <.blocking_command>`
-                decorator.
-            default_doc (bool, optional):
-                Whether to include the action in the automatically generated help.
-                Defaults to ``True``.
+        Parameters
+        ----------
+        click_type : `.Qt.MouseButton`
+            The type of click that should be handled as a ``Qt`` constant, e.g.
+            `.Qt.LeftButton` or `.Qt.RightButton`.
+        modifier : `.Qt.Modifer` or ``None``
+            The modifier that needs to be pressed at the same time to trigger
+            the action. The modifier needs to be given as a ``Qt`` constant,
+            e.g. `.Qt.ShiftModifier` or `.Qt.ControlModifier`. Alternatively,
+            ``None`` can be used to specify that the mouse click should lead to
+            the action independent of the modifier.
+        command : method
+            A method implementing the action that has been annotated with the
+            `@command <.command>` or `@blocking_command <.blocking_command>`
+            decorator.
+        default_doc : bool, optional
+            Whether to include the action in the automatically generated help.
+            Defaults to ``True``.
         '''
         self.mouse_actions[(click_type, modifier)] = command
         if default_doc:
@@ -1412,12 +946,6 @@ class CameraGui(QtWidgets.QMainWindow):
                                                    command.auto_description())
 
     def video_mouse_press(self, event):
-        """
-        Handles mouse press events on the video display and triggers bound actions.
-
-        Args:
-            event (QMouseEvent): Mouse event.
-        """
         # Look for an exact match first (key + modifier)
         event_tuple = (event.button(), int(event.modifiers()))
         command = self.mouse_actions.get(event_tuple, None)
@@ -1454,17 +982,8 @@ class CameraGui(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot('QString')
     def status_message_updated(self, message):
-        """
-        Updates the status bar styling when a new message is set.
-
-        Args:
-            message (str): Status message.
-        """
         if not message:
-            if self.dark_mode:
-                self.status_label.setStyleSheet('QLabel{color: white;}')
-            else:
-                self.status_label.setStyleSheet('QLabel{color: black;}')
+            self.status_bar.setStyleSheet('QStatusBar{color: black;}')
 
 
     def draw_position_markers(self, painter, markers, camera, *, cell_only=False):
@@ -1499,17 +1018,10 @@ class CameraGui(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot('QString')
     def error_status(self, message):
-        """
-        Displays an error message in the status bar.
-
-        Args:
-            message (str): Error message.
-        """
-        self.status_label.setText(f"<font color='red'>{message}</font>")
-        self.status_timer.start(5000)
+        self.status_bar.setStyleSheet('QStatusBar{color: red;}')
+        self.status_bar.showMessage(message, 5000)
 
     def initialize(self):
-        """Initializes interfaces, connects signals, and registers commands."""
         for interface, (command_signal, reset_signal) in self.interface_signals.items():
             command_signal.connect(interface.command_received)
             reset_signal.connect(interface.reset_requested)
@@ -1518,7 +1030,7 @@ class CameraGui(QtWidgets.QMainWindow):
         self._sync_interface_activity()
         self.register_commands()
         # Add a button for the configuration options if necessary
-        if len(self.config_tabs) > 0:
+        if self.config_tab.count() > 0:
             self.config_button = QtWidgets.QToolButton(
                 clicked=self.toggle_configuration_display)
             self.config_button.setIcon(qta.icon('fa.cogs'))
@@ -1530,27 +1042,28 @@ class CameraGui(QtWidgets.QMainWindow):
         '''
         Link a keypress to an action.
 
-        Args:
-            key (.Qt.Key):
-                The key that should be handled, specified as a ``Qt`` constant, e.g.
-                `.Qt.Key_X` or `.Qt.Key_5`.
-            modifier (.Qt.Modifer` or `None`):
-                The modifier that needs to be pressed at the same time to trigger
-                the action. The modifier needs to be given as a ``Qt`` constant,
-                e.g. `.Qt.ShiftModifier` or `.Qt.ControlModifier`. Alternatively,
-                ``None`` can be used to specify that the keypress should lead to
-                the action independent of the modifier.
-            command (method):
-                A method implementing the action that has been annotated with the
-                `@command <.command>` or `@blocking_command <.blocking_command>`
-                decorator.
-            argument (object, optional):
-                An additional argument that should be handled to the method defined
-                as ``command``. Can be used to re-use the same action in a
-                parametrized way (e.g. steps of different size).
-            default_doc (bool, optional):
-                Whether to include the action in the automatically generated help.
-                Defaults to ``True``.
+        Parameters
+        ----------
+        key : `.Qt.Key`
+            The key that should be handled, specified as a ``Qt`` constant, e.g.
+            `.Qt.Key_X` or `.Qt.Key_5`.
+        modifier : `.Qt.Modifer` or ``None``
+            The modifier that needs to be pressed at the same time to trigger
+            the action. The modifier needs to be given as a ``Qt`` constant,
+            e.g. `.Qt.ShiftModifier` or `.Qt.ControlModifier`. Alternatively,
+            ``None`` can be used to specify that the keypress should lead to
+            the action independent of the modifier.
+        command : method
+            A method implementing the action that has been annotated with the
+            `@command <.command>` or `@blocking_command <.blocking_command>`
+            decorator.
+        argument : object, optional
+            An additional argument that should be handled to the method defined
+            as ``command``. Can be used to re-use the same action in a
+            parametrized way (e.g. steps of different size).
+        default_doc : bool, optional
+            Whether to include the action in the automatically generated help.
+            Defaults to ``True``.
         '''
         self.key_actions[(key, modifier)] = (command, argument)
         if default_doc:
@@ -1559,14 +1072,7 @@ class CameraGui(QtWidgets.QMainWindow):
                                                  command.auto_description(argument))
 
     def start_task(self, task_name, interface):
-        """
-        Initializes UI state for a running task.
-
-        Args:
-            task_name (str): Name of the task.
-            interface (TaskController): Interface handling the task.
-        """
-        self.status_label.clear()
+        self.status_bar.clearMessage()
         self.task_progress_text.setText(task_name + '...')
         self.task_progress.setVisible(True)
         self.task_abort_button.setEnabled(True)
@@ -1584,28 +1090,17 @@ class CameraGui(QtWidgets.QMainWindow):
         self.running_task_interface.complete_task()
 
     def abort_task(self):
-        """Aborts the currently running task and disables related UI controls."""
         self.task_abort_button.setEnabled(False)
         self.task_success_button.setEnabled(False)
         self.running_task_interface.abort_task()
 
     @QtCore.pyqtSlot(int, object)
     def task_finished(self, exit_reason, controller_or_message):
-        """
-        Handles completion of a task, updating UI state and optionally prompting for reset.
-
-        Args:
-            exit_reason (int): Status code indicating task result.
-            controller_or_message (object): Controller instance or message string.
-        """
         if self.running_task is None:
             # This might be a success message for a non-blocking command
             if isinstance(controller_or_message, str):
-                if self.dark_mode:
-                    self.status_label.setText(f"<font color='white'>{controller_or_message}</font>")
-                else:
-                    self.status_label.setText(f"<font color='black'>{controller_or_message}</font>")
-                self.status_timer.start(1000)
+                self.status_bar.setStyleSheet('QStatusBar{color: black;}')
+                self.status_bar.showMessage(controller_or_message, 1000)
             return  # Nothing else to do
 
         self.task_progress.setVisible(False)
@@ -1615,19 +1110,13 @@ class CameraGui(QtWidgets.QMainWindow):
         # 0: correct execution (no need to show a message)
         if exit_reason == 0:
             text = "Task '{}' finished successfully.".format(self.running_task)
-            if self.dark_mode:
-                self.status_label.setText(f"<font color='white'>{controller_or_message}</font>")
-            else:
-                self.status_label.setText(f"<font color='black'>{controller_or_message}</font>")
-            self.status_timer.start(5000)
+            self.status_bar.setStyleSheet('QStatusBar{color: black;}')
+            self.status_bar.showMessage(text, 5000)
         # 1: an error occurred (error will be displayed via `error_status`)
         elif exit_reason == 2:
             text = "Task '{}' aborted.".format(self.running_task)
-            if self.dark_mode:
-                self.status_label.setText(f"<font color='white'>{controller_or_message}</font>")
-            else:
-                self.status_label.setText(f"<font color='black'>{controller_or_message}</font>")
-            self.status_timer.start(5000)
+            self.status_bar.setStyleSheet('QStatusBar{color: black;}')
+            self.status_bar.showMessage(text, 5000)
 
         # If the task was aborted or failed, and the "controller" object has a
         # saved state (e.g. the position of the pipette), ask the user whether
@@ -1648,12 +1137,6 @@ class CameraGui(QtWidgets.QMainWindow):
 
 
     def keyPressEvent(self, event):
-        """
-        Handles key press events and dispatches registered commands.
-
-        Args:
-            event (QKeyEvent): Key press event.
-        """
         # We remove the keypad modifier, since we do not want to make a
         # difference between key presses as part of the keypad or on the main
         # keyboard (e.g. for the +/- keys). Most importantly, arrow keys always
@@ -1685,11 +1168,9 @@ class CameraGui(QtWidgets.QMainWindow):
     @command(category='General',
              description='Toggle display of keyboard/mouse commands')
     def help_keypress(self):
-        """Toggles the help window via keypress."""
         self.help_button.click()
 
     def toggle_help(self):
-        """Shows or hides the help window based on toggle state."""
         if self.help_button.isChecked():
             self.help_window.show()
             # We need to keep the focus
@@ -1700,11 +1181,9 @@ class CameraGui(QtWidgets.QMainWindow):
     @command(category='General',
              description='Toggle display of log output')
     def log_keypress(self):
-        """Toggles the log window via keypress."""
         self.log_button.click()
 
     def toggle_log(self):
-        """Shows or hides the log window based on toggle state."""
         if self.log_button.isChecked():
             self.log_window.setVisible(True)
             # We need to keep the focus
@@ -1714,13 +1193,6 @@ class CameraGui(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot('QString', 'QString')
     def set_status_message(self, category, message):
-        """
-        Updates or removes a categorized status message in the status bar.
-
-        Args:
-            category (str): Category of the message.
-            message (str or None): Message text or None to remove
-        """
         if message is None and category in self.status_messages:
             del self.status_messages[category]
         else:
@@ -1731,13 +1203,6 @@ class CameraGui(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot(int, int)
     def splitter_size_changed(self, pos, index):
-        """
-        Handles splitter movement to update configuration panel visibility.
-
-        Args:
-            pos (int): Position of the splitter.
-            index (int): Index of the splitter handle.
-        """
         if not self.config_button:
             return  # nothing to do
         # If the splitter is moved all the way to the right, get back the focus
@@ -1747,13 +1212,7 @@ class CameraGui(QtWidgets.QMainWindow):
         else:
             self.config_button.setChecked(True)
 
-    def add_config_gui(self, config, config_tab, gui_class=None):
-        """
-        Adds a configuration GUI tab for the given config object.
-
-        Args:
-            config (Config): Configuration object.
-        """
+    def add_config_gui(self, config, gui_class=None):
         logging.debug('Adding config GUI for {}'.format(config.name))
         config_gui = ParamConfig(config) if gui_class is None else gui_class(config)
         self.add_tab(config_gui, config.name)
@@ -1775,7 +1234,6 @@ class CameraGui(QtWidgets.QMainWindow):
     @command(category='General',
              description='Show/hide the configuration pane')
     def configuration_keypress(self):
-        """Toggles the configuration panel via keypress."""
         self.config_button.click()
 
     @command(category='General',
@@ -1785,89 +1243,17 @@ class CameraGui(QtWidgets.QMainWindow):
         self.overlay_button.setChecked(self.show_overlay)
 
     def toggle_configuration_display(self):
-        """Shows or hides the configuration panel by adjusting splitter sizes."""
-        if self.config_scroll_area.isVisible():
-            self.config_scroll_area.hide()
+        current_sizes = self.splitter.sizes()
+        if current_sizes[1] == 0:
+            min_size = self.config_tab.sizeHint().width()
+            new_sizes = [current_sizes[0]-min_size, min_size]
+            self.config_button.setChecked(True)
+        else:
+            new_sizes = [current_sizes[0]+current_sizes[1], 0]
             self.setFocus()
             self.config_button.setChecked(False)
-        else:
-            self.config_scroll_area.show()
-            self.config_button.setChecked(True)      
-            current_sizes = self.splitter.sizes()      
-            target_width = max(self.current_tab.sizeHint().width(), 250)
-            new_sizes = [current_sizes[0] - target_width, target_width]   
-            self.splitter.setSizes(new_sizes)
+        self.splitter.setSizes(new_sizes)
 
-    def set_active_pipette_camera(self, camera_id):
-        """
-        Select which pipette camera is represented by the auxiliary view.
-        """
-        if camera_id not in self.pipette_cameras:
-            logging.warning(
-                "Unknown pipette camera id: %s",
-                camera_id,
-            )
-            return False
-
-        if camera_id == self.active_pipette_camera_id:
-            return True
-
-        self.active_pipette_camera_id = camera_id
-
-        camera = self.selected_pipette_camera
-        interface = self.selected_pipette_camera_interface
-
-        # Retarget the single pipette display widget.
-        if self.pipette_video is not None:
-            self.pipette_video.set_camera_metadata(
-                camera
-            )
-
-        # If we're currently viewing a pipette camera,
-        # immediately switch active control to the newly
-        # selected pipette.
-        if self.active_camera_role == "pipette":
-            self.active_camera = camera
-            self.camera = camera
-
-            self.active_interface = interface
-            self.camera_interface = interface
-
-            self.active_video = self.pipette_video
-
-        self._rebind_camera_key_actions()
-        self._sync_interface_activity()
-
-        return True
-
-    def set_active_pipette_camera_index(self, index):
-        camera_ids = list(self.pipette_cameras.keys())
-
-        if not 0 <= index < len(camera_ids):
-            return False
-
-        return self.set_active_pipette_camera(
-            camera_ids[index]
-        )
-
-    @property
-    def selected_pipette_camera(self):
-        if self.active_pipette_camera_id is None:
-            return None
-
-        return self.pipette_cameras.get(
-            self.active_pipette_camera_id
-        )
-
-
-    @property
-    def selected_pipette_camera_interface(self):
-        if self.active_pipette_camera_id is None:
-            return None
-
-        return self.pipette_camera_interfaces.get(
-            self.active_pipette_camera_id
-        )
 
 # Compatibility exports for existing camera-module imports.
 from .ParamConfig import ParamConfig, ElidedLabel

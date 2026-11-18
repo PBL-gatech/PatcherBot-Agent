@@ -25,18 +25,6 @@ class SensapexManip(Manipulator):
 
     def __init__(self, deviceID=None, ump: UMP = None, poll_hz: float = 100.0,
                  max_speed=None, max_acceleration=None, tilt_angle_deg=-25.7):
-        """
-        Initializes the Sensapex device, connects to UMP, configures axes, and starts background threads
-        for velocity integration and continuous position polling.
-
-        Args:
-            deviceID (int, optional): Device ID for Sensapex device. Defaults to first detected device if None.
-            ump (UMP, optional): UMP instance for device communication. Defaults to UMP.get_ump().
-            poll_hz (float, optional): Position polling frequency in Hz. Defaults to 100.0.
-            max_speed (float, optional): Maximum speed for motion commands. Defaults to DEFAULT_MAX_SPEED.
-            max_acceleration (float, optional): Maximum acceleration for motion commands. Defaults to DEFAULT_MAX_ACCELERATION.
-            tilt_angle_deg (float, optional): Tilt angle in degrees for coordinate transformations. Defaults to -25.7.
-        """
         Manipulator.__init__(self)
 
         # UMP connection and device selection
@@ -141,15 +129,6 @@ class SensapexManip(Manipulator):
 
     # ---- Position helpers ----
     def position(self, axis=None):
-        """
-        Returns the current cached position.
-
-        Args:
-            axis (int, optional): Axis number (1-based). Returns all axes if None.
-
-        Returns:
-            list[float] or float: Position(s) in µm.
-        """
         with self._lock:
             raw_pos = list(self.current_pos)
         pos = raw_pos
@@ -158,15 +137,6 @@ class SensapexManip(Manipulator):
         return pos[axis - 1]
 
     def raw_position(self, axis=None):
-        """
-        Reads the device position directly from the Sensapex device.
-
-        Args:
-            axis (int, optional): Axis number (1-based). Returns all axes if None.
-
-        Returns:
-            list[float] or float: Position(s) in µm.
-        """
         try:
             pos = list(self.dev.get_pos(1))
         except Exception:
@@ -242,17 +212,6 @@ class SensapexManip(Manipulator):
         self.absolute_move_group([pos], [axis], speed=speed)
 
     def absolute_move_group(self, x, axes, speed=None):
-        """
-        Move multiple axes to absolute positions.
-
-        Args:
-            x (list[float]): Target positions.
-            axes (list[int]): Corresponding axis numbers (1-based).
-            speed (float, optional): Movement speed. Defaults to max_speed.
-
-        Returns:
-            MoveHandle: Movement handle exposing finished_event.
-        """
         x = list(x)
         axes = list(axes)
         
@@ -412,9 +371,6 @@ class SensapexManip(Manipulator):
     def stop(self, axis=None):
         """
         Stops current movements.
-
-        Args:
-            axis (int, optional): Axis number to stop. Stops all axes if None.
         """
         with self._lock:
             self._vel = [0.0, 0.0, 0.0]
@@ -425,12 +381,6 @@ class SensapexManip(Manipulator):
 
     # ---- Internals ----
     def _get_axis_angle(self):
-        """
-        Queries the device for current tilt axis angle.
-
-        Returns:
-            float: Tilt angle in degrees.
-        """
         angle = c_float()
         try:
             rVal = self.ump.call("ump_get_axis_angle", self.device_id, byref(angle))
