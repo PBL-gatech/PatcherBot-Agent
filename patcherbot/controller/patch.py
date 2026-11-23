@@ -101,6 +101,13 @@ class AutoPatcher(TaskController):
         self.velocity_prediction = False
         self.observer = Observer(self)
         self.alignment_phase = None
+        # (amplifier mode, DAQ cell mode) saved by enter_passive and put back
+        # by leave_passive; None while this pipette is not passive.
+        self._state_before_passive = None
+        # Callable returning the other pipettes' AutoPatchers (set by
+        # MultiPipettePatcher). They go to I=0 and are recorded passively
+        # while this pipette runs a protocol on its own.
+        self.passive_peers = None
 
         # Phases share this controller's hardware, configuration, and request state.
         self.find_pipette_phase = FindPipettePhase(self)
@@ -947,6 +954,40 @@ class AutoPatcher(TaskController):
         self.success_if_requested()
 
 
+    # ---- passive (I=0) while other pipettes run a protocol ----
+    # The MultiClamp keeps a separate holding value and holding-enable flag
+    # for each mode, and switching mode brings back that mode's own setting.
+    # So entering I=0 and later switching back to the saved mode restores the
+    # holding exactly as it was, without writing any holding value here.
+
+    def enter_passive(self):
+        """No holding: I=0 mode. No current is injected (the command input is
+        disconnected) and the primary output reports membrane potential.
+        Saves the amplifier mode and cell mode for leave_passive."""
+        if self._state_before_passive is None:
+            self._state_before_passive = (self.amplifier.get_mode(), self.daq.getCellMode())
+        self.amplifier.null_current()
+        self.daq.setCellMode(False)
+
+    def leave_passive(self):
+        """Put the amplifier back in the mode it had before enter_passive
+        (V-clamp if that mode is unknown) and restore the cell mode, so the
+        live test pulse and resistance display behave as before."""
+        if self._state_before_passive is None:
+            return
+        mode, cell_mode = self._state_before_passive
+        if mode == "current clamp":
+            self.amplifier.current_clamp()
+        elif mode != "I=0":
+            self.amplifier.voltage_clamp()
+        self.daq.setCellMode(cell_mode)
+        self._state_before_passive = None
+
+    def pop_passive_data(self):
+        """Take (and clear) this pipette's passive (I=0) traces recorded while
+        other pipettes ran a protocol."""
+        return self.daq.pop_passive_data()
+
     def getHolding(self):
         """Get the holding current as measured by the DAQ."""
         if self.protocol_config.custom_cclamp_protocol:
@@ -999,22 +1040,64 @@ class AutoPatcher(TaskController):
     #   finish_<name>()   amplifier cleanup
     # run_<name>() runs all three for this pipette alone.
 
-    def _run_daq_steps(self, steps):
-        """Run DAQ steps for this pipette only; returns this pipette's results."""
-        pipette_key = getattr(self.daq, "pipette_key", None) or self.daq.primary_pipette_key
+    def _own_daq_key(self):
+        return getattr(self.daq, "pipette_key", None) or self.daq.primary_pipette_key
+
+    def _enter_peers_passive(self):
+        """Put every other pipette in I=0 (no holding) for a protocol this
+        pipette runs alone. Returns (the peers switched, their DAQ keys to
+        record)."""
+        peers = self.passive_peers() if callable(self.passive_peers) else []
+        own_key = self._own_daq_key()
+        switched, keys = [], []
+        for peer in peers:
+            if peer is self:
+                continue
+            try:
+                peer.enter_passive()
+            except Exception as exc:
+                self.warning(f"{peer.pipette_key}: could not switch to I=0 ({exc}); not recorded")
+                continue
+            switched.append(peer)
+            key = getattr(peer.daq, "pipette_key", None)
+            if key is not None and key != own_key and key not in keys:
+                keys.append(key)
+        return switched, keys
+
+    def _leave_peers_passive(self, peers):
+        """Put peers switched by _enter_peers_passive back in their own mode."""
+        for peer in peers:
+            try:
+                peer.leave_passive()
+            except Exception as exc:
+                self.error(f"{peer.pipette_key}: could not restore its amplifier mode after "
+                           f"the protocol ({exc}); check it in MultiClamp Commander")
+
+    def _run_daq_steps(self, steps, passive=()):
+        """Run DAQ steps for this pipette; returns this pipette's results.
+        ``passive`` pipettes (already in I=0) are recorded in the same reads."""
+        pipette_key = self._own_daq_key()
+        extra = {"passive": list(passive)} if passive else {}
         results = []
         for index, (method_name, kwargs) in enumerate(steps):
             if index:
                 self.sleep(0.25)
-            results.append(getattr(self.daq, method_name)(**kwargs)[pipette_key])
+            results.append(getattr(self.daq, method_name)(**kwargs, **extra)[pipette_key])
         return results
 
     def _run_split_protocol(self, prepare, finish, *args):
-        steps = prepare(*args)
+        peers, passive = self._enter_peers_passive()
         try:
-            return self._run_daq_steps(steps)
+            if passive:
+                name = getattr(prepare, "__name__", "protocol").replace("prepare_", "")
+                self.info(f"{', '.join(passive)} passive (I=0), recording Vm during {name}")
+            steps = prepare(*args)
+            try:
+                return self._run_daq_steps(steps, passive)
+            finally:
+                finish()
         finally:
-            finish()
+            self._leave_peers_passive(peers)
 
     def run_voltage_protocol(self):
         self._run_split_protocol(self.prepare_voltage_protocol, self.finish_voltage_protocol)

@@ -62,6 +62,12 @@ class MultiPipettePatcher(TaskController):
                 pipette_key=key,
                 collision_guard=collision_guard,
             )
+        # A protocol run by one AutoPatcher alone (end of patch(), single
+        # protocol buttons) records the others passively in I=0.
+        for key, autopatcher in autopatchers.items():
+            autopatcher.passive_peers = (
+                lambda key=key: [other for other_key, other in autopatchers.items()
+                                 if other_key != key])
         return cls(autopatchers, daq)
 
     # --------------------------------------------------------------
@@ -157,6 +163,30 @@ class MultiPipettePatcher(TaskController):
         errors = {key: outcomes[key][1] for key in selected if not outcomes[key][0]}
         return results, errors
 
+    def _enter_passive(self, pipette_keys, protocol_name):
+        """Switch ``pipette_keys`` to I=0 (no holding, no injected current) so
+        they can be recorded passively. Returns (pipette keys that switched,
+        their DAQ keys). One that fails is logged and left out."""
+        if not pipette_keys:
+            return [], []
+        switched, errors = self._run_amplifier_workers(
+            pipette_keys, lambda key: self.autopatchers[key].enter_passive())
+        for key, error in errors.items():
+            self.warning(f"{protocol_name}: {key} could not switch to I=0 ({error}); not recorded")
+        keys = [key for key in pipette_keys if key in switched]
+        daq_keys = list(dict.fromkeys(self.autopatchers[key].daq.pipette_key for key in keys))
+        if daq_keys:
+            self.info(f"{', '.join(daq_keys)} passive (I=0), recording Vm during {protocol_name}")
+        return keys, daq_keys
+
+    def _leave_passive(self, pipette_keys, protocol_name):
+        """Put passive pipettes back in the amplifier mode they had before."""
+        _, errors = self._run_amplifier_workers(
+            pipette_keys, lambda key: self.autopatchers[key].leave_passive())
+        for key, error in errors.items():
+            self.error(f"{protocol_name}: could not restore {key}'s amplifier mode ({error}); "
+                       f"check it in MultiClamp Commander")
+
     def run_protocol_matrix(self, selections):
         """Run each selected protocol for all its pipettes at once.
 
@@ -179,7 +209,8 @@ class MultiPipettePatcher(TaskController):
             ]
             if not selected:
                 continue
-
+            passive_keys, passive_daq_keys = self._enter_passive(
+                [key for key in self.autopatchers if key not in selected], protocol_name)
             prepared, prepare_errors = self._run_amplifier_workers(
                 selected, lambda key: self._prepare_protocol(key, protocol_name))
             try:
@@ -189,10 +220,12 @@ class MultiPipettePatcher(TaskController):
                 steps = self._merge_protocol_steps(protocol_name, prepared)
                 daq_keys = list(dict.fromkeys(
                     self.autopatchers[key].daq.pipette_key for key in selected))
+                passive_daq_keys = [key for key in passive_daq_keys if key not in daq_keys]
+                extra = {"passive": passive_daq_keys} if passive_daq_keys else {}
                 for index, (method_name, kwargs) in enumerate(steps):
                     if index:
                         self.sleep(0.25)
-                    getattr(self.daq, method_name)(pipettes=daq_keys, **kwargs)
+                    getattr(self.daq, method_name)(pipettes=daq_keys, **kwargs, **extra)
             finally:
                 # Every selected pipette is cleaned up, including one whose
                 # setup failed partway (it may already be in the protocol's mode).
@@ -200,4 +233,8 @@ class MultiPipettePatcher(TaskController):
                     selected, lambda key: self._finish_protocol(key, protocol_name))
                 for key, error in finish_errors.items():
                     self.error(f"{protocol_name}: amplifier cleanup failed for {key}: {error}")
+                # Passive pipettes go back to their own mode, so their live
+                # test pulse / resistance display works again.
+                if passive_keys:
+                    self._leave_passive(passive_keys, protocol_name)
         self.success_if_requested()

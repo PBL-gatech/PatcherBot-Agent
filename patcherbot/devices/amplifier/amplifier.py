@@ -40,6 +40,20 @@ class Amplifier(TaskController):
         Switch to current clamp mode
         '''
         pass
+
+    def null_current(self):
+        '''
+        Switch to I=0 mode: no current injected, no holding applied, the
+        primary output reports membrane potential.
+        '''
+        pass
+
+    def get_mode(self):
+        '''
+        Current mode: 'voltage clamp', 'current clamp', 'I=0', or None if unknown
+        '''
+        return None
+
     def auto_fast_compensation(self):
         '''
         Automatically set the fast compensation value
@@ -162,6 +176,7 @@ class FakeAmplifier(Amplifier):
 
     def __init__(self):
         self._mode = 'voltage clamp'
+        self.mode = 'voltage clamp'
         self._resistance = 10*1e6
         self._holding = -70  # holding potential for voltage clamp, holding current for current clamp
         self._patching = False
@@ -212,6 +227,16 @@ class FakeAmplifier(Amplifier):
         '''
         self.mode = 'current clamp'
         self.debug('Switching to current clamp mode')
+
+    def null_current(self):
+        '''
+        Switch to I=0 mode
+        '''
+        self.mode = 'I=0'
+        self.debug('Switching to I=0 mode')
+
+    def get_mode(self):
+        return self.mode
 
     def set_holding(self, value):
         '''

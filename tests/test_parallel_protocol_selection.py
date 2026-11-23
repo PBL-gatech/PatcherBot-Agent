@@ -60,6 +60,8 @@ class _ProtocolRunner:
     _finish_protocol = MultiPipettePatcher._finish_protocol
     _merge_protocol_steps = MultiPipettePatcher._merge_protocol_steps
     _run_amplifier_workers = MultiPipettePatcher._run_amplifier_workers
+    _enter_passive = MultiPipettePatcher._enter_passive
+    _leave_passive = MultiPipettePatcher._leave_passive
     run_protocol_matrix = MultiPipettePatcher.run_protocol_matrix
 
     def warning(self, message):

@@ -12,7 +12,7 @@ import qtawesome as qta
 from PyQt5.QtWidgets import QFileDialog, QWidget,QMessageBox
 
 from patcherbot.controller import TaskController
-from patcherbot.utils.multipipette_helper import pipette_color, pipette_key_for, pipette_label
+from patcherbot.utils.multipipette_helper import pipette_color, pipette_key_for, pipette_label, tint
 from patcherbot.gui.tabs.experiment_book_tab import ExperimentBookTab
 from patcherbot.gui.tabs.atlas_widget import AtlasWindow
 from patcherbot.gui.tabs.show_cells import CellListWindow
@@ -254,6 +254,19 @@ class PatchGui(ManipulatorGui):
         )
 
         grid.addWidget(QtWidgets.QLabel("Protocol"), 0, 0)
+        # One frame per pipette column, behind its header and checkboxes:
+        # border = pipette colour, fill = last Locate / Break in / Escape press
+        # on that pipette (see _update_protocol_column). Added before the
+        # widgets so it is drawn underneath them.
+        self.protocol_column_frames = {}
+        for column, pipette_key in enumerate(pipette_keys, start=1):
+            frame = QtWidgets.QFrame()
+            frame.setObjectName(f"protocolColumn_{pipette_key}")
+            grid.addWidget(frame, 0, column, len(protocol_rows) + 1, 1)
+            self.protocol_column_frames[pipette_key] = frame
+            self._update_protocol_column(
+                pipette_key, self.patch_interface.last_patch_button.get(pipette_key))
+        self.patch_interface.patch_button_changed.connect(self._update_protocol_column)
         for column, pipette_key in enumerate(pipette_keys, start=1):
             grid.addWidget(QtWidgets.QLabel(pipette_label(pipette_key)), 0, column, alignment=Qt.AlignCenter)
 
@@ -278,6 +291,22 @@ class PatchGui(ManipulatorGui):
         layout.addWidget(ParamConfig(protocol_config))
         layout.addStretch(1)
         self.add_tab(widget, protocol_config.name)
+
+    # Fill of a pipette's Run Protocols column by the last of these buttons
+    # pressed on it: share of the pipette colour mixed with white.
+    _PROTOCOL_COLUMN_FILL = {None: 0.0, "escape": 0.0, "locate_cell": 0.25, "break_in": 0.5}
+
+    @QtCore.pyqtSlot(str, str)
+    def _update_protocol_column(self, pipette_key, state):
+        frame = self.protocol_column_frames.get(pipette_key)
+        if frame is None:
+            return
+        color = pipette_color(pipette_key)
+        fill = tint(color, self._PROTOCOL_COLUMN_FILL.get(state or None, 0.0))
+        # Scoped to this frame's objectName so the checkboxes keep their style.
+        frame.setStyleSheet(
+            f"QFrame#{frame.objectName()} {{ border: 2px solid {color}; "
+            f"border-radius: 4px; background-color: {fill}; }}")
 
     def close(self):
         self._display_position_timer.stop()

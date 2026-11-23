@@ -151,6 +151,9 @@ PER_PIPETTE_FIELDS = {
     "optogenetic_pulses": None,
     "optogenetic_pulseRange": None,
     "optogenetic_protocol_queue": collections.deque,
+    # Passive (I=0) traces recorded while other pipettes ran a protocol:
+    # list of {"protocol", "time", "vm", "secondary"} (see DAQ._store_passive).
+    "passive_protocol_data": None,
 }
 
 

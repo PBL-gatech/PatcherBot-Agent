@@ -23,8 +23,12 @@ class GraphInterface(TaskInterface):
         pressure: PressureController,
         recording_state_manager,
         laser=None,
+        controller=None,
     ):
         super().__init__()
+        # This pipette's AutoPatcher (controller layer), for data the
+        # controller owns, such as passive recordings.
+        self.controller = controller
         self.amplifier = amplifier
         self.daq = daq
         self.pressure = pressure
@@ -67,6 +71,12 @@ class GraphInterface(TaskInterface):
         # With a PipetteDAQView this is that pipette's packet; with the DAQ
         # itself it defaults to the first pipette.
         return self.daq.get_last_acquisition(pipette_key)
+
+    def pop_passive_data(self):
+        """This pipette's passive (I=0) traces recorded since the last call."""
+        if self.controller is None:
+            return []
+        return self.controller.pop_passive_data()
 
     @command(category='DAQ',
                 description='compute noise metrics from DAQ response')

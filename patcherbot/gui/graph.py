@@ -412,6 +412,61 @@ class HoldingProtocolGraph(ProtocolGraph):
             pipette.ephys_logger.save_ephys_plot(index, self.plotWidget)
 
 
+class PassiveVmGraph(ProtocolGraph):
+    """Membrane potential of pipettes held passive (I=0, no holding) while
+    other pipettes ran a protocol. Each recorded segment is drawn after the
+    previous one and written to its own file."""
+
+    def __init__(self, graph_interface, recording_state_manager: RecordingStateManager,
+                 *, pipette_name: str | None = None):
+        super().__init__(graph_interface, recording_state_manager,
+                         window_title="Passive Vm (I=0, not in protocol)",
+                         y_label="Membrane potential", y_unit="V",
+                         x_label="Time", x_unit="s",
+                         ephys_filename="PassiveVm", pipette_name=pipette_name)
+        self._segment_counts = {}   # (pipette position, sample index) -> files written
+        self._x_offsets = {}        # pipette position -> end time of the last drawn segment
+
+    def update_plot(self):
+        drawn = []
+        for pipette in self.pipettes:
+            segments = pipette.graph_interface.pop_passive_data()
+            if not segments:
+                continue
+            # Segments of one run arrive over several timer ticks: keep the
+            # ones already drawn, and clear only when a new run starts.
+            if self.isHidden():
+                self.setHidden(False)
+            index = self.recording_state_manager.sample_number
+            if index != self._drawn_sample:
+                self.plotWidget.clear()
+                for other in self.pipettes:
+                    other.items = []
+                self._x_offsets = {}
+                self._drawn_sample = index
+            color = pipette.base_color if self.multi_pipette else "k"
+            for segment in segments:
+                time_s, vm = segment["time"], segment["vm"]
+                if not len(time_s):
+                    continue
+                offset = self._x_offsets.get(pipette.position, 0.0)
+                self._plot(pipette, time_s + offset, vm, color)
+                step = float(time_s[1] - time_s[0]) if len(time_s) > 1 else 0.0
+                self._x_offsets[pipette.position] = offset + float(time_s[-1]) + step
+                count_key = (pipette.position, index)
+                number = self._segment_counts.get(count_key, 0)
+                self._segment_counts[count_key] = number + 1
+                pipette.ephys_logger.write_ephys_data(
+                    index, time_s, vm, segment["secondary"], color,
+                    filename_override=(f"PassiveVm{pipette.pipette_slug}_{index}_"
+                                       f"{segment['protocol']}_{number:03d}"))
+            drawn.append(pipette)
+
+        index = self.recording_state_manager.sample_number
+        for pipette in drawn:
+            pipette.ephys_logger.save_ephys_plot(index, self.plotWidget)
+
+
 class OptogeneticBaseGraph(ProtocolGraph):
     def __init__(
         self,
@@ -820,14 +875,22 @@ class PipetteEphysPanel(QWidget):
         self._update_title(totalResistance)
 
         if self.recording_state_manager.is_recording_enabled():
+            # Pressure is written on every row. The live DAQ packet stops
+            # updating while a protocol runs (the test pulse is paused), so a
+            # repeated packet is written as nan resistance with no traces
+            # instead of the old values again.
+            cycle = daq_data.get("cycle")
+            is_new_packet = cycle is None or cycle != getattr(self, "_last_recorded_cycle", None)
+            self._last_recorded_cycle = cycle
+            if is_new_packet:
+                resistance = totalResistance
+                current = list(self.lastrespData) if self.lastrespData is not None else []
+                voltage = list(self.lastReadData) if self.lastReadData is not None else []
+            else:
+                resistance, current, voltage = float("nan"), [], []
             try:
                 self.recorder.write_graph_data(
-                    datetime.now().timestamp(),
-                    pressure,
-                    totalResistance,
-                    list(self.lastrespData) if self.lastrespData is not None else [],
-                    list(self.lastReadData) if self.lastReadData is not None else []
-                )
+                    datetime.now().timestamp(), pressure, resistance, current, voltage)
             except Exception as e:
                 logging.error(f"Error writing graph data for {self.label}: {e}")
 

@@ -194,6 +194,28 @@ class NIDaqSignalPathTests(unittest.TestCase):
                 np.testing.assert_allclose(generated[300:], 0.)  # ending baseline
         self.assertTrue(self.daq._pause_evt.is_set())
 
+    def test_passive_pipette_is_recorded_with_its_command_at_zero(self):
+        self.daq.getVoltageClampSweep(
+            pipettes=["pipette_0"], passive=["pipette_1"],
+            start_voltage=-0.09, end_voltage=-0.05, holding_voltage=-0.07,
+            step_voltage=0.02, wave_freq=100, recordingTime=0.03)
+        ao = next(task for task in self.driver.tasks
+                  if task.outputs and task.out_stream.regen_mode
+                  == daq_module.nidaqmx.constants.RegenerationMode.DONT_ALLOW_REGENERATION)
+        ai = self.driver.starts[self.driver.starts.index(ao) + 1]
+        self.assertEqual(ai.inputs, ['Dev1/ai19', 'Dev1/ai17', 'Dev1/ai23', 'Dev1/ai21'])
+        self.assertEqual(ao.outputs, ['Dev1/ao0', 'Dev1/ao3'])
+        self.assertGreater(len(ao.writes), 1)
+        for write in ao.writes:
+            self.assertTrue(np.any(write[0]) or write is ao.writes[0])   # pipette_0 steps
+            np.testing.assert_array_equal(write[1], 0.)                 # pipette_1 held at 0 V
+        segments = self.daq.pop_passive_data(pipette_key="pipette_1")
+        self.assertEqual(len(segments), 3)                               # one per sweep step
+        self.assertEqual({s["protocol"] for s in segments}, {"voltage_sweep_protocol"})
+        self.assertEqual(len(self.daq.pipette_state("pipette_0").voltage_protocol_data), 3)
+        self.assertEqual(self.daq._zero_ao_keys, frozenset())            # cleared afterwards
+        self.assertTrue(self.daq._pause_evt.is_set())
+
 
 if __name__ == '__main__':
     unittest.main()

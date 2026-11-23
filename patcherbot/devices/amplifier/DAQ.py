@@ -101,6 +101,9 @@ class DAQAcquisitionThread(threading.Thread):
 
                 packets = {}
                 any_fit_ok = False
+                # Counts completed cycles so readers can tell a new packet
+                # from the last one repeated (e.g. while a protocol runs).
+                self._cycle = getattr(self, "_cycle", 0) + 1
                 for pipette_key, data in results.items():
                     (t_r, respData), (_, readData), totalR, memR, accR, memC = data
                     if totalR is None:
@@ -115,7 +118,8 @@ class DAQAcquisitionThread(threading.Thread):
                         "totalResistance":     totalR,
                         "membraneResistance":  memR,
                         "accessResistance":    accR,
-                        "membraneCapacitance": memC
+                        "membraneCapacitance": memC,
+                        "cycle":               self._cycle,
                     }
 
                     # update live attributes even if NaN
@@ -208,6 +212,10 @@ class DAQ(MultiPipetteDevice, TaskController):
                                     state_fields=PER_PIPETTE_FIELDS)
 
         self._optogenetic_queue_lock = threading.Lock()
+        self._passive_lock = threading.Lock()
+        # Pipettes whose AO command is forced to 0 V in protocol tasks (the
+        # passive pipettes of the running protocol; see _ao_block).
+        self._zero_ao_keys = frozenset()
         self._deviceLock = threading.Lock()
         # One protocol call at a time; a call may record several pipettes
         # simultaneously.
@@ -284,6 +292,50 @@ class DAQ(MultiPipetteDevice, TaskController):
             samplesPerSec, recordingTime,
             channels=[name for spec in specs for name in (spec.read, spec.resp)])
         return {key: (data[spec.read], data[spec.resp]) for key, spec in zip(keys, specs)}
+
+    # --------------------------
+    # Passive (I=0) recording
+    # --------------------------
+    # A protocol called with ``passive=[...]`` also records those pipettes in
+    # the same reads. They are expected to be in I=0 (no holding, no injected
+    # current; the controller switches them), their command output is held at
+    # 0 V, and their primary output (membrane potential) is stored raw in
+    # ``passive_protocol_data``; no resistance/capacitance processing.
+
+    def _passive_keys(self, keys, passive):
+        """``passive`` as validated pipette keys that are not in ``keys``."""
+        names = [passive] if isinstance(passive, str) else list(passive or ())
+        result = []
+        for key in names:
+            self.require_pipette(key)
+            if key not in keys and key not in result:
+                result.append(key)
+        return result
+
+    def _store_passive(self, protocol, rate_hz, traces):
+        """Append one passive trace per pipette. ``traces`` is
+        ``{key: (read, resp)}`` in DAQ volts; resp is the I=0 primary output."""
+        for key, (read, resp) in traces.items():
+            resp = np.asarray(resp, dtype=float)
+            entry = {
+                "protocol": protocol,
+                "time": np.arange(resp.size, dtype=float) / float(rate_hz),
+                "vm": resp / self.C_CLAMP_VOLT_PER_VOLT,          # membrane potential (V)
+                "secondary": np.asarray(read, dtype=float).copy(),  # raw DAQ volts
+            }
+            with self._passive_lock:
+                state = self.pipette_state(key)
+                if state.passive_protocol_data is None:
+                    state.passive_protocol_data = []
+                state.passive_protocol_data.append(entry)
+
+    @per_pipette
+    def pop_passive_data(self, pipette_key=None):
+        """Take (and clear) the passive traces recorded for one pipette."""
+        with self._passive_lock:
+            state = self.pipette_state(pipette_key)
+            data, state.passive_protocol_data = state.passive_protocol_data, None
+        return data or []
 
     @per_pipette
     def setCellMode(self, mode: bool, pipette_key=None) -> None:
@@ -495,17 +547,25 @@ class DAQ(MultiPipetteDevice, TaskController):
         ``pipettes`` defaults to the primary pipette only.
         """
         keys = self.resolve_pipettes(pipettes)
+        return self._square_wave_cycle(keys, (), wave_freq, samplesPerSec, dutyCycle,
+                                       amplitude, recordingTime)[0]
+
+    def _square_wave_cycle(self, keys, raw_keys, wave_freq, samplesPerSec, dutyCycle,
+                           amplitude, recordingTime):
+        """One square-wave read covering ``keys`` (processed) and ``raw_keys``
+        (returned unprocessed as ``{key: (read, resp)}``)."""
         with self._deviceLock:
             # Device-specific wrappers (implemented in subclasses)
             self._sendSquareWave(wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime)
-            traces = self._read_pipettes(keys, samplesPerSec, recordingTime)
+            traces = self._read_pipettes(list(keys) + list(raw_keys), samplesPerSec, recordingTime)
 
         # cellMode and conversions are per pipette
-        return {
-            key: self._squareWaveProcessor(np.vstack([read, resp]), samplesPerSec, amplitude,
+        processed = {
+            key: self._squareWaveProcessor(np.vstack(traces[key]), samplesPerSec, amplitude,
                                            sweep_clip=None, pipette_key=key)
-            for key, (read, resp) in traces.items()
+            for key in keys
         }
+        return processed, {key: traces[key] for key in raw_keys}
       
     # --------------------------
     # ABSTRACT (DEVICE-SPECIFIC)
@@ -580,15 +640,19 @@ class DAQ(MultiPipetteDevice, TaskController):
             amplitude: float = 0.5,
             recordingTime: float = 0.025,  # 25 ms period
             max_attempts: int = 15,
-            membrane_hold: float | None = None
+            membrane_hold: float | None = None,
+            passive=(),
     ):
         """Membrane test on the live stream, every requested pipette at once.
 
         Runs square-wave cycles until each pipette has 5 acceptable capacitance
         fits (or ``max_attempts``). Each cycle is ONE read covering every
-        pipette still collecting. The live thread is parked meanwhile but the
-        tasks keep streaming. Returns ``{key: mean capacitance (pF) or None}``.
+        pipette still collecting, plus the ``passive`` pipettes (recorded raw;
+        they are in I=0, which ignores the live test pulse on their command).
+        The live thread is parked meanwhile but the tasks keep streaming.
+        Returns ``{key: mean capacitance (pF) or None}``.
         """
+        passive = self._passive_keys(keys, passive)
         for key in keys:
             self.pipette_state(key).voltage_membrane_test = None
         capacitances = {key: [] for key in keys}
@@ -603,10 +667,11 @@ class DAQ(MultiPipetteDevice, TaskController):
                 if not collecting:
                     break
                 attempts += 1
-                cycle = self.getDataFromSquareWave(
-                    wave_freq, samplesPerSec, dutyCycle, amplitude, recordingTime,
-                    pipettes=collecting,
-                )
+                cycle, passive_traces = self._square_wave_cycle(
+                    collecting, passive, wave_freq, samplesPerSec, dutyCycle, amplitude,
+                    recordingTime)
+                if passive_traces:
+                    self._store_passive("voltage_protocol", samplesPerSec, passive_traces)
                 for key, result in cycle.items():
                     first_any.setdefault(key, result)
                     membrane_capacitance = result[5]
@@ -1216,14 +1281,17 @@ class NiDAQ(DAQ):
         """AO write data for ``keys`` (default: the AO task's pipettes).
 
         ``waves`` is one wave sent to every pipette, or ``{key: wave}`` where
-        a missing/None entry means 0 V on that pipette. Returns a 1-D array
-        for one channel and a (channels x samples) array for several.
+        a missing/None entry means 0 V on that pipette. Pipettes in
+        ``_zero_ao_keys`` (passive during a protocol) always get 0 V.
+        Returns a 1-D array for one channel and a (channels x samples) array
+        for several.
         """
         keys = self._ao_task_keys if keys is None else list(keys)
+        zero = self._zero_ao_keys
         if isinstance(waves, dict):
-            rows = [waves.get(key) for key in keys]
+            rows = [None if key in zero else waves.get(key) for key in keys]
         else:
-            rows = [waves] * len(keys)
+            rows = [None if key in zero else waves for key in keys]
         length = max((len(row) for row in rows if row is not None), default=0)
         rows = [np.zeros(length) if row is None else np.asarray(row, dtype=float) for row in rows]
         return rows[0] if len(rows) == 1 else np.vstack(rows)
@@ -1243,6 +1311,11 @@ class NiDAQ(DAQ):
                             by_channel[self.channel_map[key].resp]])
             for key in keys
         }
+
+    def _split_passive(self, trains, passive):
+        """Split ``{key: [read, resp]}`` into (protocol pipettes, passive {key: (read, resp)})."""
+        passive_traces = {key: (trains[key][0], trains[key][1]) for key in passive if key in trains}
+        return {key: raw for key, raw in trains.items() if key not in passive}, passive_traces
 
     def _read_train(self, exp_samples, timeout=2.0):
         """Wait for one full train and read it for every pipette in the AI task."""
@@ -1657,10 +1730,12 @@ class NiDAQ(DAQ):
             dutyCycle: float = 0.5,
             pulse_recording_time: float = 0.600,
             repeats: int = 4,
+            passive=(),
     ):
         """
         Execute a P/4 leak subtraction sequence prior to a voltage sweep,
-        on every pipette in ``keys`` at once.
+        on every pipette in ``keys`` at once. ``passive`` pipettes are
+        recorded raw in the same reads with their command held at 0 V.
 
         For each sweep target, this generates ``repeats`` square pulses whose
         amplitude is ``-(target - holding) / 4``.  Each pulse uses a 50 % duty
@@ -1678,6 +1753,7 @@ class NiDAQ(DAQ):
         if self.V_CLAMP_VOLT_PER_AMP in (None, 0):
             raise RuntimeError("V_CLAMP_VOLT_PER_AMP must be configured before leak subtraction.")
 
+        passive = self._passive_keys(keys, passive)
         samplesPerSec = int(samplesPerSec)
         dutyCycle = float(dutyCycle)
         pulse_recording_time = float(pulse_recording_time)
@@ -1750,6 +1826,8 @@ class NiDAQ(DAQ):
         pulses_by_target = {key: [[] for _ in range(targets.size)] for key in keys}
 
         try:
+            # Passive pipettes are in the tasks (recorded) with their command at 0 V.
+            self._zero_ao_keys = frozenset(passive)
             # Task setup is inside the try so a rejected setup still restores
             # the live stream (finally below).
             self._setupAcquisitionVoltage(
@@ -1759,7 +1837,7 @@ class NiDAQ(DAQ):
                 recordingTime=pulse_recording_time,
                 exp_samples=exp_samples,
                 buffer_trains=buffer_trains,
-                keys=keys,
+                keys=list(keys) + passive,
             )
 
             first_amp = leak_plan[0]["ao_amplitude"]
@@ -1784,7 +1862,10 @@ class NiDAQ(DAQ):
                         recordingTime=pulse_recording_time,
                     )
 
-                trains = self._read_train(exp_samples)   # every pipette, one read
+                trains, passive_traces = self._split_passive(
+                    self._read_train(exp_samples), passive)   # every pipette, one read
+                if passive_traces:
+                    self._store_passive("voltage_sweep_protocol", samplesPerSec, passive_traces)
                 time_vec = np.linspace(0, total_duration, exp_samples, dtype=float)
                 for key, raw in trains.items():
                     self._squareWaveProcessor(raw, samplesPerSec, pulse["ao_amplitude"], pipette_key=key)
@@ -1800,6 +1881,7 @@ class NiDAQ(DAQ):
                     f"for {pulse['target_voltage'] * 1e3:.0f} mV sweep target."
                 )
         finally:
+            self._zero_ao_keys = frozenset()
             self._close_tasks()
             self.resume_acquisition()
 
@@ -1837,16 +1919,19 @@ class NiDAQ(DAQ):
             wave_freq: int = 4,
             samplesPerSec: int = 50_000,
             dutyCycle: float = 0.5,
-            recordingTime: float = 0.750
+            recordingTime: float = 0.750,
+            passive=(),
     ):
         """
         Run a finite V-clamp sweep on every pipette in ``keys`` at once.
         Returns ``{key: [[time, response, command], ...]}`` processed
-        identically to the membrane-test traces.
+        identically to the membrane-test traces. ``passive`` pipettes are
+        recorded raw in the same reads with their command held at 0 V.
         """
         if step_voltage == 0:
             raise ValueError("step_voltage must be non-zero")
 
+        passive = self._passive_keys(keys, passive)
         samplesPerSec = int(samplesPerSec)
         dutyCycle = float(dutyCycle)
         recordingTime = float(recordingTime)
@@ -1881,6 +1966,8 @@ class NiDAQ(DAQ):
         total_duration = num_samples / samplesPerSec
 
         try:
+            # Passive pipettes are in the tasks (recorded) with their command at 0 V.
+            self._zero_ao_keys = frozenset(passive)
             # Inside the try so a rejected setup still restores the live stream.
             self._setupAcquisitionVoltage(
                 wave_freq=wave_freq,
@@ -1889,7 +1976,7 @@ class NiDAQ(DAQ):
                 recordingTime=recordingTime,
                 exp_samples=exp_samples,
                 buffer_trains=buffer_trains,
-                keys=keys,
+                keys=list(keys) + passive,
             )
 
             if targets.size:
@@ -1908,7 +1995,10 @@ class NiDAQ(DAQ):
                     )
                     self.info(f"Waiting for {target*1000:.0f} mV train…")
 
-                trains = self._read_train(exp_samples)   # every pipette, one read
+                trains, passive_traces = self._split_passive(
+                    self._read_train(exp_samples), passive)   # every pipette, one read
+                if passive_traces:
+                    self._store_passive("voltage_sweep_protocol", samplesPerSec, passive_traces)
                 step_amp_volts = (target - holding_voltage) / self.V_CLAMP_VOLT_PER_VOLT
                 time_vec = np.linspace(0, total_duration, exp_samples, dtype=float)
                 for key, raw in trains.items():
@@ -1919,6 +2009,7 @@ class NiDAQ(DAQ):
                 self.info(f"Captured {target*1000:.0f} mV pulse")
 
         finally:
+            self._zero_ao_keys = frozenset()
             self._close_tasks()
             self.resume_acquisition()
 
@@ -1967,7 +2058,8 @@ class NiDAQ(DAQ):
                                    endCurrentPicoAmp: float | None = None,
                                    stepCurrentPicoAmp: float = 10,
                                    recordingTimeMs: float = 500,
-                                   dutyCycle: float = 0.5):
+                                   dutyCycle: float = 0.5,
+                                   passive=()):
         """
         Run an I-clamp step protocol on every pipette in ``keys`` at once,
         on one continuous stream.
@@ -1975,10 +2067,12 @@ class NiDAQ(DAQ):
         Each pipette gets its own step list (scaled by its own capacitance),
         so in train i every pipette receives its own step; pipettes that have
         run out of steps get 0 V. A pipette without a usable capacitance is
-        skipped (no channels, no data).
+        skipped (no channels, no data). ``passive`` pipettes are recorded raw
+        in the same reads with their command held at 0 V.
 
         Returns ``{key: (list_of_traces, pulses_array, pulse_count)}``.
         """
+        passive = self._passive_keys(keys, passive)
         # ───────── constants ─────────
         samplesPerSec  = 100_000
         dutyCycle      = float(dutyCycle)
@@ -2019,10 +2113,12 @@ class NiDAQ(DAQ):
         self._close_tasks()
 
         try:
+            # Passive pipettes are in the tasks (recorded) with their command at 0 V.
+            self._zero_ao_keys = frozenset(passive)
             # ─ 3. start dedicated tasks (prime buffer = 0 pA test) ──────
             # Inside the try so a rejected setup still restores the live stream.
             self._setupAcquisitionCurrent(recordingTime * 1e3, dutyCycle=dutyCycle,
-                                          keys=active)   # expects ms
+                                          keys=active + passive)   # expects ms
 
             # a) queue FIRST real pulses so they become train #2
             self._sendSquareWaveCurrent(wave_freq, samplesPerSec,
@@ -2041,7 +2137,10 @@ class NiDAQ(DAQ):
                 self.info(f"Waiting for I-clamp train {idx + 1}/{train_count}…")
 
                 # ─── read it: one read for every pipette ────────────
-                trains = self._read_train(exp_samples)
+                trains, passive_traces = self._split_passive(
+                    self._read_train(exp_samples), passive)
+                if passive_traces:
+                    self._store_passive("current_protocol", samplesPerSec, passive_traces)
                 tvec = np.linspace(0, fullRecTime, exp_samples, dtype=float)
                 for key, raw in trains.items():
                     if idx < len(pulses_by_key[key]):
@@ -2051,6 +2150,7 @@ class NiDAQ(DAQ):
 
         finally:
             # ─ 4. restore background stream ────────────────────────
+            self._zero_ao_keys = frozenset()
             self._close_tasks()
             self.resume_acquisition()
 
@@ -2065,10 +2165,12 @@ class NiDAQ(DAQ):
         return results
 
     @multi_pipette_protocol
-    def getDataFromHoldingProtocol(self, keys, *, rate_hz: int = 50_000, duration_s: float = 60.0):
+    def getDataFromHoldingProtocol(self, keys, *, rate_hz: int = 50_000, duration_s: float = 60.0,
+                                   passive=()):
         """
         OLD-STYLE baseline read-out (no command output), every pipette in
-        ``keys`` in the same finite AI task.
+        ``keys`` in the same finite AI task, plus the ``passive`` pipettes
+        (recorded raw; in I=0 the command output has no effect).
 
         • Suspends the membrane-test thread.
         • Builds one finite AI-only task at 50 kS/s for 60 s
@@ -2081,6 +2183,8 @@ class NiDAQ(DAQ):
         {key: np.ndarray [time_s, resp_A, read_V]}
         """
         c = nidaqmx.constants
+        passive = self._passive_keys(keys, passive)
+        task_keys = list(keys) + passive
 
         # -------------------------------------------------- 1. park background
         self.pause_acquisition()
@@ -2090,7 +2194,7 @@ class NiDAQ(DAQ):
 
             # ---------------------------------------------- 2. finite AI task
             ai = nidaqmx.Task()
-            self._add_ai_channels(ai, keys)
+            self._add_ai_channels(ai, task_keys)
             ai.timing.cfg_samp_clk_timing(
                 rate=rate_hz,
                 sample_mode=c.AcquisitionType.FINITE,
@@ -2103,8 +2207,12 @@ class NiDAQ(DAQ):
             ai.stop(); ai.close()
 
             t = np.linspace(0, duration_s, num_samples, dtype=float)
+            rows_by_key, passive_traces = self._split_passive(
+                self._split_rows(raw, task_keys), passive)
+            if passive_traces:
+                self._store_passive("holding_protocol", rate_hz, passive_traces)
             results = {}
-            for key, rows in self._split_rows(raw, keys).items():
+            for key, rows in rows_by_key.items():
                 # Keep unit conversions consistent with other V-clamp protocol paths.
                 state = self.pipette_state(key)
                 state.holding_protocol_data = np.array([
@@ -2127,17 +2235,21 @@ class NiDAQ(DAQ):
         laser,
         protocol_steps: list[dict],
         rate_hz: int = 50_000,
+        passive=(),
     ):
         """
         Modified holding protocol that records only during optogenetic "on"
         steps. Each "on" step is one finite AI task covering every pipette in
         ``keys``, so the laser fires once and every pipette records it.
+        ``passive`` pipettes are recorded raw in the same tasks.
 
         Returns
         -------
         {key: (list[list[np.ndarray]], list[dict])}
             Per pipette: one trace per on-step plus the stimulation timeline.
         """
+        passive = self._passive_keys(keys, passive)
+        task_keys = list(keys) + passive
         if laser is None:
             raise ValueError("laser is required")
         if protocol_steps is None or len(protocol_steps) == 0:
@@ -2194,7 +2306,7 @@ class NiDAQ(DAQ):
                         laser.power_off()
                         continue
 
-                    ai = self._setup_optogenetic_ai_task(rate_hz, num_samples, keys)
+                    ai = self._setup_optogenetic_ai_task(rate_hz, num_samples, task_keys)
                     ai.start()
 
                     # Laser on from 1/3 to 2/3 of the recording window.
@@ -2213,8 +2325,11 @@ class NiDAQ(DAQ):
                     except Exception:
                         pass
 
-                    rows_by_key = self._read_optogenetic_ai(ai, num_samples, duration_s, keys)
+                    rows_by_key, passive_traces = self._split_passive(
+                        self._read_optogenetic_ai(ai, num_samples, duration_s, task_keys), passive)
                     ai = None
+                    if passive_traces:
+                        self._store_passive("optogenetic_protocol", rate_hz, passive_traces)
 
                     t = np.linspace(0, duration_s, num_samples, dtype=float)
                     for key, raw in rows_by_key.items():
@@ -2613,12 +2728,14 @@ class FakeDAQ(DAQ):
             dutyCycle: float = 0.5,
             pulse_recording_time: float = 0.600,
             repeats: int = 4,
+            passive=(),
     ):
         """Average recorded traces for each target in a P/4 leak subtraction sequence."""
         if step_voltage == 0:
             raise ValueError("step_voltage must be non-zero")
         if repeats <= 0:
             raise ValueError("repeats must be positive")
+        passive = self._passive_keys(keys, passive)
         targets = self._trace_targets(start_voltage, end_voltage, step_voltage)
         data_by_key = {key: [] for key in keys}
         leak_steps = []
@@ -2627,8 +2744,13 @@ class FakeDAQ(DAQ):
         for target in targets:
             leak_step = -(target - holding_voltage) / 4.0
             leak_target = holding_voltage + leak_step
-            repeat_reads = [self._read_pipettes(keys, samplesPerSec, pulse_recording_time)
+            repeat_reads = [self._read_pipettes(list(keys) + passive, samplesPerSec,
+                                                pulse_recording_time)
                             for _ in range(repeats)]
+            for read in repeat_reads:
+                if passive:
+                    self._store_passive("voltage_sweep_protocol", samplesPerSec,
+                                        {key: read[key] for key in passive})
             for key in keys:
                 traces = [read[key] for read in repeat_reads]
                 # repeats come from separate reads, which can differ in length
@@ -2675,12 +2797,18 @@ class FakeDAQ(DAQ):
             wave_freq: int = 4,
             samplesPerSec: int = 50_000,
             dutyCycle: float = 0.5,
-            recordingTime: float = 0.750
+            recordingTime: float = 0.750,
+            passive=(),
     ):
+        passive = self._passive_keys(keys, passive)
         targets = self._trace_targets(start_voltage, end_voltage, step_voltage)
         sweeps = {key: [] for key in keys}
         for _ in targets:
-            for key, (command, response) in self._read_pipettes(keys, samplesPerSec, recordingTime).items():
+            reads = self._read_pipettes(list(keys) + passive, samplesPerSec, recordingTime)
+            if passive:
+                self._store_passive("voltage_sweep_protocol", samplesPerSec,
+                                    {key: reads.pop(key) for key in passive})
+            for key, (command, response) in reads.items():
                 sweeps[key].append([
                     self._recorded_time(command.size, samplesPerSec),
                     response,
@@ -2737,7 +2865,8 @@ class FakeDAQ(DAQ):
                                    endCurrentPicoAmp: float | None = None,
                                    stepCurrentPicoAmp: float = 10,
                                    recordingTimeMs: float = 500,
-                                   dutyCycle: float = 0.5):
+                                   dutyCycle: float = 0.5,
+                                   passive=()):
         """Current-step protocol for several pipettes; sweep i is one read.
 
         Pipettes can have different numbers of pulses (the default range
@@ -2745,6 +2874,7 @@ class FakeDAQ(DAQ):
         that still have a pulse i; on hardware the others would get a 0 command.
         Returns ``{key: (sweeps, pulses, pulseRange)}``.
         """
+        passive = self._passive_keys(keys, passive)
         recording_time = float(recordingTimeMs) * 1e-3
         if recording_time <= 0:
             raise ValueError("recordingTimeMs must be positive")
@@ -2757,7 +2887,10 @@ class FakeDAQ(DAQ):
         sweep_count = max(len(pulses) for pulses in pulses_by_key.values())
         for sweep_index in range(sweep_count):
             stepping = [key for key in keys if sweep_index < len(pulses_by_key[key])]
-            traces = self._read_pipettes(stepping, 100_000, recording_time)
+            traces = self._read_pipettes(stepping + passive, 100_000, recording_time)
+            if passive:
+                self._store_passive("current_protocol", 100_000,
+                                    {key: traces.pop(key) for key in passive})
             for key, (command_voltage, response_current) in traces.items():
                 command_current = response_current
                 response_voltage = command_voltage
@@ -2782,9 +2915,14 @@ class FakeDAQ(DAQ):
         return results
 
     @multi_pipette_protocol
-    def getDataFromHoldingProtocol(self, keys, *, rate_hz: int = 50_000, duration_s: float = 60.0):
+    def getDataFromHoldingProtocol(self, keys, *, rate_hz: int = 50_000, duration_s: float = 60.0,
+                                   passive=()):
+        passive = self._passive_keys(keys, passive)
+        reads = self._read_pipettes(list(keys) + passive, rate_hz, duration_s)
+        if passive:
+            self._store_passive("holding_protocol", rate_hz, {key: reads.pop(key) for key in passive})
         results = {}
-        for key, (command, response) in self._read_pipettes(keys, rate_hz, duration_s).items():
+        for key, (command, response) in reads.items():
             sample_count = command.size
             state = self.pipette_state(key)
             hold_voltage = state.holding_voltage

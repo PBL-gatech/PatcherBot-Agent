@@ -19,7 +19,7 @@ from patcherbot.utils.multipipette_helper import pipette_label
 from patcherbot.interface import AutoPatchInterface
 from patcherbot.interface.pipettes import PipetteInterface
 from patcherbot.interface.graph import GraphInterface
-from patcherbot.gui.graph import EPhysGraph, CurrentProtocolGraph, VoltageProtocolGraph, LeakSubtractionGraph, HoldingProtocolGraph, OptogeneticStimProtocolGraph, OptogeneticWavelengthProtocolGraph
+from patcherbot.gui.graph import EPhysGraph, CurrentProtocolGraph, VoltageProtocolGraph, LeakSubtractionGraph, HoldingProtocolGraph, PassiveVmGraph, OptogeneticStimProtocolGraph, OptogeneticWavelengthProtocolGraph
 from patcherbot.gui.patch import PatchGui
 from rig_setup.rig_config import RigConfigError, RigConfigManager
 from rig_setup.rig_selector import RigSelectorDialog
@@ -113,6 +113,7 @@ def main():
             autopatcher.pressure,
             recording_state_manager,
             laser=laser,
+            controller=autopatcher,
         )
         for pipette_key, autopatcher in patch_controller.autopatchers.items()
     }
@@ -134,6 +135,7 @@ def main():
         VoltageProtocolGraph,
         LeakSubtractionGraph,
         HoldingProtocolGraph,
+        PassiveVmGraph,
     )
     protocol_graphs = [
         graph_type(pipette_graph_interfaces, recording_state_manager)

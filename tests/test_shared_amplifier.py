@@ -367,6 +367,7 @@ class ProtocolMatrixCleanupTests(unittest.TestCase):
             autopatchers={key: SimpleNamespace(amplifier_group=object()) for key in keys},
             PROTOCOL_NAMES=MultiPipettePatcher.PROTOCOL_NAMES,
             daq=SimpleNamespace(getDataFromVoltageProtocol=lambda **kw: daq_calls.append(kw)),
+            _enter_passive=lambda pipette_keys, protocol_name: ([], []),
             error=lambda message: None,
             abort_if_requested=lambda: None,
             success_if_requested=lambda: None,

@@ -27,6 +27,9 @@ class AutoPatchInterface(TaskInterface):
     '''
     state_press_tally_changed = QtCore.pyqtSignal(object)
     origin_saved = QtCore.pyqtSignal(object, object)
+    # (pipette_key, state): Locate cell / Break in / Escape cell was pressed
+    # for that pipette (state is one of PATCH_BUTTON_STATES).
+    patch_button_changed = QtCore.pyqtSignal(str, str)
 
     def __init__(
         self,
@@ -88,6 +91,9 @@ class AutoPatchInterface(TaskInterface):
             for pipette_key in self.autopatchers
         }
 
+        # Most recent of locate_cell / break_in / escape pressed per pipette.
+        self.last_patch_button = {pipette_key: None for pipette_key in self.autopatchers}
+
         self.is_selecting_cells = False
         self.is_selecting_corners = False
         # One queue of cells per pipette; ``cells_to_patch`` is the active one.
@@ -148,9 +154,17 @@ class AutoPatchInterface(TaskInterface):
         """Commit a successful save after the GUI confirms its experiment."""
         self.origins = dict(record["origins_um"])
 
+    # Buttons whose most recent press per pipette is shown as the colour of
+    # that pipette's column in the Run Protocols grid (display only).
+    PATCH_BUTTON_STATES = ("locate_cell", "break_in", "escape")
+
     def _record_state_press(self, state):
         counts = self.recording_state_manager.increment_state_press(state)
         self.state_press_tally_changed.emit(counts)
+        if state in self.PATCH_BUTTON_STATES:
+            # The button acts on the active pipette.
+            self.last_patch_button[self.active_pipette] = state
+            self.patch_button_changed.emit(self.active_pipette, state)
         return counts
 
     def _protocol_holding_parameters(self):

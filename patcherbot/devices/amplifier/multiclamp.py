@@ -570,6 +570,17 @@ class MultiClampChannel(Amplifier):
                                        ctypes.byref(self.last_error)):
             self.check_error()
 
+    _MODE_NAMES = {0: "voltage clamp", 1: "current clamp", 2: "I=0"}
+
+    @needs_select
+    def get_mode(self):
+        """'voltage clamp', 'current clamp' or 'I=0' (MCCMSG_GetMode)."""
+        mode = ctypes.c_uint(0)
+        if not self.dll.MCCMSG_GetMode(self.msg_handler, ctypes.byref(mode),
+                                       ctypes.byref(self.last_error)):
+            self.check_error()
+        return self._MODE_NAMES.get(mode.value)
+
     # **** Voltage clamp ****
     @needs_select
     def switch_holding(self, enable): # True if voltage is clamped
