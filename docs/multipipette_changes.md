@@ -331,8 +331,9 @@ These are display effects. None of them means the samples themselves are out of 
   - optogenetic stim/wavelength windows **per pipette** ([L137](../patch_gui.py#L137)).
 - **Protocol windows ([gui/graph.py](../patcherbot/gui/graph.py)):**
   - [`ProtocolGraph`](../patcherbot/gui/graph.py#L77) takes one `GraphInterface` or a `{label: GraphInterface}` dict. [`_PipetteTraces`](../patcherbot/gui/graph.py#L57) holds each pipette's data source, items and its own `EPhysLogger` (files stay per pipette: `<Protocol>_pipette_<n>`).
-  - Pipette 0 is drawn in blue shades, pipette 1 in orange ([`PIPETTE_GRADIENTS`](../patcherbot/gui/graph.py#L44)), with a legend.
-  - A new sample number clears the plot.
+  - Each pipette has its own panel, side by side, titled in its colour: pipette 0 in blue shades, pipette 1 in orange ([`PIPETTE_GRADIENTS`](../patcherbot/gui/graph.py#L44)). A panel is shown only once it has data in the current run. Each pipette's saved PNG is its own panel.
+  - A pipette that sat the protocol out (I=0) shows its passive Vm in its panel of that protocol's window, overlaid on the protocol's time axis, with a "Membrane potential" y axis. There is no separate Passive Vm window. [`PassiveRouter`](../patcherbot/gui/graph.py) is the only reader of the popped passive data: it writes each segment's `PassiveVm_<pipette>_<n>_<protocol>_<NNN>.csv`, then sends it to the window whose `PASSIVE_PROTOCOLS` contains the segment's tag (`current_protocol`, `voltage_protocol`/`voltage_sweep_protocol`, `leak_subtraction`, `holding_protocol`). `optogenetic_protocol` passives are saved only.
+  - A new sample number clears every panel.
   - The voltage window marks unfit membrane tests ([`_show_fit_state`](../patcherbot/gui/graph.py#L319)).
   - Windows poll every 1.5 s.
 - **Live window:**

@@ -20,7 +20,7 @@ from patcherbot.utils.multipipette_helper import pipette_label
 from patcherbot.interface import AutoPatchInterface
 from patcherbot.interface.pipettes import PipetteInterface
 from patcherbot.interface.graph import GraphInterface
-from patcherbot.gui.graph import EPhysGraph, CurrentProtocolGraph, VoltageProtocolGraph, LeakSubtractionGraph, HoldingProtocolGraph, PassiveVmGraph, OptogeneticStimProtocolGraph, OptogeneticWavelengthProtocolGraph
+from patcherbot.gui.graph import EPhysGraph, CurrentProtocolGraph, VoltageProtocolGraph, LeakSubtractionGraph, HoldingProtocolGraph, PassiveRouter, OptogeneticStimProtocolGraph, OptogeneticWavelengthProtocolGraph
 from patcherbot.gui.patch import PatchGui
 from rig_setup.rig_config import RigConfigError, RigConfigManager
 from rig_setup.rig_selector import RigSelectorDialog
@@ -132,19 +132,22 @@ def main():
     pipette_controller.active_pipette_changed.connect(graphs.select_pipette_key)
     graphs.select_pipette_key(pipette_controller.active_pipette)
 
-    # One window per protocol showing every pipette (pipette 0 blue,
-    # pipette 1 orange); data files are still written per pipette.
+    # One window per protocol with a panel per pipette, side by side
+    # (pipette 0 blue, pipette 1 orange); data files are still written per
+    # pipette. A pipette that sat the protocol out shows its passive (I=0)
+    # Vm in its panel, routed there by the PassiveRouter.
     combined_graph_types = (
         CurrentProtocolGraph,
         VoltageProtocolGraph,
         LeakSubtractionGraph,
         HoldingProtocolGraph,
-        PassiveVmGraph,
     )
     protocol_graphs = [
         graph_type(pipette_graph_interfaces, recording_state_manager)
         for graph_type in combined_graph_types
     ]
+    passive_router = PassiveRouter(pipette_graph_interfaces, recording_state_manager,
+                                   windows=protocol_graphs)
     # Optogenetic windows stay one per pipette.
     protocol_graphs += [
         graph_type(graph_interface, recording_state_manager, pipette_name=pipette_name)

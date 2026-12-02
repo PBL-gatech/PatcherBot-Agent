@@ -20,6 +20,7 @@ __all__ = [
     "VoltageProtocolGraph",
     "LeakSubtractionGraph",
     "HoldingProtocolGraph",
+    "PassiveRouter",
     "OptogeneticStimProtocolGraph",
     "OptogeneticWavelengthProtocolGraph",
     "NoiseGraph",
@@ -55,6 +56,11 @@ class _PipetteTraces:
                                         recording_state_manager=recording_state_manager)
         self.items = []
         self.latest = None
+        # Widgets of this pipette's column (built by ProtocolGraph).
+        self.plot = None
+        self.title = None
+        self.column = None
+        self.passive = False     # showing passive Vm (I=0) in this run
 
     @property
     def base_color(self):
@@ -62,6 +68,11 @@ class _PipetteTraces:
 
 
 class ProtocolGraph(QWidget):
+    # Passive (I=0) recording tags (DAQ._store_passive) this window shows in
+    # the panel of a pipette that sat the protocol out. Filled in by subclasses.
+    PASSIVE_PROTOCOLS = frozenset()
+    PASSIVE_Y_LABEL = ("Membrane potential", "V")
+
     def __init__(self, graph_interface: "GraphInterface | dict[str, GraphInterface]",
                  recording_state_manager: RecordingStateManager,
                  window_title: str, y_label: str, y_unit: str,
@@ -70,7 +81,7 @@ class ProtocolGraph(QWidget):
         """
         :param graph_interface: one GraphInterface, or an ordered
             ``{label: GraphInterface}`` dict to draw several pipettes in this
-            window (first entry blue, second orange, with a legend).
+            window, side by side, one panel each (first blue, second orange).
         """
         super().__init__()
         self.recording_state_manager = recording_state_manager
@@ -99,24 +110,36 @@ class ProtocolGraph(QWidget):
         if not self.multi_pipette and first.label:
             window_title = f"{window_title} - {first.label}"
         self.setWindowTitle(window_title)
-        layout = QVBoxLayout()
+        self._y_label = (y_label, y_unit)
 
-        # Create and configure the PlotWidget
-        self.plotWidget = PlotWidget()
-        self.plotWidget.setBackground("w")
-        self.plotWidget.getAxis("left").setPen("k")
-        self.plotWidget.getAxis("bottom").setPen("k")
-        self.plotWidget.setLabel("left", y_label, units=y_unit)
-        self.plotWidget.setLabel("bottom", x_label, units=x_unit)
-        layout.addWidget(self.plotWidget)
-
-        # Colour key: one entry per pipette (not tied to any plotted trace).
-        self.legend = None
-        self._legend_samples = {}
-        if self.multi_pipette:
-            self.legend = self.plotWidget.addLegend()
-            for pipette in self.pipettes:
-                self._set_legend_label(pipette, pipette.label)
+        # One column (title + plot) per pipette, side by side. A single
+        # pipette gets just the plot, as before.
+        layout = QHBoxLayout()
+        for pipette in self.pipettes:
+            pipette.plot = PlotWidget()
+            pipette.plot.setBackground("w")
+            pipette.plot.getAxis("left").setPen("k")
+            pipette.plot.getAxis("bottom").setPen("k")
+            pipette.plot.setLabel("left", y_label, units=y_unit)
+            pipette.plot.setLabel("bottom", x_label, units=x_unit)
+            if not self.multi_pipette:
+                pipette.column = pipette.plot
+                layout.addWidget(pipette.plot)
+                continue
+            pipette.title = QLabel()
+            pipette.title.setAlignment(Qt.AlignCenter)
+            pipette.title.setStyleSheet(f"font-weight: bold; color: {pipette.base_color};")
+            pipette.column = QWidget()
+            column_layout = QVBoxLayout(pipette.column)
+            column_layout.setContentsMargins(0, 0, 0, 0)
+            column_layout.addWidget(pipette.title)
+            column_layout.addWidget(pipette.plot)
+            # Columns share the window's width rather than widening it.
+            pipette.column.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            layout.addWidget(pipette.column, 1)
+            self._set_panel_title(pipette, pipette.label)
+        # The first pipette's plot, for single-pipette windows (optogenetic).
+        self.plotWidget = first.plot
 
         self.latestDisplayedData = None
         self._drawn_sample = None
@@ -138,36 +161,65 @@ class ProtocolGraph(QWidget):
             logging.info(f"{window_title} Timer not active")
 
     # ----- helpers shared by the protocol windows -----
-    def _set_legend_label(self, pipette, text):
-        if self.legend is None:
+    def _set_panel_title(self, pipette, text):
+        if pipette.title is not None:
+            pipette.title.setText(text)
+
+    def _begin_run(self, index):
+        """Show the window; on a new protocol run, empty every panel. In a
+        multi-pipette window panels stay hidden until they get data."""
+        if self.isHidden():
+            self.setHidden(False)
+        if index == self._drawn_sample:
             return
-        old = self._legend_samples.pop(pipette.position, None)
-        if old is not None:
-            self.legend.removeItem(old)
-        sample = PlotDataItem(pen=mkPen(pipette.base_color, width=3))
-        self.legend.addItem(sample, text)
-        self._legend_samples[pipette.position] = sample
+        for pipette in self.pipettes:
+            pipette.plot.clear()
+            pipette.items = []
+            if self.multi_pipette:
+                pipette.column.setVisible(False)
+        self._drawn_sample = index
+
+    def _show_panel(self, pipette, passive):
+        """Show ``pipette``'s panel, labelled for protocol data or passive Vm."""
+        pipette.column.setVisible(True)
+        if passive == pipette.passive:
+            return
+        pipette.passive = passive
+        y_label, y_unit = self.PASSIVE_Y_LABEL if passive else self._y_label
+        pipette.plot.setLabel("left", y_label, units=y_unit)
+        self._set_panel_title(
+            pipette, f"{pipette.label} · passive Vm (I=0)" if passive else pipette.label)
 
     def _start_pipette_update(self, pipette):
         """Show the window, clear the previous run, and drop this pipette's old traces."""
-        if self.isHidden():
-            self.setHidden(False)
         index = self.recording_state_manager.sample_number
-        if index != self._drawn_sample:
-            # A new protocol run: start from an empty plot.
-            self.plotWidget.clear()
-            for other in self.pipettes:
-                other.items = []
-            self._drawn_sample = index
+        self._begin_run(index)
         for item in pipette.items:
-            self.plotWidget.removeItem(item)
+            pipette.plot.removeItem(item)
         pipette.items = []
+        self._show_panel(pipette, passive=False)
         return index
 
     def _plot(self, pipette, x, y, pen):
-        item = self.plotWidget.plot(x, y, pen=pen)
+        item = pipette.plot.plot(x, y, pen=pen)
         pipette.items.append(item)
         return item
+
+    def draw_passive(self, pipette_label, segments, index):
+        """Draw passive (I=0) Vm segments of ``pipette_label`` recorded during
+        this window's protocol, overlaid on the protocol's time axis (each
+        segment starts at 0, like the protocol's own trains). Segments of one
+        run arrive over several calls and accumulate. Returns the panel drawn
+        on (for saving), or None if this window doesn't show that pipette."""
+        pipette = next((p for p in self.pipettes if p.label == pipette_label), None)
+        if pipette is None:
+            return None
+        self._begin_run(index)
+        self._show_panel(pipette, passive=True)
+        for segment in segments:
+            if len(segment["time"]):
+                self._plot(pipette, segment["time"], segment["vm"], pipette.base_color)
+        return pipette.plot
 
     def update_plot(self):
         """This method should be overridden by subclasses."""
@@ -175,6 +227,8 @@ class ProtocolGraph(QWidget):
 
 
 class CurrentProtocolGraph(ProtocolGraph):
+    PASSIVE_PROTOCOLS = frozenset({"current_protocol"})
+
     def __init__(self, graph_interface, recording_state_manager: RecordingStateManager,
                  *, pipette_name: str | None = None):
         super().__init__(graph_interface, recording_state_manager,
@@ -211,16 +265,18 @@ class CurrentProtocolGraph(ProtocolGraph):
             if len(data) >= color_range:
                 finished.append(pipette)
 
-        # Save after every pipette is drawn, so each saved plot shows them all.
+        # Each pipette's saved plot is its own panel.
         for pipette in finished:
             pipette.ephys_logger.save_ephys_plot(self.recording_state_manager.sample_number,
-                                                 self.plotWidget)
+                                                 pipette.plot)
             pipette.graph_interface.daq.current_protocol_data = None  # Reset after saving
             pipette.latest = None
         self.latestDisplayedData = [pipette.latest for pipette in self.pipettes]
 
 
 class VoltageProtocolGraph(ProtocolGraph):
+    PASSIVE_PROTOCOLS = frozenset({"voltage_protocol", "voltage_sweep_protocol"})
+
     def __init__(self, graph_interface, recording_state_manager: RecordingStateManager,
                  *, pipette_name: str | None = None):
         super().__init__(graph_interface, recording_state_manager,
@@ -292,13 +348,13 @@ class VoltageProtocolGraph(ProtocolGraph):
             daq.vclamp_steps = None
             daq.vclamp_hold_value = None
 
-        # Save after every pipette is drawn, so each saved plot shows them all.
+        # Each pipette's saved plot is its own panel.
         index = self.recording_state_manager.sample_number
         for pipette, filename_override in drawn:
             if filename_override is None:
-                pipette.ephys_logger.save_ephys_plot(index, self.plotWidget)
+                pipette.ephys_logger.save_ephys_plot(index, pipette.plot)
             else:
-                pipette.ephys_logger.save_ephys_plot(index, self.plotWidget,
+                pipette.ephys_logger.save_ephys_plot(index, pipette.plot,
                                                      filename_override=filename_override)
         if drawn:
             self.latestDisplayedData = len(drawn)
@@ -308,13 +364,15 @@ class VoltageProtocolGraph(ProtocolGraph):
         is then the first, unfit one)."""
         suffix = "" if fit_ok else " (no Cm fit)"
         if self.multi_pipette:
-            self._set_legend_label(pipette, f"{pipette.label}{suffix}")
+            self._set_panel_title(pipette, f"{pipette.label}{suffix}")
         else:
             base = self.window_title + (f" - {pipette.label}" if pipette.label else "")
             self.setWindowTitle(base + suffix)
 
 
 class LeakSubtractionGraph(ProtocolGraph):
+    PASSIVE_PROTOCOLS = frozenset({"leak_subtraction"})
+
     def __init__(self, graph_interface, recording_state_manager: RecordingStateManager,
                  *, pipette_name: str | None = None):
         super().__init__(
@@ -362,13 +420,15 @@ class LeakSubtractionGraph(ProtocolGraph):
         index = self.recording_state_manager.sample_number
         for pipette in drawn:
             pipette.ephys_logger.save_ephys_plot(
-                index, self.plotWidget,
+                index, pipette.plot,
                 filename_override=f"{pipette.file_prefix}LeakSubtraction_{index}")
         if drawn:
             self.latestDisplayedData = len(drawn)
 
 
 class HoldingProtocolGraph(ProtocolGraph):
+    PASSIVE_PROTOCOLS = frozenset({"holding_protocol"})
+
     def __init__(self, graph_interface, recording_state_manager: RecordingStateManager,
                  *, pipette_name: str | None = None):
         super().__init__(graph_interface, recording_state_manager,
@@ -395,62 +455,67 @@ class HoldingProtocolGraph(ProtocolGraph):
 
         index = self.recording_state_manager.sample_number
         for pipette in drawn:
-            pipette.ephys_logger.save_ephys_plot(index, self.plotWidget)
+            pipette.ephys_logger.save_ephys_plot(index, pipette.plot)
 
 
-class PassiveVmGraph(ProtocolGraph):
-    """Membrane potential of pipettes held passive (I=0, no holding) while
-    other pipettes ran a protocol. Each recorded segment is drawn after the
-    previous one and written to its own file."""
+class PassiveRouter(QtCore.QObject):
+    """Collects the passive (I=0) Vm recorded for pipettes that sat a protocol
+    out, saves each segment to its own file, and draws it in that pipette's
+    panel of the protocol window that registered the segment's protocol tag
+    (``ProtocolGraph.PASSIVE_PROTOCOLS``). Passive data is popped (taken
+    once), so this is its only reader. Segments no window shows (e.g.
+    optogenetic) are saved only."""
 
-    def __init__(self, graph_interface, recording_state_manager: RecordingStateManager,
-                 *, pipette_name: str | None = None):
-        super().__init__(graph_interface, recording_state_manager,
-                         window_title="Passive Vm (I=0, not in protocol)",
-                         y_label="Membrane potential", y_unit="V",
-                         x_label="Time", x_unit="s",
-                         ephys_filename="PassiveVm", pipette_name=pipette_name)
-        self._segment_counts = {}   # (pipette position, sample index) -> files written
-        self._x_offsets = {}        # pipette position -> end time of the last drawn segment
+    def __init__(self, graph_interfaces: "dict[str, GraphInterface]",
+                 recording_state_manager: RecordingStateManager, windows=(),
+                 update_dt_ms=1500):
+        super().__init__()
+        self.recording_state_manager = recording_state_manager
+        self.color = "k"
+        self.pipettes = {}   # label -> (graph_interface, slug, ephys_logger)
+        for label, interface in graph_interfaces.items():
+            slug = "" if label is None else "_" + "_".join(str(label).strip().lower().split())
+            logger = EPhysLogger(ephys_filename=f"PassiveVm{slug}",
+                                 recording_state_manager=recording_state_manager)
+            self.pipettes[label] = (interface, slug, logger)
+        self._windows = {}          # protocol tag -> ProtocolGraph
+        for window in windows:
+            self.register(window)
+        self._segment_counts = {}   # (label, sample index) -> files written
 
-    def update_plot(self):
-        drawn = []
-        for pipette in self.pipettes:
-            segments = pipette.graph_interface.pop_passive_data()
+        self.updateTimer = QtCore.QTimer()
+        self.updateTimer.timeout.connect(self.update)
+        self.updateTimer.start(update_dt_ms)
+
+    def register(self, window):
+        for protocol in window.PASSIVE_PROTOCOLS:
+            self._windows[protocol] = window
+
+    def update(self):
+        index = self.recording_state_manager.sample_number
+        for label, (interface, slug, logger) in self.pipettes.items():
+            segments = interface.pop_passive_data()
             if not segments:
                 continue
-            # Segments of one run arrive over several timer ticks: keep the
-            # ones already drawn, and clear only when a new run starts.
-            if self.isHidden():
-                self.setHidden(False)
-            index = self.recording_state_manager.sample_number
-            if index != self._drawn_sample:
-                self.plotWidget.clear()
-                for other in self.pipettes:
-                    other.items = []
-                self._x_offsets = {}
-                self._drawn_sample = index
-            color = pipette.base_color if self.multi_pipette else "k"
+            by_protocol = {}
             for segment in segments:
-                time_s, vm = segment["time"], segment["vm"]
-                if not len(time_s):
+                if not len(segment["time"]):
                     continue
-                offset = self._x_offsets.get(pipette.position, 0.0)
-                self._plot(pipette, time_s + offset, vm, color)
-                step = float(time_s[1] - time_s[0]) if len(time_s) > 1 else 0.0
-                self._x_offsets[pipette.position] = offset + float(time_s[-1]) + step
-                count_key = (pipette.position, index)
+                count_key = (label, index)
                 number = self._segment_counts.get(count_key, 0)
                 self._segment_counts[count_key] = number + 1
-                pipette.ephys_logger.write_ephys_data(
-                    index, time_s, vm, segment["secondary"], color,
-                    filename_override=(f"PassiveVm{pipette.pipette_slug}_{index}_"
-                                       f"{segment['protocol']}_{number:03d}"))
-            drawn.append(pipette)
-
-        index = self.recording_state_manager.sample_number
-        for pipette in drawn:
-            pipette.ephys_logger.save_ephys_plot(index, self.plotWidget)
+                logger.write_ephys_data(
+                    index, segment["time"], segment["vm"], segment["secondary"], self.color,
+                    filename_override=f"PassiveVm{slug}_{index}_{segment['protocol']}_{number:03d}")
+                by_protocol.setdefault(segment["protocol"], []).append(segment)
+            for protocol, protocol_segments in by_protocol.items():
+                window = self._windows.get(protocol)
+                if window is None:
+                    continue
+                panel = window.draw_passive(label, protocol_segments, index)
+                if panel is not None:
+                    logger.save_ephys_plot(
+                        index, panel, filename_override=f"PassiveVm{slug}_{index}_{protocol}")
 
 
 class OptogeneticBaseGraph(ProtocolGraph):

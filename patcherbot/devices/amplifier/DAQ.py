@@ -1880,7 +1880,7 @@ class NiDAQ(DAQ):
                 trains, passive_traces = self._split_passive(
                     self._read_train(exp_samples), passive)   # every pipette, one read
                 if passive_traces:
-                    self._store_passive("voltage_sweep_protocol", samplesPerSec, passive_traces)
+                    self._store_passive("leak_subtraction", samplesPerSec, passive_traces)
                 time_vec = np.linspace(0, total_duration, exp_samples, dtype=float)
                 for key, raw in trains.items():
                     self._squareWaveProcessor(raw, samplesPerSec, pulse["ao_amplitude"], pipette_key=key)
@@ -2771,7 +2771,7 @@ class FakeDAQ(DAQ):
                             for _ in range(repeats)]
             for read in repeat_reads:
                 if passive:
-                    self._store_passive("voltage_sweep_protocol", samplesPerSec,
+                    self._store_passive("leak_subtraction", samplesPerSec,
                                         {key: read[key] for key in passive})
             for key in keys:
                 traces = [read[key] for read in repeat_reads]
