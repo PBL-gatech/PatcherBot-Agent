@@ -172,7 +172,7 @@ These are display effects. None of them means the samples themselves are out of 
 - **Check:** every producer of a pipette key goes through `pipette_key_for`. The remaining exceptions are in §7 (P15).
 
 ### 5.2 Rig configuration and builder: [rig_config.py](../rig_setup/rig_config.py)
-- **Slot lists:** [`SHARED_DEVICE_SLOTS`](../rig_setup/rig_config.py#L47) and [`PIPETTE_DEVICE_SLOTS`](../rig_setup/rig_config.py#L59) (`pipette_controller`, `pipette_camera`, `pressure`, `amplifier`). [`DEVICE_SLOTS`](../rig_setup/rig_config.py#L66) puts the pipette slots first, so the DAQ is built after them. The DAQ is shared: exactly one per rig.
+- **Slot lists:** [`SHARED_DEVICE_SLOTS`](../rig_setup/rig_config.py#L47) and [`PIPETTE_DEVICE_SLOTS`](../rig_setup/rig_config.py#L61) (`pipette_controller`, `pressure`, `amplifier`). [`DEVICE_SLOTS`](../rig_setup/rig_config.py#L68) puts the pipette slots first, so the DAQ is built after them. The DAQ is shared: exactly one per rig. `pipette_camera` is also shared: the rig has the main microscope camera plus one auxiliary camera that sees all the pipettes, never one camera per pipette.
 - **[`build_devices`](../rig_setup/rig_config.py#L593):**
   - takes `active_pipette_count`, validated against `pipette_count`;
   - a per-pipette **list** is cut to the first N ([L634](../rig_setup/rig_config.py#L634)) and stored as `{pipette_key_for(i): device}` ([L652](../rig_setup/rig_config.py#L652));
@@ -247,6 +247,7 @@ These are display effects. None of them means the samples themselves are out of 
 - **[Constructor](../patcherbot/devices/amplifier/DAQ.py#L1298):**
   - `channels=[{"read","resp","cmd"}, ...]` with full physical names, one per pipette, **or** the legacy six params (extra pipettes share one set, with a warning). Both forms, or neither, raise `ValueError`.
   - [`_check_single_task_devices`](../patcherbot/devices/amplifier/DAQ.py#L1371) warns if the AI channels span unsynchronised devices.
+  - `current_protocol_rate` (default 100000 S/s) is the I-clamp protocol's rate, set per rig in `daq.params`. The prime, every train and every read use it, and the protocol raises if the prime length differs from a train (a mismatch frames every read half a train late). The AI task holds 2 channels per pipette, so rate × 2 × pipettes must fit the AI module. Waynesboro uses 50000.
   - It then builds the live tasks and starts the live thread at 40 Hz / 50 kS/s / 25 ms, `interval=0`.
 - **Task helpers:**
   - [`_start_trigger_terminal`](../patcherbot/devices/amplifier/DAQ.py#L1380): first AI channel's device, chassis rule for cDAQ.

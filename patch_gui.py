@@ -55,18 +55,12 @@ def main():
     microscope = rig_devices["microscope"]
     camera = rig_devices["camera"]
 
-    def primary_device(device_or_devices):
-        """Return the first selected device for legacy single-device GUI APIs."""
-        if isinstance(device_or_devices, dict):
-            return next(iter(device_or_devices.values()))
-        return device_or_devices
-
     # Ensure camera has refs if it needs them
     if isinstance(camera, FakeCalCamera):
         camera.stageManip = rig_devices["stage_controller"]
         camera.set_pipette_manipulators(rig_devices["pipette_controller"])
         camera.cellSorterManip = rig_devices["cell_sorter_manipulator"]
-    pipette_camera = primary_device(rig_devices["pipette_camera"])
+    pipette_camera = rig_devices["pipette_camera"]
     unit = rig_devices["pipette_unit"]
     cellSorterManip = rig_devices["cell_sorter_manipulator"]
     cellSorterController = rig_devices["cell_sorter_controller"]

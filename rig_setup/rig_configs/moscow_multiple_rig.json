@@ -48,16 +48,10 @@
       "class": "patcherbot.devices.camera.pcocamera.PcoCamera",
       "params": {}
     },
-    "pipette_camera": [
-      {
-        "class": "patcherbot.devices.camera.camera.FakeCamera",
-        "params": {}
-      },
-      {
-        "class": "patcherbot.devices.camera.camera.FakeCamera",
-        "params": {}
-      }
-    ],
+    "pipette_camera": {
+      "class": "patcherbot.devices.camera.camera.FakeCamera",
+      "params": {}
+    },
     "cell_sorter_controller": {
       "class": "patcherbot.devices.cellsorter.CellSorter.FakeCellSorterController",
       "params": {}

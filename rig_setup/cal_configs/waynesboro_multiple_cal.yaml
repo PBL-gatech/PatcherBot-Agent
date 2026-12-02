@@ -1,0 +1,50 @@
+position_update: 1000
+autofocus_dist: 15
+stage_diag_move: 500
+frame_lag: 4
+pipette_diag_move: 200
+microscope_units_per_um: 5.0
+home_position_delta_um: -250
+native_zero: 1997.0
+native_per_mbar: 4.9208
+reader_offset: 512.64
+reader_scale: 0.3925
+pipette_detector_type: yolo1
+pipette_detector_device: auto
+pipette_detector_model: pipetteDetectorNet.pt
+pipette_focuser_model: WaynesBoroPipetteFocuserNet.onnx
+use_ai_features: false
+# Pressure calibration above applies to the real controller (pressure[0]) only;
+# pressure[1] is a FakePressureController.
+# ---------------------------------------------------------------------------
+# Per-pipette geometry (pipette_0, pipette_1). Every selected pipette needs all
+# seven values below; the top-level pipette_z_rotation/stage_*_axis_flip/...
+# are NOT used once this section exists. Format and meaning:
+# docs/multipipette_changes.md section 12.2.
+# A stage move s becomes the pipette move  k * Rz(pipette_z_rotation) * flips * s
+# Home/safe/bath positions are saved per pipette at runtime.
+# ---------------------------------------------------------------------------
+collision_guard_enabled: true
+pipettes:
+  pipette_0:                      # existing Sensapex manipulator (deviceID in rig json)
+    # Copied from ibb_cal.yaml (single-pipette Waynesboro calibration).
+    stage_x_axis_flip: false
+    stage_y_axis_flip: true
+    pipette_z_rotation: -21.43
+    pipette_y_rotation: 0
+    pipette_k_scale: 1.0
+    clean_move_order: [x, y, z]
+    safe_position_delta_um: -6000
+  pipette_1:                      # second Sensapex manipulator
+    # TODO: PLACEHOLDER copied from pipette_0 -- MUST be measured before use.
+    # If this manipulator is mounted opposite pipette_0 it is likely mirrored
+    # (different stage_*_axis_flip, rotation ~180 deg off). Fit with Follow
+    # Stage trials the way Norwich pipette_1 was. While it matches pipette_0
+    # the loader warns "same pipette_z_rotation" at startup.
+    stage_x_axis_flip: false
+    stage_y_axis_flip: true
+    pipette_z_rotation: -21.43
+    pipette_y_rotation: 0
+    pipette_k_scale: 1.0
+    clean_move_order: [x, y, z]
+    safe_position_delta_um: -6000

@@ -1,0 +1,163 @@
+{
+    "name": "Waynesboro Rig (2 pipettes)",
+    "schema_version": 2,
+    "pipette_count": 2,
+    "_TODO": "Before first use: (1) set pipette_controller[0/1].deviceID to the Sensapex IDs shown on the uMp touchscreen/control box (1 and 2 are placeholders); (2) check pipette_controller[1].tilt_angle_deg; (3) set daq channels[1] (pipette_1 read/resp/cmd) to the second headstage's real wiring; (4) measure pipettes.pipette_1 geometry in cal_configs/waynesboro_multiple_cal.yaml. pressure[1] is a FakePressureController.",
+    "calibration_file": "waynesboro_multiple_cal.yaml",
+    "patch_file": "ibb_patch.yaml",
+    "protocol_file": "ibb_protocol.yaml",
+    "calibration": {
+        "pipette_detector_model": "pipetteDetectorNet.pt",
+        "pipette_focuser_model": "WaynesBoroPipetteFocuserNet.onnx"
+    },
+    "devices": {
+        "stage_controller": {
+            "class": "patcherbot.devices.manipulator.scientificaSerial.ScientificaSerialNoEncoder",
+            "params": {
+                "serial": {
+                    "port": "COM26",
+                    "baudrate": 9600,
+                    "timeout": 1
+                },
+                "max_speed": 10000,
+                "max_accel": 1000,
+                "polling_freq": 100
+            }
+        },
+        "pipette_controller": [
+            {
+                "class": "patcherbot.devices.manipulator.sensapexWrapper.SensapexManip",
+                "params": {
+                    "deviceID": 1,
+                    "max_speed": 5000,
+                    "max_acceleration": 1,
+                    "tilt_angle_deg": 25.0,
+                    "poll_hz": 100.0
+                }
+            },
+            {
+                "class": "patcherbot.devices.manipulator.sensapexWrapper.SensapexManip",
+                "params": {
+                    "deviceID": 2,
+                    "max_speed": 5000,
+                    "max_acceleration": 1,
+                    "tilt_angle_deg": 25.0,
+                    "poll_hz": 100.0
+                }
+            }
+        ],
+        "camera": {
+            "class": "patcherbot.devices.camera.pcocamera.PcoCamera",
+            "params": {
+                "width": 1280,
+                "height": 1280
+            }
+        },
+        "pipette_camera": {
+            "class": "patcherbot.devices.camera.PipetteCamera.PipetteCamera",
+            "params": {
+                "device_index": 0,
+                "width": 480,
+                "height": 480
+            }
+        },
+        "cell_sorter_controller": {
+            "class": "patcherbot.devices.cellsorter.CellSorter.CellSorterController",
+            "params": {
+                "comPort": {
+                    "port": "COM25",
+                    "baudrate": 115200,
+                    "timeout": 2,
+                    "write_timeout": 1
+                }
+            }
+        },
+        "cell_sorter_manipulator": {
+            "class": "patcherbot.devices.cellsorter.CellSorter.FakeCellSorterManip",
+            "params": {}
+        },
+        "daq": {
+            "class": "patcherbot.devices.amplifier.DAQ.NiDAQ",
+            "params": {
+                "channels": [
+                    {
+                        "read": "cDAQ1Mod3/ai7",
+                        "resp": "cDAQ1Mod3/ai0",
+                        "cmd": "cDAQ1Mod1/ao1"
+                    },
+                    {
+                        "read": "cDAQ1Mod3/ai21",
+                        "resp": "cDAQ1Mod3/ai3",
+                        "cmd": "cDAQ1Mod1/ao3"
+                    }
+                ],
+                "current_protocol_rate": 50000
+            }
+        },
+        "amplifier": {
+            "class": "patcherbot.devices.amplifier.multiclamp.MultiClampAmplifier",
+            "params": {
+                "channels": [
+                    1,
+                    2
+                ]
+            }
+        },
+        "pressure": [
+            {
+                "class": "patcherbot.devices.pressurecontroller.WaynesboroPressureController.WaynesBoroPressureController",
+                "params": {
+                    "channel": 1,
+                    "controllerSerial": {
+                        "port": "COM5",
+                        "baudrate": 9600,
+                        "timeout": 0
+                    },
+                    "readerSerial": {
+                        "port": "COM4",
+                        "baudrate": 9600,
+                        "timeout": 0
+                    },
+                    "validProducts": [
+                        "USB Serial"
+                    ],
+                    "validVIDs": [
+                        6790,
+                        1027
+                    ],
+                    "serialCmdTimeout": 1.0
+                }
+            },
+            {
+                "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
+                "params": {}
+            }
+        ],
+        "lamp": {
+            "class": "patcherbot.devices.lamp.excelitas.ExcelitasLamp",
+            "params": {
+                "stepcmdChannel": "Dev1/port0/line0",
+                "dircmdChannel": "Dev1/port0/line1",
+                "steps_per_position": 800,
+                "time_per_step_ms": 0.5,
+                "cube_slots": 6,
+                "settle_ms": 100,
+                "initial_slot": 1,
+                "dir_high_for_increase": true
+            }
+        },
+        "laser": {
+            "class": "patcherbot.devices.laser.lumencor.LumencorLaser",
+            "params": {
+                "com": {
+                    "port": "COM6",
+                    "baudrate": 9600,
+                    "timeout": 1,
+                    "stopbits": 1,
+                    "parity": "N",
+                    "bytesize": 8
+                }
+            }
+        }
+    }
+}

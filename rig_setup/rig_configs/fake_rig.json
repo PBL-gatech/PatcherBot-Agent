@@ -109,20 +109,10 @@
         }
       }
     ],
-    "pipette_camera": [
-      {
-        "class": "patcherbot.devices.camera.camera.FakeCamera",
-        "params": {}
-      },
-      {
-        "class": "patcherbot.devices.camera.camera.FakeCamera",
-        "params": {}
-      },
-      {
-        "class": "patcherbot.devices.camera.camera.FakeCamera",
-        "params": {}
-      }
-    ],
+    "pipette_camera": {
+      "class": "patcherbot.devices.camera.camera.FakeCamera",
+      "params": {}
+    },
     "pressure": [
       {
         "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",

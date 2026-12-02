@@ -72,7 +72,8 @@
                                                "cmdDev":  "cDaq1Mod1",
                                                "cmdChannel":  "ao1",
                                                "respDev":  "cDaq1Mod3",
-                                               "respChannel":  "ai0"
+                                               "respChannel":  "ai0",
+                                               "current_protocol_rate":  50000
                                            }
                             },
                     "amplifier":  {

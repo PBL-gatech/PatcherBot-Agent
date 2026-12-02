@@ -58,22 +58,13 @@
                 "height": 1280
             }
         },
-        "pipette_camera": [
-            {
-                "class": "patcherbot.devices.camera.camera.FakeCamera",
-                "params": {
-                    "image_z": 0,
-                    "paramecium": false
-                }
-            },
-            {
-                "class": "patcherbot.devices.camera.camera.FakeCamera",
-                "params": {
-                    "image_z": 0,
-                    "paramecium": false
-                }
+        "pipette_camera": {
+            "class": "patcherbot.devices.camera.camera.FakeCamera",
+            "params": {
+                "image_z": 0,
+                "paramecium": false
             }
-        ],
+        },
         "cell_sorter_controller": {
             "class": "patcherbot.devices.cellsorter.CellSorter.FakeCellSorterController",
             "params": {}

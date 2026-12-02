@@ -47,6 +47,8 @@ DEFAULT_CONFIG_NAME = "fake_rig.json"
 SHARED_DEVICE_SLOTS: List[str] = [
     "stage_controller",
     "camera",
+    # One auxiliary camera viewing the pipettes (not one per pipette).
+    "pipette_camera",
     "cell_sorter_controller",
     "cell_sorter_manipulator",
     "lamp",
@@ -58,7 +60,6 @@ SHARED_DEVICE_SLOTS: List[str] = [
 
 PIPETTE_DEVICE_SLOTS: List[str] = [
     "pipette_controller",
-    "pipette_camera",
     "pressure",
     "amplifier",
 ]
@@ -325,6 +326,7 @@ DEVICE_OPTIONS: Dict[str, List[Dict[str, Any]]] = {
                 {"key": "cmdChannel", "label": "Command Channel", "type": "str"},
                 {"key": "respDev", "label": "Response Dev", "type": "str"},
                 {"key": "respChannel", "label": "Response Channel", "type": "str"},
+                {"key": "current_protocol_rate", "label": "I-clamp rate (S/s)", "type": "int", "optional": True},
             ],
         },
         {
@@ -338,6 +340,7 @@ DEVICE_OPTIONS: Dict[str, List[Dict[str, Any]]] = {
                 {"key": "cmdChannel", "label": "Command Channel", "type": "str"},
                 {"key": "respDev", "label": "Response Dev", "type": "str"},
                 {"key": "respChannel", "label": "Response Channel", "type": "str"},
+                {"key": "current_protocol_rate", "label": "I-clamp rate (S/s)", "type": "int", "optional": True},
             ],
         },
     ],

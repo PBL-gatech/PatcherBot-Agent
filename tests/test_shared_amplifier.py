@@ -81,12 +81,21 @@ class SharedAmplifierTests(unittest.TestCase):
             self.manager._validate_config(config)
 
     def test_other_per_pipette_devices_still_need_one_entry_each(self):
-        for slot in ("pipette_controller", "pipette_camera", "pressure"):
+        for slot in ("pipette_controller", "pressure"):
             with self.subTest(slot=slot):
                 config = deepcopy(self.config)
                 config["devices"][slot] = config["devices"][slot][0]
                 with self.assertRaisesRegex(RigConfigError, slot):
                     self.manager._validate_config(config)
+
+    def test_pipette_camera_is_one_shared_device(self):
+        camera = self.config["devices"]["pipette_camera"]
+        self.assertIsInstance(camera, dict)
+        self.manager._validate_config(deepcopy(self.config))
+        config = deepcopy(self.config)
+        config["devices"]["pipette_camera"] = [camera, deepcopy(camera)]
+        with self.assertRaisesRegex(RigConfigError, "pipette_camera"):
+            self.manager._validate_config(config)
 
 
 class AmplifierProtocolWorkersTests(unittest.TestCase):

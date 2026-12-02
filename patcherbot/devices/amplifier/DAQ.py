@@ -1161,14 +1161,19 @@ class NiDAQ(DAQ):
     V_CLAMP_VOLT_PER_AMP = (2 * 1e-9)   # 2 mV per pA (DAQ input)
 
     def __init__(self, readDev=None, readChannel=None, cmdDev=None, cmdChannel=None,
-                 respDev=None, respChannel=None, pipette_keys=None, channels=None):
+                 respDev=None, respChannel=None, pipette_keys=None, channels=None,
+                 current_protocol_rate=100_000):
         """
         channels: list of ``{"read": "Dev1/ai17", "resp": "Dev1/ai19",
             "cmd": "Dev1/ao0"}`` (full physical channel names), one per
             pipette in rig order, so entry n belongs to pipette_<n>.
         readDev ... respChannel: legacy single-pipette form. Gives one channel
             set; any further pipettes share it (with a warning).
+        current_protocol_rate: I-clamp protocol sample rate (S/s) per channel.
+            The AI task holds 2 channels per pipette, so the aggregate rate is
+            rate x 2 x pipettes and must fit the AI module (lower it per rig).
         """
+        self.current_protocol_rate = int(current_protocol_rate)
         keys = list(pipette_keys) if pipette_keys else [pipette_key_for(0)]
         legacy = (readDev, readChannel, cmdDev, cmdChannel, respDev, respChannel)
         if channels is not None:
@@ -1434,15 +1439,20 @@ class NiDAQ(DAQ):
         self._cur_wave_amp   = 0.5
         self._cur_wave_rtime = 0.025
 
-    def _setupAcquisitionCurrent(self, recordingTime=500, dutyCycle=0.5, keys=None):
+    def _setupAcquisitionCurrent(self, recordingTime=500, dutyCycle=0.5, keys=None,
+                                 samplesPerSec=None):
         """
         Configure a dedicated continuous AI + AO pair for the current-step
         protocol, holding ``keys``' channels (default: every pipette).
         The background stream must be paused first.
+
+        ``samplesPerSec`` must be the rate the protocol builds its trains at
+        (default ``self.current_protocol_rate``). Returns the prime length in
+        samples, which must equal one train, or every read is misframed.
         """
         c = nidaqmx.constants
 
-        samplesPerSec = 100_000
+        samplesPerSec = int(samplesPerSec or self.current_protocol_rate)
         dutyCycle     = float(dutyCycle)
         recordingTime = (float(recordingTime) * 1e-3)  # convert ms to seconds
         wave_freq     = 1.0 / (recordingTime)  # 1 Hz square wave
@@ -1476,6 +1486,7 @@ class NiDAQ(DAQ):
         self.ao_task.write(self._ao_block(wave), auto_start=False)
         self.ao_task.start()
         self.ai_task.start()
+        return numSamples
 
     def _setupAcquisitionVoltage(self,
                                  *,
@@ -2078,12 +2089,14 @@ class NiDAQ(DAQ):
         """
         passive = self._passive_keys(keys, passive)
         # ───────── constants ─────────
-        samplesPerSec  = 100_000
+        # One rate for the prime, every train and every read (per rig).
+        samplesPerSec  = self.current_protocol_rate
         dutyCycle      = float(dutyCycle)
-        recordingTime  = recordingTimeMs * 1e-3   # 0.25 s / segment
-        wave_freq      = 1.0 / recordingTime      # 4 Hz
-        fullRecTime    = 4 * recordingTime        # 1.0 s / train
-        exp_samples    = int(samplesPerSec * fullRecTime)
+        recordingTime  = recordingTimeMs * 1e-3   # one segment (default 0.5 s)
+        wave_freq      = 1.0 / recordingTime
+        fullRecTime    = 4 * recordingTime        # 4 segments per train (default 2 s)
+        # Same rounding as createSquareWaveCurrent: 4 segments of int(rate * segment).
+        exp_samples    = 4 * int(samplesPerSec * recordingTime)
 
         # ─ 1. build each pipette's pulse list ───────
         pulses_by_key = {}
@@ -2121,14 +2134,19 @@ class NiDAQ(DAQ):
             self._zero_ao_keys = frozenset(passive)
             # ─ 3. start dedicated tasks (prime buffer = 0 pA test) ──────
             # Inside the try so a rejected setup still restores the live stream.
-            self._setupAcquisitionCurrent(recordingTime * 1e3, dutyCycle=dutyCycle,
-                                          keys=active + passive)   # expects ms
+            prime_samples = self._setupAcquisitionCurrent(
+                recordingTime * 1e3, dutyCycle=dutyCycle,          # expects ms
+                keys=active + passive, samplesPerSec=samplesPerSec)
+            if prime_samples != exp_samples:
+                raise RuntimeError(
+                    f"I-clamp prime is {prime_samples} samples but each train is "
+                    f"{exp_samples}; reads would be misframed")
 
             # a) queue FIRST real pulses so they become train #2
             self._sendSquareWaveCurrent(wave_freq, samplesPerSec,
                                         dutyCycle, amplitudes(0), recordingTime)
 
-            # b) wait 1 s and discard train #1 (0 pA prime)
+            # b) wait one train and discard train #1 (0 pA prime)
             self._read_train(exp_samples)
 
             for idx in range(train_count):
