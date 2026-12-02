@@ -13,7 +13,7 @@
                                              "class":  "patcherbot.devices.manipulator.scientificaSerial.ScientificaSerialNoEncoder",
                                              "params":  {
                                                             "serial":  {
-                                                                           "port":  "COM7",
+                                                                           "port":  "COM26",
                                                                            "baudrate":  9600,
                                                                            "timeout":  1
                                                                        },
@@ -50,12 +50,12 @@
                     "cell_sorter_controller":  {
                                                    "class":  "patcherbot.devices.cellsorter.CellSorter.CellSorterController",
                                                    "params":  {
-                                                                  "comPort":  {
-                                                                                  "port":  "COM13",
-                                                                                  "baudrate":  115200,
-                                                                                  "timeout":  2,
-                                                                                  "write_timeout":  1
-                                                                              }
+                                                                "comPort":  {
+                                                                                "port":  "COM25",
+                                                                                "baudrate":  115200,
+                                                                                "timeout":  2,
+                                                                                "write_timeout":  1
+                                                                            }
                                                               }
                                                },
                     "cell_sorter_manipulator":  {

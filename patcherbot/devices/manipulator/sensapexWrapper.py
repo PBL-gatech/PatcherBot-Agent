@@ -211,24 +211,35 @@ class SensapexManip(Manipulator):
     def absolute_move(self, pos, axis, speed=None):
         self.absolute_move_group([pos], [axis], speed=speed)
 
+    def _full_target(self, world_xyz=None):
+        """
+        Build a target with one value per device axis (the SDK rejects a target whose
+        length differs from the configured axis count, e.g. 3 values on a 4-axis uMp).
+        The first three entries are world XYZ (``world_xyz`` or the cached position);
+        any extra axes keep their raw readback.
+        """
+        try:
+            full = list(self.dev.get_pos(1))
+        except Exception:
+            with self._lock:
+                full = list(self.current_pos)
+        if len(full) < 3:
+            full.extend([full[-1] if full else 0.0] * (3 - len(full)))
+        if world_xyz is None:
+            with self._lock:
+                world_xyz = list(self.current_pos)
+        world_xyz = list(world_xyz)
+        if len(world_xyz) < 3:
+            world_xyz.extend([world_xyz[-1] if world_xyz else 0.0] * (3 - len(world_xyz)))
+        full[:3] = [float(v) for v in world_xyz[:3]]
+        return full
+
     def absolute_move_group(self, x, axes, speed=None):
         x = list(x)
         axes = list(axes)
-        
+
         with self._lock:
-            try:
-                full_current = list(self.dev.get_pos(1))
-            except Exception:
-                full_current = list(self.current_pos)
-
-            if len(full_current) < 3:
-                full_current.extend([full_current[-1] if full_current else 0.0] * (3 - len(full_current)))
-            world_current = list(self.current_pos)
-            if len(world_current) < 3:
-                world_current.extend([world_current[-1] if world_current else 0.0] * (3 - len(world_current)))
-            full_current[:3] = world_current[:3]
-
-            target = list(full_current)
+            target = self._full_target()
             for val, ax in zip(x, axes):
                 ax_i = int(ax) - 1
                 if ax_i < 0:
@@ -275,6 +286,10 @@ class SensapexManip(Manipulator):
     def absolute_move_group_velocity(self, vel, axes=None):
         """
         Emulates continuous velocity commands by integrating a requested velocity vector.
+
+        Sign convention matches the Scientifica velocity command that callers rely on
+        (CalibratedUnit._velocity_move_by_displacement, FindPipettePhase, ApproachCell):
+        a positive velocity command moves the axis toward NEGATIVE position.
         """
         vel = list(vel)
         v3 = [0.0, 0.0, 0.0]
@@ -288,7 +303,8 @@ class SensapexManip(Manipulator):
                 if 0 <= ax_i < 3:
                     v3[ax_i] = float(v)
         with self._lock:
-            self._vel = v3
+            self._vel = [-v for v in v3]
+            self._vel_error_reported = False
 
     def relative_move_group_velocity(self, vel, axes=None):
         """
@@ -406,16 +422,29 @@ class SensapexManip(Manipulator):
             dt = float(self._vel_dt)
             with self._lock:
                 cur = list(self.current_pos)
-            target = [cur[0] + v[0] * dt, cur[1] + v[1] * dt, cur[2] + v[2] * dt]
+            # Aim two periods ahead so each segment is still moving when the next one
+            # replaces it (goto_pos interrupts the previous move with um_stop).
+            lead = 2.0 * dt
+            target = [cur[0] + v[0] * lead, cur[1] + v[1] * lead, cur[2] + v[2] * lead]
 
             requested = max(abs(v[0]), abs(v[1]), abs(v[2]))
             sp = min(max(requested, 1.0), float(self._max_speed))
 
             try:
-                mv = self._issue_move(target, sp, gate=False)
+                mv = self._issue_move(self._full_target(target), sp, gate=False)
                 try:
                     mv.finished_event.wait(dt)
                 except Exception:
                     time.sleep(dt)
-            except Exception:
+            except Exception as exc:
+                # Stop emulating rather than silently retrying a command that cannot work.
+                with self._lock:
+                    self._vel = [0.0, 0.0, 0.0]
+                    report = not getattr(self, "_vel_error_reported", False)
+                    self._vel_error_reported = True
+                if report:
+                    try:
+                        self.error(f"Sensapex velocity emulation failed; velocity zeroed: {exc!r}")
+                    except Exception:
+                        pass
                 time.sleep(dt)

@@ -1123,11 +1123,23 @@ class ClassicPatchButtons(ButtonTabWidget):
         self.addButtonList('testing', layout, buttonList, cmds, freq=freq, sequential=True)
 
         # # Add a box for lamp commands
-        buttonList = [['toggle shutter', 'toggle fluorescense'],['move cube left','move cube right']]
+        buttonList = [['toggle shutter', 'toggle fluorescense'],['move cube left','move cube right'],
+                      ['cell sorter LED']]
         cmds = [[ self.patch_interface.toggle_shutter, self.patch_interface.toggle_fluorescence],
                 [self.patch_interface.move_cube_left, self.patch_interface.move_cube_right]
         ]
         self.addButtonList('fluorescence', layout, buttonList, cmds, sequential=True)
+        # The LED button is a checkable on/off toggle, so it is wired here
+        # instead of through the command list.
+        self.cell_sorter_led_button = self.get_section_button('fluorescence', 'cell sorter LED')
+        self.cell_sorter_led_button.setCheckable(True)
+        self.cell_sorter_led_button.clicked.connect(self.toggle_cell_sorter_led)
+        controller = self.pipette_interface.calibrated_cellsorter.cellsorterController
+        if not hasattr(controller, 'set_led'):
+            self.cell_sorter_led_button.setEnabled(False)
+            self.cell_sorter_led_button.setToolTip(
+                f'{type(controller).__name__} has no LED control; check '
+                'cell_sorter_controller in the rig config.')
 
         self._add_multipipette_section(layout)
 

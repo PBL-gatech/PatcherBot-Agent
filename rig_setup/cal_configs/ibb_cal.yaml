@@ -19,6 +19,8 @@ native_zero: 1997.0
 native_per_mbar: 4.9208
 reader_offset: 512.64
 reader_scale: 0.3925
+pipette_detector_type: yolo1
+pipette_detector_device: auto
 pipette_detector_model: pipetteDetectorNet.pt
 pipette_focuser_model: WaynesBoroPipetteFocuserNet.onnx
 use_ai_features: false
