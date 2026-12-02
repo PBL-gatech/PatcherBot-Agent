@@ -771,7 +771,7 @@ Ordered roughly by when you will hit them.
   - A 7px frame around the tab pane (PatcherBot Agent, Calibration, Patch, …) in the active pipette's colour (`pipette_color`).
   - A "Pipette n" indicator in the status bar, left of "Switch to Pipette View", in the same colour.
   - The live window's bottom bar follows the active pipette.
-  - The movement recorder still records pipette_0, to keep the CSV schema fixed.
+  - The movement recorder writes the shared stage position and each pipette's motor coordinates to separate CSVs.
 
 ### 12.2 Per-pipette calibration and rig geometry
 
@@ -873,10 +873,12 @@ Two pipettes with identical `pipette_z_rotation` only get a warning; the fake ri
   - a pipette that can't be located.
 
 ### 12.4 Data compatibility
-Single-pipette sessions and pipette_0's data keep their formats. Secondary pipettes write where the existing analysis tools don't look, or are tagged so the tools skip them:
-- **State recorder:** secondary pipettes write attempts to `<session>/pipette_<n>/attempt_<k>`. `DatasetBuilder2`, `SimpleDatasetBuilder`, `rig_replay3D` and `scanStitcher` read `<session>/attempt_*` as pipette_0's attempts, so they don't see them.
+Single-pipette sessions keep their original filenames and formats.
+- **3D replay.** When multiple pipettes have signal recordings, each has its own labeled column with separate plots for voltage, current, pressure, and resistance. Read across a row to compare one signal at the same camera frame. Use the selector to change the movement readout, target cell, and state chapters. The viewer treats unsuffixed CSVs as pipette 0 and discovers additional streams by their `_pipette_<n>` suffix.
+- **Video export.** **Export Videos** includes the microscope camera, the 3D view, any auxiliary camera, and the separate ephys columns. With state tracking enabled, the selected pipette's state intervals and unlabeled gaps each become separate MP4 clips. With tracking disabled, the full recording is one clip. Filenames identify the selected pipette in multi-pipette recordings.
+- **State recorder.** Secondary pipettes write attempts to `<session>/pipette_<n>/attempt_<k>`. The replay reads these when that pipette is selected. `DatasetBuilder2`, `SimpleDatasetBuilder`, and `scanStitcher` read the top-level attempts for pipette 0.
 - **Rig-wide commands** run on pipette_0's AutoPatcher, so their records stay where the scan stitcher looks: scan, origins, lamp/filter, laser, movement playback.
-- **Logs:** secondary pipettes' controller, calibrated unit and calibration helper log under `<logger>.pipette_<n>`. `rig_replay3D` skips those rows (`recorder_geometry.is_secondary_pipette_log_row`).
+- **Logs.** The replay uses the `<logger>.pipette_<n>` suffix to associate calibration and detection events with the correct pipette.
   - The `Calibration reloaded from <file>; file saved at:` line keeps its format, because the replay parses it.
 - **Tares:** `tare.pickle` keeps exactly `{'pipette', 'stage'}`, with `pipette` = pipette_0's tare, because the experiment book rejects anything else. Other pipettes' display tares go in `tare_pipettes.pickle` next to it. The book's TARES entries are pipette_0's.
 - **Known gap:** CellMetadata rows don't record which pipette patched the cell. The protocol files carry `_pipette_<n>`.

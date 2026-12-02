@@ -4,25 +4,11 @@ from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit
 from PyQt5 import QtCore, QtGui
 from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot
 from matplotlib.colors import LinearSegmentedColormap, to_hex
-
-
 from pyqtgraph import PlotWidget, PlotDataItem, mkPen
-
-
-
-
-import threading
-
 import numpy as np
 from collections import deque
 from patcherbot.utils.RecordingStateManager import RecordingStateManager
-from patcherbot.utils import FileLogger
 from patcherbot.utils import EPhysLogger
-import time
-
-from datetime import datetime
-
-# new import
 
 from patcherbot.interface.graph import GraphInterface
 from patcherbot.utils.multipipette_helper import pipette_color, pipette_key_for, pipette_label
@@ -740,13 +726,11 @@ class NoiseGraph(QWidget):
 class PipetteEphysPanel(QWidget):
     """One pipette's column in the Electrophysiology window.
 
-    Shows the command, response, pressure and resistance traces for one
-    GraphInterface and records them to its own rig-recorder file.
+    Shows the command, response, pressure and resistance traces for one pipette.
     """
 
     def __init__(self, label, graph_interface: GraphInterface,
-                 recording_state_manager: RecordingStateManager,
-                 recorder_filename="graph_recording", update_dt_ms=42,
+                 update_dt_ms=42,
                  show_title=True, show_axis_titles=True, color=None):
         super().__init__()
         self.label = label
@@ -756,7 +740,6 @@ class PipetteEphysPanel(QWidget):
         self.setObjectName("PipetteEphysPanel")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.graph_interface = graph_interface
-        self.recording_state_manager = recording_state_manager
         self.update_dt_ms = update_dt_ms
         self.selected = False
 
@@ -773,6 +756,10 @@ class PipetteEphysPanel(QWidget):
             plot.setBackground("w")
             plot.getAxis("left").setPen("k")
             plot.getAxis("bottom").setPen("k")
+        self.cmd_curve = self.cmdPlot.plot(pen="k")
+        self.resp_curve = self.respPlot.plot(pen="k")
+        self.pressure_curve = self.pressurePlot.plot(pen="k")
+        self.resistance_curve = self.resistancePlot.plot(pen="k")
 
         # Only the leftmost column spells out the y-axis names; the others
         # show units alone to leave more room for the traces.
@@ -800,16 +787,8 @@ class PipetteEphysPanel(QWidget):
 
         self.pressureData = deque(maxlen=100)
         self.resistanceDeque = deque(maxlen=100)
-        self.lastReadData = None
-        self.lastrespData = None
         self.last_pressure = None
         self.last_packet = None
-
-        self.recorder = FileLogger(
-            recording_state_manager,
-            folder_path="experiments/Data/rig_recorder_data/",
-            recorder_filename=recorder_filename,
-        )
         self._update_title()
 
     def set_selected(self, selected):
@@ -838,15 +817,14 @@ class PipetteEphysPanel(QWidget):
             self.setStyleSheet(frame)
 
     def refresh(self):
-        """Fetch this pipette's latest pressure and DAQ packet, plot and record them."""
+        """Update the displayed traces from the latest measurements."""
         pressure = self.graph_interface.get_last_pressure()
         # No measurement yet (e.g. right after start-up): show 0 mbar.
         pressure = int(pressure) if pressure is not None else 0
         self.last_pressure = pressure
         self.pressureData.append(pressure)
         pressureX = [i * self.update_dt_ms / 1000 for i in range(len(self.pressureData))]
-        self.pressurePlot.clear()
-        self.pressurePlot.plot(pressureX, list(self.pressureData))
+        self.pressure_curve.setData(pressureX, list(self.pressureData))
 
         daq_data = self.graph_interface.get_last_data()
         self.last_packet = daq_data
@@ -858,41 +836,16 @@ class PipetteEphysPanel(QWidget):
         totalResistance = daq_data.get("totalResistance")
 
         if timeData is not None and readData is not None:
-            self.cmdPlot.clear()
-            self.cmdPlot.plot(timeData, readData, pen="k")
-            self.lastReadData = readData
+            self.cmd_curve.setData(timeData, readData)
 
         if timeData is not None and respData is not None:
-            self.respPlot.clear()
-            self.respPlot.plot(timeData, respData, pen="k")
-            self.lastrespData = respData
+            self.resp_curve.setData(timeData, respData)
 
         if totalResistance is not None:
             self.resistanceDeque.append(totalResistance)
             x_vals = list(range(len(self.resistanceDeque)))
-            self.resistancePlot.clear()
-            self.resistancePlot.plot(x_vals, list(self.resistanceDeque), pen="k")
+            self.resistance_curve.setData(x_vals, list(self.resistanceDeque))
         self._update_title(totalResistance)
-
-        if self.recording_state_manager.is_recording_enabled():
-            # Pressure is written on every row. The live DAQ packet stops
-            # updating while a protocol runs (the test pulse is paused), so a
-            # repeated packet is written as nan resistance with no traces
-            # instead of the old values again.
-            cycle = daq_data.get("cycle")
-            is_new_packet = cycle is None or cycle != getattr(self, "_last_recorded_cycle", None)
-            self._last_recorded_cycle = cycle
-            if is_new_packet:
-                resistance = totalResistance
-                current = list(self.lastrespData) if self.lastrespData is not None else []
-                voltage = list(self.lastReadData) if self.lastReadData is not None else []
-            else:
-                resistance, current, voltage = float("nan"), [], []
-            try:
-                self.recorder.write_graph_data(
-                    datetime.now().timestamp(), pressure, resistance, current, voltage)
-            except Exception as e:
-                logging.error(f"Error writing graph data for {self.label}: {e}")
 
 
 class EPhysGraph(QWidget):
@@ -931,15 +884,12 @@ class EPhysGraph(QWidget):
         self.graph_interface = next(iter(self.graph_interfaces.values()))  # ONLY import GraphInterface!
         self.updateDt = 42   # ms
 
-        # One column of plots per pipette. The first pipette keeps the
-        # original recorder file name so existing analysis scripts still work.
+        # One column of plots per pipette.
         several = len(self.graph_interfaces) > 1
         self.panels = {}
         for index, (label, interface) in enumerate(self.graph_interfaces.items()):
-            suffix = "" if index == 0 else "_" + "_".join(label.strip().lower().split())
             self.panels[label] = PipetteEphysPanel(
-                label, interface, recording_state_manager,
-                recorder_filename="graph_recording" + suffix,
+                label, interface,
                 update_dt_ms=self.updateDt,
                 show_title=several,
                 show_axis_titles=index == 0,

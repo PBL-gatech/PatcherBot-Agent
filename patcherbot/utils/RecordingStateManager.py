@@ -1,4 +1,8 @@
 import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from weakref import WeakSet
 
 
 class RecordingStateManager:
@@ -14,7 +18,10 @@ class RecordingStateManager:
 
     def __init__(self):
         self._recording_enabled = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self.session_time = datetime.now()
+        self.recording_started_at = None
+        self._recorders = WeakSet()
         self.sample_number = 0
         self.testMode = False
         self._state_press_counts = {
@@ -45,14 +52,35 @@ class RecordingStateManager:
 
     def toggle_recording(self):
         with self._lock:
-            self._recording_enabled = not self._recording_enabled
-            # print("Recording state toggled to:", self._recording_enabled)
+            self.set_recording(not self._recording_enabled)
             return self._recording_enabled
 
     def set_recording(self, state: bool) -> None:
         with self._lock:
+            if self._recording_enabled == state:
+                return
             self._recording_enabled = state
-            # print("Recording state set to:", self._recording_enabled)
+            if state:
+                self.recording_started_at = time.time()
+            else:
+                failures = []
+                for recorder in list(self._recorders):
+                    try:
+                        recorder.handle_recording_stopped()
+                    except OSError as exc:
+                        failures.append(str(exc))
+                if failures:
+                    raise OSError("\n".join(failures))
+
+    def register_recorder(self, recorder):
+        with self._lock:
+            self._recorders.add(recorder)
+
+    @contextmanager
+    def recording_tick(self):
+        """Keep start/stop from splitting a sample across pipette files."""
+        with self._lock:
+            yield self._recording_enabled
 
     def is_recording_enabled(self) -> bool:
         with self._lock:

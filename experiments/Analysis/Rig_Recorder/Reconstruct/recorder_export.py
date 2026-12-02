@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
+from recorder_settings import replay_pipette_color
 
 
 class _Encoder:
@@ -147,45 +148,41 @@ def _draw_image(painter, image, area):
     return rect
 
 
-def _plot(painter, area, title, values, color, x_values=None):
-    """Draw an independently scaled trace; unknown sample timing stays labeled Samples."""
+def _plot(painter, area, title, values, x_values, color):
+    """Draw one pipette's signal on independently labeled axes."""
     painter.fillRect(area, QtGui.QColor(22, 26, 32))
     painter.setPen(QtGui.QColor("white"))
     painter.drawText(area.adjusted(9, 5, -8, 0), QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, title)
     trace = area.adjusted(56, 34, -14, -32)
     painter.setPen(QtGui.QColor(100, 108, 118))
     painter.drawRect(trace)
-    pairs = []
-    for i, value in enumerate(values):
-        try:
-            value = float(value)
-            x = float(x_values[i]) if x_values is not None else float(i)
-        except (TypeError, ValueError, IndexError):
-            continue
-        if math.isfinite(value) and math.isfinite(x):
-            pairs.append((x, value))
-    if not pairs:
+    xs = range(len(values)) if x_values is None else x_values
+    points = [(x, y) for x, y in zip(xs, values) if math.isfinite(y) and math.isfinite(x)]
+    if not points:
         painter.drawText(trace, QtCore.Qt.AlignCenter, "No data")
         return
-    xs, ys = zip(*pairs)
+    xs, ys = zip(*points)
     xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
-    if xmax == xmin:
-        xmax = xmin + 1
+    x_span = xmax - xmin or 1
     if ymax == ymin:
         padding = max(abs(ymin) * .05, 1e-12)
         ymin, ymax = ymin - padding, ymax + padding
     painter.setPen(QtGui.QColor(210, 215, 224))
     painter.drawText(QtCore.QRectF(area.left() + 2, trace.top() - 8, 49, 20), QtCore.Qt.AlignRight, f"{ymax:.3g}")
     painter.drawText(QtCore.QRectF(area.left() + 2, trace.bottom() - 12, 49, 20), QtCore.Qt.AlignRight, f"{ymin:.3g}")
+    x_unit = 'samples' if x_values is None else 's'
     painter.drawText(QtCore.QRectF(trace.left(), trace.bottom() + 3, trace.width(), 24),
-                     QtCore.Qt.AlignCenter, f"{xmin:.3g} - {max(xs):.3g}  {'s' if x_values is not None else 'samples'}")
+                     QtCore.Qt.AlignCenter, f"{xmin:.3g} - {xmax:.3g}  {x_unit}")
     path = QtGui.QPainterPath()
-    for i, (x, y) in enumerate(pairs):
-        point = QtCore.QPointF(trace.left() + (x - xmin) / (xmax - xmin) * trace.width(),
-                              trace.bottom() - (y - ymin) / (ymax - ymin) * trace.height())
-        path.moveTo(point) if i == 0 else path.lineTo(point)
+    for i, (x, y) in enumerate(points):
+        point = QtCore.QPointF(trace.left() + (x - xmin) / x_span * trace.width(),
+                               trace.bottom() - (y - ymin) / (ymax - ymin) * trace.height())
+        if i == 0:
+            path.moveTo(point)
+        else:
+            path.lineTo(point)
     painter.setPen(QtGui.QPen(QtGui.QColor(color), 1.8))
-    if len(pairs) == 1:
+    if len(points) == 1:
         painter.drawEllipse(path.currentPosition(), 2, 2)
     else:
         painter.drawPath(path)
@@ -205,8 +202,9 @@ def _export_font():
     return font
 
 
-def compose_frame(main_image, three_d_image, aux_image, manager, timestamp, state, size, graph_times=None):
-    """Compose microscope/insets and a full-height electrophysiology column."""
+def compose_frame(main_image, three_d_image, aux_image, manager, timestamp, state, size,
+                  graph_times=None, scene_caption=""):
+    """Compose the shared camera views and one electrophysiology column per pipette."""
     width, height = size
     frame = QtGui.QImage(width, height, QtGui.QImage.Format_RGB888)
     frame.fill(QtGui.QColor(10, 12, 16))
@@ -214,15 +212,23 @@ def compose_frame(main_image, three_d_image, aux_image, manager, timestamp, stat
     painter.setRenderHint(QtGui.QPainter.Antialiasing)
     painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
     font = _export_font()
-    font.setPixelSize(max(14, int(height / 48)))
+    font.setPixelSize(max(14, min(20, int(height / 48))))
     painter.setFont(font)
-    left_width = int(width * .68)
+    pipette_ids = manager.graph_pipette_ids or (None,)
+    left_width = int(width * .68) if len(pipette_ids) == 1 else 2 * width // (2 + len(pipette_ids))
     microscope_rect = _draw_image(painter, main_image, QtCore.QRectF(0, 0, left_width, height))
     inset_width = int(left_width * .28)
     inset_height = int(height * .26)
     inset_3d = QtCore.QRectF(12, 12, inset_width, inset_height)
     painter.fillRect(inset_3d, QtGui.QColor("black"))
     _draw_image(painter, three_d_image, inset_3d)
+    if scene_caption:
+        caption_flags = QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap
+        caption_area = QtCore.QRectF(inset_3d.left(), inset_3d.bottom(), inset_width, height)
+        caption_area.setHeight(painter.boundingRect(caption_area, caption_flags, scene_caption).height() + 6)
+        painter.fillRect(caption_area, QtGui.QColor(0, 0, 0, 190))
+        painter.setPen(QtGui.QColor("white"))
+        painter.drawText(caption_area, caption_flags, scene_caption)
     if aux_image is not None and not aux_image.isNull():
         inset_aux = QtCore.QRectF(left_width - inset_width - 12, 12, inset_width, inset_height)
         painter.fillRect(inset_aux, QtGui.QColor("black"))
@@ -241,24 +247,44 @@ def compose_frame(main_image, three_d_image, aux_image, manager, timestamp, stat
         painter.drawText(label_rect, QtCore.Qt.AlignCenter, "5 \u00b5m")
     if state:
         label = str(state).replace("_", " ")
+        if manager.has_secondary_pipettes:
+            label = f"{manager.active_pipette.replace('_', ' ').capitalize()} · {label}"
         label_width = painter.fontMetrics().horizontalAdvance(label) + 24
         label_rect = QtCore.QRectF(16, height - 48, label_width, 32)
         painter.fillRect(label_rect, QtGui.QColor(0, 0, 0, 185))
         painter.setPen(QtGui.QColor("white"))
         painter.drawText(label_rect, QtCore.Qt.AlignCenter, label)
-    graph_times = graph_times if graph_times is not None else [entry['time'] for entry in manager.graph_data]
-    graph_index = bisect.bisect_right(graph_times, timestamp) - 1
-    graph_entry = manager.graph_data[graph_index] if graph_index >= 0 else {}
-    history = manager.graph_data[max(0, graph_index - 99):graph_index + 1] if graph_index >= 0 else []
-    origin = manager.timestamps[0]
-    history_times = [entry['time'] - origin for entry in history]
-    traces = [("Voltage (V)", graph_entry.get('voltage', []), "#63a8ff", None),
-              ("Current (A)", graph_entry.get('current', []), "#ff8383", None),
-              ("Pressure (mbar)", [entry['pressure'] for entry in history], "#70d59d", history_times),
-              ("Resistance (M\u03a9)", [entry['resistance'] for entry in history], "#d792eb", history_times)]
-    for index, (title, values, color, xs) in enumerate(traces):
-        area = QtCore.QRectF(left_width + 6, index * height / 4 + 3, width - left_width - 12, height / 4 - 6)
-        _plot(painter, area, title, values, color, xs)
+    signals = (('voltage', 'Voltage (V)', '#63a8ff'), ('current', 'Current (A)', '#ff8383'),
+               ('pressure', 'Pressure (mbar)', '#70d59d'), ('resistance', 'Resistance (MΩ)', '#d792eb'))
+    column_width = (width - left_width) / len(pipette_ids)
+    show_headers = manager.has_secondary_pipettes and pipette_ids[0] is not None
+    header_height = painter.fontMetrics().height() + 8 if show_headers else 0
+    panel_height = (height - header_height) / len(signals)
+    for column, key in enumerate(pipette_ids):
+        left = left_width + column * column_width + 6
+        channel_color = replay_pipette_color(key) if show_headers else None
+        if show_headers:
+            painter.setPen(channel_color)
+            painter.drawText(QtCore.QRectF(left, 0, column_width - 12, header_height),
+                             QtCore.Qt.AlignCenter, key.replace('_', ' ').capitalize())
+        if key is None:
+            history = []
+        elif graph_times is not None and key == manager.active_pipette:
+            # Older callers can supply the clock for the selected channel.
+            end = bisect.bisect_right(graph_times, timestamp)
+            history = manager.graph_data[max(0, end - 100):end]
+        else:
+            history = manager.get_graph_history(timestamp, key)
+        entry = history[-1] if history else {}
+        times = [row['time'] - manager.timestamps[0] for row in history]
+        for row, (signal, title, single_color) in enumerate(signals):
+            if signal in ('voltage', 'current'):
+                xs, values = None, entry.get(signal, [])
+            else:
+                xs, values = times, [sample[signal] for sample in history]
+            area = QtCore.QRectF(left, header_height + row * panel_height + 3,
+                                 column_width - 12, panel_height - 6)
+            _plot(painter, area, title, values, xs, channel_color or single_color)
     painter.end()
     return frame
 
@@ -290,11 +316,13 @@ def export_recording(window, settings, output_dir):
     fps = float(settings.get('export_fps', 30))
     if not math.isfinite(fps) or not 1 <= fps <= 120:
         raise ValueError("Export FPS must be between 1 and 120.")
-    size = (1280, 960) if settings.get('export_aspect_ratio', '16:9') == '4:3' else (1280, 720)
+    # Allow 640 pixels for the shared camera view and 320 per signal column.
+    width = max(1280, 320 * (2 + len(manager.graph_pipette_ids)))
+    height = width * 3 // 4 if settings.get('export_aspect_ratio', '16:9') == '4:3' else width * 9 // 16
+    size = (width, height)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     segments = state_segments(manager, settings.get('tracking_states', True), fps)
-    graph_times = [entry['time'] for entry in manager.graph_data]
     saved_index = window.current_index
     saved_widget = window.graph_stack.currentWidget()
     saved_view_key = window.current_view_key
@@ -337,10 +365,12 @@ def export_recording(window, settings, output_dir):
                 window._export_cancelled = True
                 break
             name = re.sub(r'[^\w-]+', '_', state or 'unlabeled').strip('_') or 'unlabeled'
-            path = output_dir / f"{number:03d}_{name}.mp4"
+            prefix = f"{manager.active_pipette}_" if manager.has_secondary_pipettes else ""
+            stem = f"{prefix}{number:03d}_{name}"
+            path = output_dir / f"{stem}.mp4"
             suffix = 1
             while path.exists() or path.with_suffix('.partial.mp4').exists():
-                path = output_dir / f"{number:03d}_{name}_{suffix}.mp4"
+                path = output_dir / f"{stem}_{suffix}.mp4"
                 suffix += 1
             partial_path = path.with_suffix('.partial.mp4')
             encoder = _Encoder(partial_path, *size, fps)
@@ -369,7 +399,10 @@ def export_recording(window, settings, output_dir):
                 three_d_image = _capture_3d(window)
                 aux_path = manager.get_aux_image_for_timestamp(timestamp)
                 aux_image = QtGui.QImage(aux_path) if aux_path else None
-                frame = compose_frame(main_image, three_d_image, aux_image, manager, timestamp, state, size, graph_times)
+                frame = compose_frame(
+                    main_image, three_d_image, aux_image, manager, timestamp, state, size,
+                    scene_caption=window.three_d_view.scene_caption,
+                )
                 encoder.write(frame)
                 progress.setLabelText(f"Exporting {number}/{len(segments)}: {state or 'unlabeled'}")
                 progress.setValue(index)

@@ -23,6 +23,7 @@ from patcherbot.gui.ParamConfig import ParamConfig
 from patcherbot.utils.RecordingStateManager import RecordingStateManager
 from patcherbot.interface.base import command
 
+from patcherbot.utils.movement_recorder import MovementRecorder
 from patcherbot.utils.FileLogger import FileLogger
 from datetime import datetime
 import json
@@ -309,6 +310,7 @@ class PatchGui(ManipulatorGui):
             f"border-radius: 4px; background-color: {fill}; }}")
 
     def close(self):
+        self.classic_patching_tab.movement_recorder.close()
         self._display_position_timer.stop()
         self.pipette_interface.display_positions = None
         return super(PatchGui, self).close()
@@ -371,7 +373,7 @@ class PatchGui(ManipulatorGui):
                 or self.pipette_interface._current_controller is not None)
 
     def _current_tares(self):
-        # The book's tares are pipette_0's (like tare.pickle and the movement recorder).
+        # The book's tares are pipette_0's, like tare.pickle.
         return {name: [None if value is None else float(value) for value in values]
                 for name, values in (("pipette", self.pipette_interface.pipette_tare(pipette_key_for(0))),
                                      ("stage", self.pipette_interface.tare_stage))}
@@ -1013,9 +1015,6 @@ class ClassicPatchButtons(ButtonTabWidget):
         layout = QtWidgets.QVBoxLayout()
         layout.setAlignment(Qt.AlignTop)
 
-        self.stage_xy = [0, 0]
-        self.stage_z = 0
-        self.pipette_xyz = [0, 0, 0]
         # Display tare per pipette; ``tare_pipette_pos`` is the active one's.
         self._tare_pipette_by_key = {}
 
@@ -1026,7 +1025,10 @@ class ClassicPatchButtons(ButtonTabWidget):
         self.file_selector = FileSelector()
 
 
-        self.recorder = FileLogger(self.recording_state_manager, folder_path="experiments/Data/rig_recorder_data/", recorder_filename="movement_recording")
+        movement_writers = FileLogger.for_pipettes(
+            recording_state_manager, "movement_recording", pipette_interface.pipette_units)
+        self.movement_recorder = MovementRecorder(
+            recording_state_manager, pipette_interface, movement_writers)
 
         self.positionAndTareBox(
             'stage position (um)',
@@ -1161,6 +1163,8 @@ class ClassicPatchButtons(ButtonTabWidget):
         layout.addWidget(self.record_button)
 
         self.setLayout(layout)
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self.movement_recorder.close)
+        self.movement_recorder.start()
 
     def set_origin_busy(self, busy):
         for button in self.origin_buttons.values():
@@ -1282,7 +1286,6 @@ class ClassicPatchButtons(ButtonTabWidget):
 
     def stop_recording(self):
         self.recording_state_manager.set_recording(False)
-        self.recorder.handle_recording_stopped()
         self.record_button.setText("Start Recording")
         self.record_button.setStyleSheet("")
         logging.info("Recording stopped")
@@ -1337,12 +1340,8 @@ class ClassicPatchButtons(ButtonTabWidget):
 
 
 
-    def close(self):
-        self.recorder.close()
-        super(ClassicPatchButtons, self).close()
-
     def closeEvent(self, event):
-        self.recorder.close()
+        self.movement_recorder.close()
         super(ClassicPatchButtons, self).closeEvent(event)
 
     @property
@@ -1389,32 +1388,11 @@ class ClassicPatchButtons(ButtonTabWidget):
         self.pipette_interface.write_tare()
 
     def update_pipette_pos_labels(self, indices):
-        # Update the position labels
-        # start_time = time.perf_counter_ns()
-        # currPos = self.pipette_interface.calibrated_unit.unit.position()
-        recPos  = self.pipette_interface.calibrated_unit.unit.position()
-        currPos = recPos - self.tare_pipette_pos
-        if self.recording_state_manager.is_recording_enabled():
-            # The movement file always records the primary pipette (fixed
-            # schema); the labels show the active pipette.
-            primary = self.pipette_interface.primary_calibrated_unit
-            if primary is not self.pipette_interface.calibrated_unit:
-                recPos = primary.unit.position()
-            self.recorder.setBatchMoves(True)
-            timestamp = datetime.now().timestamp()
-            # logging.info(f"the current time is {timestamp}")
-            self.recorder.write_movement_data_batch(
-                timestamp,
-                self.stage_xy[0],
-                self.stage_xy[1],
-                self.stage_z,
-                recPos[0],
-                recPos[1],
-                recPos[2]
-            )
-
-        self.pipette_xyz = currPos
-        # print("Pipette position: ", self.pipette_xyz)
+        sample = self.movement_recorder.latest
+        if sample is None:
+            return
+        active = self.pipette_interface.active_pipette
+        currPos = sample.pipettes[active] - self._tare_pipette_by_key.get(active, (0, 0, 0))
 
         for i, ind in enumerate(indices):
             label = self.pos_labels[ind]
@@ -1446,13 +1424,13 @@ class ClassicPatchButtons(ButtonTabWidget):
         self.pipette_interface.write_tare()
 
     def update_stage_pos_labels(self, indices):
-        xyRecPos = self.pipette_interface.calibrated_stage.position()
-        zRecPos = self.pipette_interface.microscope.position()
+        sample = self.movement_recorder.latest
+        if sample is None:
+            return
+        xyRecPos = np.asarray(sample.stage[:2])
+        zRecPos = sample.stage[2]
         xyPos = xyRecPos - self.currx_stage_pos[0:2] - self.curry_stage_pos[0:2]
         zPos = zRecPos - self.currz_stage_pos[2]
-        self.stage_xy = xyRecPos
-        self.stage_z = zRecPos
-
         for i, ind in enumerate(indices):
             label = self.pos_labels[ind]
             if i < 2:

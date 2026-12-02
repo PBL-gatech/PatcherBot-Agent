@@ -133,6 +133,10 @@ class DAQAcquisitionThread(threading.Thread):
                         self.callback(pipette_key, totalR, accR, memR, memC,
                                       respData, readData)
 
+                # Host time when this full set of processed traces became available.
+                completed_at = time.time()
+                for packet in packets.values():
+                    packet["timestamp"] = completed_at
                 self._last_data_queue.append(packets)
 
                 # ---------- restart after repeated failed fits -------------

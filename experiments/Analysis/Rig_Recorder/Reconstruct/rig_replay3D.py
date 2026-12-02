@@ -16,7 +16,7 @@ from PyQt5.QtCore import Qt, QTimer
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 import numpy as np
-from collections import deque
+from itertools import chain
 import re
 
 try:
@@ -54,11 +54,10 @@ _bootstrap_repo_import_path()
 CELL_DETECTOR_PIDNET = "pidnet"
 CELL_DETECTOR_YOLO = "yolo"
 
-from recorder_settings import RecorderSettingsDialog, load_settings, save_settings
+from recorder_settings import RecorderSettingsDialog, load_settings, replay_pipette_color, save_settings
 from recorder_geometry import (
     uses_central_cell, select_central_cell, cell_inference_parameters,
-    reconstruction_positions,
-    load_moscow_geometry, phase_reference_for_timestamp, is_secondary_pipette_log_row,
+    load_moscow_geometry, pipette_for_log_row,
 )
 
 
@@ -249,6 +248,41 @@ def rotate_vertices(vertices, angle_degrees, axis='x'):
 
 # ------------------- 3D Visualization Widget -------------------
 
+def calibrated_tip_from_home(calibration, motor):
+    """Tip coordinates in µm relative to the optical axis, with positive Z up.
+
+    Like the live rig's home anchor, each saved home places that tip at image
+    center and in focus. Stage XY and pipette XYZ are independent encoder frames.
+    Home microscope Z is already stored in physical µm by store_home_position.
+    """
+    if calibration is None or motor is None:
+        return None
+    home = calibration['home']
+    if home.shape != (6,) or not np.isfinite(home).all():
+        return None
+    delta = motor[3:] - home[:3]
+    delta_pixels = calibration['manip_M'] @ delta
+    try:
+        tip_xy = np.linalg.solve(calibration['stage_M'], delta_pixels[:2]) + motor[:2] - home[3:5]
+    except np.linalg.LinAlgError:
+        return None
+    return np.r_[tip_xy, -(home[5] + delta[2])]
+
+
+def shaft_azimuth_degrees(calibration):
+    """Project the tip-to-holder (-manipulator X) direction into the replay XY plane."""
+    if calibration is not None:
+        try:
+            xy = np.linalg.solve(calibration['stage_M'], -calibration['manip_M'][:2, 0])
+        except np.linalg.LinAlgError:
+            pass
+        else:
+            if np.isfinite(xy).all() and np.linalg.norm(xy) > 1e-12:
+                return float(np.degrees(np.arctan2(xy[1], xy[0])))
+    # In the local encoder view the shaft points back along its own X axis.
+    return 180.0
+
+
 class GLViewWidgetWithGrid(gl.GLViewWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -270,17 +304,18 @@ class GLViewWidgetWithGrid(gl.GLViewWidget):
         # Create grid lines on the XY plane with millimeter squares
         grid_size = 100  # Define the extent of the grid (100 mm in each direction)
         step = 1  # 1 mm squares
+        grid_color = (0.18, 0.20, 0.23, 1)
 
         # Create lines parallel to X-axis
         for y in np.arange(-grid_size, grid_size + step, step):
             pts = np.array([[-grid_size, y, 0], [grid_size, y, 0]])
-            plt = gl.GLLinePlotItem(pos=pts, color=(1, 1, 1, 1), width=1, antialias=True)
+            plt = gl.GLLinePlotItem(pos=pts, color=grid_color, width=1, antialias=True)
             self.addItem(plt)
 
         # Create lines parallel to Y-axis
         for x in np.arange(-grid_size, grid_size + step, step):
             pts = np.array([[x, -grid_size, 0], [x, grid_size, 0]])
-            plt = gl.GLLinePlotItem(pos=pts, color=(1, 1, 1, 1), width=1, antialias=True)
+            plt = gl.GLLinePlotItem(pos=pts, color=grid_color, width=1, antialias=True)
             self.addItem(plt)
 
     def add_axes(self):
@@ -328,23 +363,89 @@ class GLViewWidgetWithGrid(gl.GLViewWidget):
         # Create Microscope as a cylinder
         cyl_vertices, cyl_faces = create_cylinder_mesh(radius=0.5, height=5.0, sectors=32)
         self.microscope_mesh = gl.GLMeshItem(vertexes=cyl_vertices, faces=cyl_faces,
-                                            smooth=True, color=(1, 0, 0, 1), shader='shaded', drawEdges=False)
+                                            smooth=True, color=(0.70, 0.16, 0.12, 1), shader='edgeHilight', drawEdges=False)
         self.addItem(self.microscope_mesh)
 
         # Create Stage as a box (rectangular prism) with origin at top center
         box_vertices, box_faces = create_box_mesh(width=5.0, depth=10.0, height=0.5)
         self.stage_mesh = gl.GLMeshItem(vertexes=box_vertices, faces=box_faces,
-                                       smooth=False, color=(0, 1, 0, 1), shader='shaded', drawEdges=False)
+                                       smooth=False, color=(0.10, 0.44, 0.22, 1), shader='edgeHilight', drawEdges=False)
         self.addItem(self.stage_mesh)
 
         # Create Pipette as a rotated cylinder
         pipette_vertices, pipette_faces = create_cylinder_mesh(radius=0.2, height=3.0, sectors=32)
+        # Multi-pipette snapshots record the XY calibration but not shaft pitch.
+        # Render the bodies schematically at 25 degrees above the stage plane.
+        self.shaft_vertices = rotate_vertices(pipette_vertices, 65, 'y')
+        self.shaft_faces = pipette_faces
         geometry = load_moscow_geometry()
         pipette_vertices = rotate_vertices(pipette_vertices, 90 - geometry["pipette_y_rotation"], 'y')
         pipette_vertices = rotate_vertices(pipette_vertices, geometry["pipette_z_rotation"], 'z')
         self.pipette_mesh = gl.GLMeshItem(vertexes=pipette_vertices, faces=pipette_faces,
                                          smooth=True, color=(0, 0, 1, 1), shader='shaded', drawEdges=False)
         self.addItem(self.pipette_mesh)
+        self.tip_markers = {}
+        self.shaft_meshes = {}
+        self.scene_caption = ''
+        self.caption_label = QLabel(self)
+        self.caption_label.setStyleSheet("color: white; background-color: black; padding: 3px")
+        self.caption_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.caption_label.move(8, 8)
+        self.caption_label.hide()
+
+    def show_tips(self, tips, selected, caption, calibrations=None):
+        """Place a shaft and its labeled tip together for every located pipette."""
+        calibrations = calibrations or {}
+        for key in self.tip_markers.keys() - tips.keys():
+            self.removeItem(self.shaft_meshes.pop(key))
+            for item in self.tip_markers.pop(key):
+                self.removeItem(item)
+        for key, position in tips.items():
+            if key not in self.tip_markers:
+                color = replay_pipette_color(key)
+                shaft = gl.GLMeshItem(vertexes=self.shaft_vertices, faces=self.shaft_faces,
+                                      smooth=True, color=color.getRgbF(), shader='edgeHilight')
+                self.addItem(shaft)
+                self.shaft_meshes[key] = shaft
+                marker = gl.GLScatterPlotItem(color=color.getRgbF(), pxMode=True)
+                label = gl.GLTextItem(text='  ' + key, color=color)
+                self.addItem(marker)
+                self.addItem(label)
+                self.tip_markers[key] = marker, label
+            shaft = self.shaft_meshes[key]
+            shaft.resetTransform()
+            shaft.rotate(shaft_azimuth_degrees(calibrations.get(key)), 0, 0, 1)
+            shaft.translate(*position)
+            marker, label = self.tip_markers[key]
+            marker.setData(pos=np.asarray([position]), size=15 if key == selected else 10)
+            label.setData(pos=position)
+        if tips:
+            caption += ' · Schematic shafts'
+        self.scene_caption = caption
+        self.caption_label.setText(caption)
+        self.caption_label.adjustSize()
+        self.caption_label.setVisible(bool(caption))
+
+    def frame_rig(self, travel=None):
+        """Fit the visible rig bodies when entering a coordinate frame."""
+        points = [np.zeros((1, 3))]
+        for mesh in (self.stage_mesh, self.microscope_mesh, self.pipette_mesh, *self.shaft_meshes.values()):
+            if mesh.visible():
+                vertices = mesh.opts['meshdata'].vertexes()
+                transform = np.asarray(mesh.transform().copyDataTo()).reshape(4, 4)
+                points.append(vertices @ transform[:3, :3].T + transform[:3, 3])
+        if travel is not None:
+            points.append(travel)
+        points = np.concatenate(points)
+        center = (points.min(axis=0) + points.max(axis=0)) / 2
+        radius = np.linalg.norm(points - center, axis=1).max()
+        # GLViewWidget's field of view is horizontal. Its stack also has the
+        # correct viewport size while the user is looking at the graph tab.
+        viewport = self.parentWidget() or self
+        aspect = min(1., viewport.height() / max(viewport.width(), 1))
+        half_angle = np.arctan(aspect * np.tan(np.deg2rad(self.opts['fov']) / 2))
+        distance = max(4., 1.12 * radius / np.sin(half_angle))
+        self.setCameraPosition(pos=QtGui.QVector3D(*center), distance=distance)
 
     def update_objects(self, microscope_z, stage_pos, pipette_pos):
         """
@@ -355,62 +456,48 @@ class GLViewWidgetWithGrid(gl.GLViewWidget):
         :param pipette_pos: (x, y, z) position for Pipette.
         """
         # Update Microscope position (fixed X and Y, variable Z)
-        self.microscope_mesh.resetTransform()
-        self.microscope_mesh.translate(0, 0, microscope_z)
+        if microscope_z is not None:
+            self.microscope_mesh.resetTransform()
+            self.microscope_mesh.translate(0, 0, microscope_z)
 
         # Update Stage position (only in XY-plane, Z is fixed at 0)
-        self.stage_mesh.resetTransform()
-        self.stage_mesh.translate(stage_pos[0], stage_pos[1], 0)
+        if stage_pos is not None:
+            self.stage_mesh.resetTransform()
+            self.stage_mesh.translate(stage_pos[0], stage_pos[1], 0)
 
         # Update Pipette position (in XYZ)
-        self.pipette_mesh.resetTransform()
-        self.pipette_mesh.translate(pipette_pos[0], pipette_pos[1], pipette_pos[2])
+        if pipette_pos is not None:
+            self.pipette_mesh.resetTransform()
+            self.pipette_mesh.translate(*pipette_pos)
 
 # ------------------- Data Manager -------------------
 
 class RecordedGeometry:
     """Replay recorded geometry causally; missing evidence stays explicitly unavailable."""
 
-    def __init__(self, directory, movement_data, scaling_factor=1 / 1000):
+    def __init__(self, directory, movement_data, scaling_factor=1 / 1000, pipette_id='pipette_0',
+                 multi_pipette=False):
         import bisect
-        import csv
         from pathlib import Path
         import numpy as np
 
         self.directory = Path(directory)
+        self.pipette_id = pipette_id
+        self.multi_pipette = multi_pipette
         self.scale = float(scaling_factor)
         self.times, self.states, self.motor_times, self.motors = [], [], [], []
         self._np, self._bisect = np, bisect
         self.status = 'Recorded calibration/anchors unavailable'
-        movement_file = self.directory / 'movement_recording.csv'
-        if movement_file.exists():
-            with movement_file.open(encoding='utf-8-sig', newline='') as stream:
-                for row in csv.DictReader(stream, delimiter=';'):
-                    try:
-                        values = np.array([float(row[key]) for key in
-                            ('st_x', 'st_y', 'st_z', 'pi_x', 'pi_y', 'pi_z')])
-                        timestamp = float(row['timestamp'])
-                        if np.isfinite(values).all() and np.isfinite(timestamp):
-                            self.motor_times.append(timestamp)
-                            self.motors.append(values)
-                    except (ValueError, KeyError, TypeError):
-                        continue
-        if not self.motors:
-            for row in movement_data:
-                if 'raw_stage' in row and 'raw_pipette' in row:
-                    self.motor_times.append(float(row['time']))
-                    self.motors.append(np.r_[row['raw_stage'], row['raw_pipette']])
-        if self.motor_times:
-            order = np.argsort(self.motor_times)
-            self.motor_times = [self.motor_times[i] for i in order]
-            self.motors = [self.motors[i] for i in order]
+        # DataManager already validated and sorted this pipette's encoder rows.
+        for row in movement_data:
+            self.motor_times.append(row['time'])
+            self.motors.append(row['motors'])
         day = self.directory.name[:10]
         candidates = [self.directory.parent.parent / 'log_data' / ('logs_' + day + '.csv')]
         for parent in self.directory.parents:
             candidates.append(parent / 'experiments/Data/log_data' / ('logs_' + day + '.csv'))
         log_path = next((path for path in candidates if path.is_file()), None)
-        if log_path is not None:
-            self._read_events(log_path)
+        self._read_events(log_path)
 
     def _motor(self, timestamp):
         index = self._bisect.bisect_right(self.motor_times, timestamp) - 1
@@ -449,23 +536,25 @@ class RecordedGeometry:
         with source.open('rb') as stream:
             payload = ArrayUnpickler(stream).load()
         stage = np.asarray(payload['stage']['M'], dtype=float)
-        manip = np.asarray(payload['manip']['M'], dtype=float)
+        entries = payload.get('pipettes', {'pipette_0': payload})
+        if self.pipette_id not in entries:
+            raise ValueError('No recorded calibration for ' + self.pipette_id)
+        entry = entries[self.pipette_id]
+        manip = np.asarray(entry['manip']['M'], dtype=float)
         if stage.shape != (2, 2) or manip.shape != (3, 3) or not (
                 np.isfinite(stage).all() and np.isfinite(manip).all()):
             raise ValueError('Invalid recorded calibration matrices')
         # Live load_configuration resets r0; saved offsets must not be reintroduced here.
         return dict(stage_M=stage, manip_M=manip, source=str(source),
-                    home=np.asarray(payload.get('home', []), dtype=float))
+                    home=np.asarray(entry.get('home', []), dtype=float))
 
     def _read_events(self, path):
         import ast
-        import csv
         import re
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
         np = self._np
         state = dict(calibration=None, calibrated=None, accepted=None, cell=None, selected_cell=None,
-                     cell_z=None, focus=None, detected=None, status=self.status)
+                     cell_z=None, focus=None, detected=None, status=self.status,
+                     scope_units_per_um=None if self.multi_pipette else 5.0)
 
         def vector(message, label, length=2):
             match = re.search(re.escape(label) + r'\s*[\[(]([^\])]+)[\])]', message)
@@ -479,35 +568,36 @@ class RecordedGeometry:
             return float(match.group(1)) if match else None
 
         events = []
-        with path.open(encoding='utf-8-sig', errors='replace', newline='') as stream:
-            for row in csv.reader(stream):
-                if len(row) < 4:
-                    continue
-                # Multi-pipette sessions: secondary pipettes log under
-                # "<logger>.pipette_<n>" (n >= 1). The replay reconstructs
-                # pipette_0 (the movement recording is pipette_0's), so skip them.
-                if is_secondary_pipette_log_row(row):
-                    continue
-                # Older log format leaves commas inside messages unquoted.
-                message = ','.join(row[3:-2]) if len(row) > 6 else row[3]
-                if not any(text in message for text in ('Calibration reloaded from ',
-                        'Pipette calibration selected matrix:', 'Moving to Cell position:',
-                        'FOCUS CONFIRM:', 'FOCUS SWEEP: finished', 'calibrated fallback after',
-                        'Pipette XY correction:', 'Centering on cell at approx.')):
-                    continue
-                try:
-                    timestamp = datetime.strptime(row[0] + ',' + row[1], '%Y-%m-%d %H:%M:%S,%f').replace(
-                        tzinfo=ZoneInfo('America/New_York')).timestamp()
-                except ValueError:
-                    continue
-                events.append((timestamp, message))
+        # A saved home in this recording's own calibration session is usable
+        # from the time it was written, including when no daily log is present.
+        snapshot = self.directory.parent.parent / 'calibration_data' / self.directory.name / 'calibration.pickle'
+        if snapshot.is_file() and self.motor_times:
+            saved_at = snapshot.stat().st_mtime
+            if saved_at <= self.motor_times[-1]:
+                events.append((saved_at, 'Calibration reloaded from ' + str(snapshot.resolve())))
+        if path is not None:
+            with path.open(encoding='utf-8-sig', errors='replace', newline='') as stream:
+                events.extend(self._log_events(stream))
         for timestamp, message in sorted(events, key=lambda item: item[0]):
             motor = self._motor(timestamp)
             changed = False
-            if 'Calibration reloaded from ' in message:
+            if message.startswith('z position of the microscope:'):
+                # add_cell logs the physical focus height (raw encoder / rig scale).
+                # Only use it to recover that scale when bracketed by two nearby
+                # samples at exactly the same encoder height.
+                z_um = number(message, 'z position of the microscope: ')
+                i = self._bisect.bisect_right(self.motor_times, timestamp)
+                if (z_um and 0 < i < len(self.motor_times)
+                        and self.motor_times[i] - self.motor_times[i - 1] <= 0.25):
+                    before, after = self.motors[i - 1][2], self.motors[i][2]
+                    scale = before / z_um
+                    if before == after and np.isfinite(scale) and scale > 0:
+                        changed = state['calibration'] is not None and state['scope_units_per_um'] != scale
+                        state['scope_units_per_um'] = scale
+            elif 'Calibration reloaded from ' in message:
                 filename = message.split('Calibration reloaded from ', 1)[1].split('; file saved at:', 1)[0]
                 state.update(calibration=None, calibrated=None, accepted=None, focus=None,
-                             cell=None, cell_z=None, detected=None)
+                             cell=None, selected_cell=None, cell_z=None, detected=None)
                 try:
                     calibration = self._load_calibration(filename, timestamp)
                     state['calibration'] = calibration
@@ -566,7 +656,8 @@ class RecordedGeometry:
                     cell_xy = vector(message, 'Centering on cell at approx.')
                     if cell_xy is not None:
                         state['cell'] = state['calibration']['stage_M'] @ motor[:2] - cell_xy
-                        state['cell_z'] = float(motor[2] / 5.0)
+                        scope_scale = state['scope_units_per_um']
+                        state['cell_z'] = float(motor[2] / scope_scale) if scope_scale else None
                         changed = True
                 if 'SEARCH FOCUS SWEEP: finished' in message or 'SEARCH calibrated fallback after' in message:
                     plane = number(message, 'microscope_z_um=')
@@ -586,6 +677,47 @@ class RecordedGeometry:
                 self.states.append(dict(state))
         if self.states:
             self.status = self.states[-1]['status']
+
+    def _log_events(self, stream):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        try:
+            # Several program runs append to the same daily log. The recorder
+            # folder records this run's start minute (before recording begins).
+            zone = ZoneInfo('America/New_York')
+            start = datetime.strptime(self.directory.name, '%Y_%m_%d-%H_%M').replace(tzinfo=zone).timestamp()
+        except ValueError:
+            start = float('-inf')
+        end = self.motor_times[-1] if self.motor_times else float('inf')
+        for row in csv.reader(stream):
+            if len(row) < 4:
+                continue
+            # Older log format leaves commas inside messages unquoted.
+            message = ','.join(row[3:-2]) if len(row) >= 6 else row[3]
+            scope_reading = self.multi_pipette and message.startswith('z position of the microscope:')
+            if not scope_reading and not any(text in message for text in ('Calibration reloaded from ',
+                    'Pipette calibration selected matrix:', 'Moving to Cell position:',
+                    'FOCUS CONFIRM:', 'FOCUS SWEEP: finished', 'calibrated fallback after',
+                    'Pipette XY correction:', 'Centering on cell at approx.')):
+                continue
+            owner = pipette_for_log_row(row)
+            # The interface reloads one calibration file for all selected pipettes.
+            shared_reload = owner == 'pipette_0' and 'Calibration reloaded from ' in message
+            if owner != self.pipette_id and not (shared_reload or scope_reading):
+                continue
+            try:
+                timestamp = datetime.strptime(row[0] + ',' + row[1], '%Y-%m-%d %H:%M:%S,%f').replace(
+                    tzinfo=zone).timestamp()
+            except ValueError:
+                continue
+            if start <= timestamp <= end:
+                yield timestamp, message
+
+    def calibration_and_motor_at(self, timestamp):
+        index = self._bisect.bisect_right(self.times, timestamp) - 1
+        calibration = self.states[index]['calibration'] if index >= 0 else None
+        return calibration, self._motor(timestamp)
 
     def at(self, timestamp):
         np = self._np
@@ -625,7 +757,8 @@ class RecordedGeometry:
         result['positions'] = dict(
             pipette=np.r_[separation, state['cell_z'] - tip_z] * self.scale,
             cell_position=np.zeros(3),
-            microscope_z=(state['cell_z'] - motor[2] / 5.0) * self.scale,
+            microscope_z=((state['cell_z'] - motor[2] / state['scope_units_per_um']) * self.scale
+                          if state['scope_units_per_um'] else None),
             stage=(np.linalg.pinv(stage_M) @ result['cell_xy']) * self.scale)
         return result
 
@@ -640,6 +773,15 @@ class DataManager:
         self.aux_image_index = []
         self.movement_data = []
         self.graph_data = []
+        self.graph_times = []
+        self.active_pipette = 'pipette_0'
+        self.pipette_ids = ()
+        self.movement_by_pipette = {}
+        self._movement_times = {}
+        self.graph_by_pipette = {}
+        self._graph_times_by_pipette = {}
+        self.states_by_pipette = {}
+        self.geometry_by_pipette = {}
         self.directory = None
         self.scaling_factor = scaling_factor  # micrometers to millimeters
         self.init_image_time = 0.0
@@ -651,35 +793,77 @@ class DataManager:
         self.directory = directory
         camera_frames_dir = os.path.join(directory, 'camera_frames')
         aux_camera_frames_dir = os.path.join(directory, 'aux_camera_frames')
-        movement_file_path = os.path.join(directory, 'movement_recording.csv')
-        graph_file_path = os.path.join(directory, 'graph_recording.csv')
 
         # Load images
         self.load_images(camera_frames_dir)
         self.load_aux_images(aux_camera_frames_dir)
 
-        # Load movement data
-        if os.path.exists(movement_file_path):
-            self.load_movement_data(movement_file_path)
-        else:
-            raise FileNotFoundError("movement_recording.csv not found in the selected directory.")
+        # The first recorder keeps the historical filename. Secondary streams
+        # may be missing (for example when no DAQ samples were recorded).
+        streams = {}
+        for path in Path(directory).glob('*_recording*.csv'):
+            match = re.fullmatch(r'(movement|graph)_recording(?:_(pipette_(?:0|[1-9]\d*)))?\.csv', path.name)
+            if match:
+                kind, pipette_id = match.groups()
+                files = streams.setdefault(pipette_id or 'pipette_0', {})
+                if kind in files:
+                    raise ValueError(f'Ambiguous {kind} recordings: {files[kind].name} and {path.name}')
+                files[kind] = path
+        if not streams:
+            raise FileNotFoundError('No movement or graph recordings found in the selected directory.')
 
-        # Load graph data
-        if os.path.exists(graph_file_path):
-            self.load_graph_data(graph_file_path)
-        else:
-            raise FileNotFoundError("graph_recording.csv not found in the selected directory.")
+        self.pipette_ids = tuple(sorted(streams, key=lambda key: int(key.split('_')[1])))
+        self.movement_by_pipette.clear()
+        self._movement_times.clear()
+        self.graph_by_pipette.clear()
+        self._graph_times_by_pipette.clear()
+        self.states_by_pipette.clear()
+        self.geometry_by_pipette.clear()
+        for pipette_id in self.pipette_ids:
+            files = streams[pipette_id]
+            self.movement_data = []
+            self.graph_data = []
+            self.graph_times = []
+            if 'movement' in files:
+                self.load_movement_data(files['movement'])
+            if 'graph' in files:
+                self.load_graph_data(files['graph'])
+            self.movement_by_pipette[pipette_id] = self.movement_data
+            self._movement_times[pipette_id] = [row['time'] for row in self.movement_data]
+            self.graph_by_pipette[pipette_id] = self.graph_data
+            self._graph_times_by_pipette[pipette_id] = self.graph_times
+            self.load_state_attempts(Path(directory).name, *self._get_valid_recording_window(), pipette_id)
+            self.states_by_pipette[pipette_id] = self.state_windows
+            self.geometry_by_pipette[pipette_id] = (
+                RecordedGeometry(directory, self.movement_data, self.scaling_factor, pipette_id,
+                                 multi_pipette=self.has_secondary_pipettes)
+                if self.movement_data else None)
+        self.select_pipette(self.pipette_ids[0])
 
-        valid_start, valid_end = self._get_valid_recording_window()
-        folder_name = os.path.basename(os.path.normpath(directory))
-        self.load_state_attempts(folder_name, valid_start, valid_end)
-        self.recorded_geometry = RecordedGeometry(directory, self.movement_data, self.scaling_factor)
+    @property
+    def has_secondary_pipettes(self):
+        return any(key != 'pipette_0' for key in self.pipette_ids)
+
+    @property
+    def graph_pipette_ids(self):
+        """Pipettes with recorded signals, in numeric order."""
+        return tuple(key for key in self.pipette_ids if self.graph_by_pipette[key])
+
+    def select_pipette(self, pipette_id):
+        """Switch all pipette-specific streams, keeping the shared camera timeline."""
+        self.movement_data = self.movement_by_pipette[pipette_id]
+        self.graph_data = self.graph_by_pipette[pipette_id]
+        self.graph_times = self._graph_times_by_pipette[pipette_id]
+        self.state_windows = self.states_by_pipette[pipette_id]
+        self._state_window_starts = [row[0] for row in self.state_windows]
+        self.recorded_geometry = self.geometry_by_pipette[pipette_id]
+        self.active_pipette = pipette_id
 
     def _get_valid_recording_window(self):
-        if self.graph_data:
-            return self.graph_data[0]['time'], self.graph_data[-1]['time']
         if self.timestamps:
             return self.timestamps[0], self.timestamps[-1]
+        if self.graph_data:
+            return self.graph_data[0]['time'], self.graph_data[-1]['time']
         return 0.0, 0.0
 
     @staticmethod
@@ -689,7 +873,7 @@ class DataManager:
         slug = slug.strip('_')
         return slug or 'state'
 
-    def load_state_attempts(self, rig_recorder_data_folder, valid_start, valid_end):
+    def load_state_attempts(self, rig_recorder_data_folder, valid_start, valid_end, pipette_id='pipette_0'):
         self.state_windows = []
         self._state_window_starts = []
 
@@ -705,7 +889,8 @@ class DataManager:
             for day_dir in sorted(state_root.glob(f"{day_token}*")):
                 if not day_dir.is_dir():
                     continue
-                for attempt_dir in sorted(day_dir.glob("attempt_*")):
+                attempt_root = day_dir if pipette_id == 'pipette_0' else day_dir / pipette_id
+                for attempt_dir in sorted(attempt_root.glob("attempt_*")):
                     if not attempt_dir.is_dir():
                         continue
                     for json_path in sorted(attempt_dir.glob("*.json")):
@@ -838,18 +1023,11 @@ class DataManager:
 
     @staticmethod
     def _parse_numeric_list(value):
-        """
-        Parse a string representation of a numeric list, handling optional np.float64 wrappers.
-        """
-        if value is None:
-            return []
-        value = value.strip()
-        if value.startswith('[') and value.endswith(']'):
-            value = value[1:-1]
-        if not value:
-            return []
-        cleaned = re.sub(r'np\.float64\((.*?)\)', r'\1', value)
-        return [float(item) for item in cleaned.split(',') if item.strip()]
+        """Decode recorded traces into compact arrays, including legacy NumPy reprs."""
+        value = (value or '').strip().strip('[]')
+        if 'np.float64(' in value:
+            value = re.sub(r'np\.float64\((.*?)\)', r'\1', value)
+        return np.asarray([item for item in value.split(',') if item.strip()], dtype=float)
 
     def has_aux_images(self):
         return bool(self.aux_image_paths)
@@ -871,221 +1049,117 @@ class DataManager:
         return self.aux_image_paths[idx]
 
     def load_movement_data(self, file_path):
-        self.movement_data.clear()
-        try:
-            with open(file_path, mode='r') as file:
-                first_line = file.readline().strip()
-                if ';' in first_line:
-                    file.seek(0)
-                    reader = csv.reader(file, delimiter=';')
-                    rows = list(reader)
-                    if not rows:
-                        raise ValueError("No data found in movement file.")
-
-                    header_candidates = {'timestamp', 'st_x', 'st_y', 'st_z', 'pi_x', 'pi_y', 'pi_z'}
-                    row_lower = [cell.strip().lower() for cell in rows[0]]
-                    has_header = any(cell in header_candidates for cell in row_lower)
-                    if has_header:
-                        header = row_lower
-                        data_rows = rows[1:]
-                        idx_map = {name: idx for idx, name in enumerate(header)}
-                        required_fields = ['timestamp', 'st_x', 'st_y', 'st_z', 'pi_x', 'pi_y', 'pi_z']
-                        if not all(field in idx_map for field in required_fields):
-                            raise ValueError("Movement file header missing required columns.")
-                        for row in data_rows:
-                            if len(row) < len(header):
-                                continue
-                            try:
-                                time_value = float(row[idx_map['timestamp']])
-                                st_x = float(row[idx_map['st_x']]) * self.scaling_factor
-                                st_y = float(row[idx_map['st_y']]) * self.scaling_factor
-                                st_z = float(row[idx_map['st_z']]) * self.scaling_factor
-                                pi_x = float(row[idx_map['pi_x']]) * self.scaling_factor
-                                pi_y = float(row[idx_map['pi_y']]) * self.scaling_factor
-                                pi_z = float(row[idx_map['pi_z']]) * self.scaling_factor
-                            except Exception:
-                                continue
-                            self.movement_data.append({
-                                'time': time_value,
-                                'microscope_z': -(st_z),
-                                'stage': (-st_x, -st_y),
-                                'pipette': (-pi_x, -pi_y, -(pi_z - 1.365))
-                            })
-                    else:
-                        for row in rows:
-                            if len(row) < 7:
-                                continue
-                            try:
-                                time_value = float(row[0])
-                                st_x = float(row[1]) * self.scaling_factor
-                                st_y = float(row[2]) * self.scaling_factor
-                                st_z = float(row[3]) * self.scaling_factor
-                                pi_x = float(row[4]) * self.scaling_factor
-                                pi_y = float(row[5]) * self.scaling_factor
-                                pi_z = float(row[6]) * self.scaling_factor
-                            except Exception:
-                                continue
-                            self.movement_data.append({
-                                'time': time_value,
-                                'microscope_z': -(st_z),
-                                'stage': (-st_x, -st_y),
-                                'pipette': (-pi_x, -pi_y, -(pi_z - 1.365))
-                            })
+        fields = ('timestamp', 'st_x', 'st_y', 'st_z', 'pi_x', 'pi_y', 'pi_z')
+        movement = []
+        with open(file_path, encoding='utf-8-sig', newline='') as stream:
+            first = stream.readline()
+            stream.seek(0)
+            if ';' in first:
+                rows = csv.reader(stream, delimiter=';')
+                first_row = [value.strip().lower() for value in first.split(';')]
+                if any(field in first_row for field in fields):
+                    if not all(field in first_row for field in fields):
+                        raise ValueError(f'Movement header missing required columns in {file_path}.')
+                    columns = [first_row.index(field) for field in fields]
+                    next(rows)
                 else:
-                    # Assume old format with space-delimited values and colon-split key-value pairs
-                    file.seek(0)
-                    reader = csv.reader(file, delimiter=' ')
-                    for line in reader:
-                        parts = [part for part in line if part]
-                        if len(parts) < 7:
-                            continue  # Skip invalid lines
-                        try:
-                            time_value = float(parts[0].split(':')[1])
-                            st_x = float(parts[1].split(':')[1]) * self.scaling_factor
-                            st_y = float(parts[2].split(':')[1]) * self.scaling_factor
-                            st_z = float(parts[3].split(':')[1]) * self.scaling_factor
-                            pi_x = float(parts[4].split(':')[1]) * self.scaling_factor
-                            pi_y = float(parts[5].split(':')[1]) * self.scaling_factor
-                            pi_z = float(parts[6].split(':')[1]) * self.scaling_factor
+                    columns = range(len(fields))
+            else:
+                # Legacy format: timestamp:value st_x:value ... pi_z:value.
+                rows = ([part.partition(':')[2] for part in line.split()] for line in stream)
+                columns = range(len(fields))
 
-                            self.movement_data.append({
-                                'time': time_value,
-                                'microscope_z': -(st_z),
-                                'stage': (-st_x, -st_y),
-                                'pipette': (-pi_x, -pi_y, -(pi_z - 1.365))
-                            })
-                        except Exception:
-                            continue
+            for row in rows:
+                try:
+                    timestamp, *coordinates = (float(row[i]) for i in columns)
+                except (ValueError, IndexError):
+                    continue
+                motors = np.asarray(coordinates)
+                if not np.isfinite(timestamp) or not np.isfinite(motors).all():
+                    continue
+                st_x, st_y, st_z, pi_x, pi_y, pi_z = motors * self.scaling_factor
+                movement.append(dict(time=timestamp, motors=motors, microscope_z=-st_z,
+                                     stage=(-st_x, -st_y), pipette=(-pi_x, -pi_y, 1.365 - pi_z)))
+        if not movement:
+            raise ValueError(f'No valid movement data found in {file_path}.')
+        movement.sort(key=lambda entry: entry['time'])
+        self.movement_data = movement
 
-            if not self.movement_data:
-                raise ValueError("No valid movement data found in the selected file.")
-
-            # Sort movement data by time
-            self.movement_data.sort(key=lambda x: x['time'])
-            # Align movement data's time with image data's time
-            if self.timestamps:
-                initial_image_time = self.timestamps[0]
-                # Shift movement_data's time to align with image_data's initial timestamp
-                # Assuming that movement_data starts after image_data's start
-                self.movement_data = [
-                    {k: v if k != 'time' else v - 0 for k, v in entry.items()}
-                    for entry in self.movement_data
-                ]
-
-        except Exception as e:
-            raise IOError(f"Error loading movement data: {e}")
-
-    def get_closest_movement_entry(self, timestamp):
-        """
-        Retrieve the movement data entry closest to the given timestamp.
-        """
-        if not self.movement_data:
+    def get_closest_movement_entry(self, timestamp, pipette_id=None):
+        key = self.active_pipette if pipette_id is None else pipette_id
+        movement = self.movement_data if pipette_id is None else self.movement_by_pipette.get(key, [])
+        if not movement:
             return None
-
-        times = [entry['time'] for entry in self.movement_data]
+        times = self._movement_times.get(key)
+        if times is None or movement is not self.movement_by_pipette.get(key):
+            # load_movement_data can also be used on a standalone file.
+            times = [entry['time'] for entry in movement]
         index = bisect.bisect_left(times, timestamp)
-
-        if index == 0:
-            return self.movement_data[0]
-        if index == len(times):
-            return self.movement_data[-1]
-
-        before = self.movement_data[index - 1]
-        after = self.movement_data[index]
-
-        if abs(after['time'] - timestamp) < abs(before['time'] - timestamp):
-            return after
-        else:
-            return before
+        if index == len(times) or (index and timestamp - times[index - 1] <= times[index] - timestamp):
+            index -= 1
+        return movement[index]
 
     def load_graph_data(self, file_path):
+        # Stream rows: each pipette can contribute hundreds of MB of CSV text.
+        fields = ('timestamp', 'pressure', 'resistance', 'current', 'voltage')
         self.graph_data.clear()
-        try:
-            with open(file_path, mode='r') as file:
-                first_line = file.readline().strip()
-                if ';' in first_line:
-                    file.seek(0)
-                    reader = csv.reader(file, delimiter=';')
-                    rows = list(reader)
-                    if not rows:
-                        raise ValueError("No data found in graph file.")
-
-                    header_candidates = {'timestamp', 'pressure', 'resistance', 'current', 'voltage'}
-                    row_lower = [cell.strip().lower() for cell in rows[0]]
-                    has_header = any(cell in header_candidates for cell in row_lower)
-                    if has_header:
-                        header = row_lower
-                        data_rows = rows[1:]
-                        idx_map = {name: idx for idx, name in enumerate(header)}
-                        required_fields = ['timestamp', 'pressure', 'resistance', 'current', 'voltage']
-                        if not all(field in idx_map for field in required_fields):
-                            raise ValueError("Graph file header missing required columns.")
-                        for row in data_rows:
-                            if len(row) < len(header):
-                                continue
-                            try:
-                                time_value = float(row[idx_map['timestamp']])
-                                pressure_value = float(row[idx_map['pressure']])
-                                resistance_value = float(row[idx_map['resistance']])
-                                current_value = self._parse_numeric_list(row[idx_map['current']])
-                                voltage_value = self._parse_numeric_list(row[idx_map['voltage']])
-                            except Exception:
-                                continue
-                            self.graph_data.append({
-                                'time': time_value,
-                                'pressure': pressure_value,
-                                'resistance': resistance_value,
-                                'current': current_value,
-                                'voltage': voltage_value
-                            })
-                    else:
-                        for row in rows:
-                            if len(row) < 5:
-                                continue
-                            try:
-                                time_value = float(row[0])
-                                pressure_value = float(row[1])
-                                resistance_value = float(row[2])
-                                current_value = self._parse_numeric_list(row[3])
-                                voltage_value = self._parse_numeric_list(row[4])
-                            except Exception:
-                                continue
-                            self.graph_data.append({
-                                'time': time_value,
-                                'pressure': pressure_value,
-                                'resistance': resistance_value,
-                                'current': current_value,
-                                'voltage': voltage_value
-                            })
+        with open(file_path, encoding='utf-8-sig', newline='') as stream:
+            first_line = stream.readline()
+            stream.seek(0)
+            if ';' in first_line:
+                reader = csv.reader(stream, delimiter=';')
+                first = next(reader)
+                header = [cell.strip().lower() for cell in first]
+                if any(field in header for field in fields):
+                    if not all(field in header for field in fields):
+                        raise ValueError(f"Missing required graph columns in {file_path}")
+                    indexes = [header.index(field) for field in fields]
+                    rows = reader
                 else:
-                    # Assume old format with colon-separated values
-                    file.seek(0)
-                    for line in file:
-                        parts = [part for part in line.strip().split(':') if part]
-                        if len(parts) < 6:
-                            continue  # Skip invalid lines
-                        try:
-                            time_value = float(parts[1].split(' ')[0])
-                            pressure_value = float(parts[2].split(' ')[0])
-                            resistance_value = float(parts[3].split(' ')[0])
-                            current_data = parts[4].split('[')[-1].split(']')[0]
-                            current_value = [float(x) for x in current_data.split(',') if x]
-                            voltage_data = parts[5].split('[')[-1].split(']')[0]
-                            voltage_value = [float(x) for x in voltage_data.split(',') if x]
-                            self.graph_data.append({
-                                'time': time_value,
-                                'pressure': pressure_value,
-                                'resistance': resistance_value,
-                                'current': current_value,
-                                'voltage': voltage_value
-                            })
-                        except Exception:
-                            continue
+                    indexes = range(len(fields))
+                    rows = chain((first,), reader)
+                for row in rows:
+                    try:
+                        timestamp, pressure, resistance, current, voltage = (row[i] for i in indexes)
+                        self._append_graph_entry(timestamp, pressure, resistance, current, voltage)
+                    except (IndexError, ValueError):
+                        continue
+            else:
+                for line in stream:
+                    parts = [part for part in line.strip().split(':') if part]
+                    if len(parts) < 6:
+                        continue
+                    try:
+                        self._append_graph_entry(
+                            *(parts[i].split(' ')[0] for i in (1, 2, 3)),
+                            parts[4].split('[')[-1].split(']')[0],
+                            parts[5].split('[')[-1].split(']')[0],
+                        )
+                    except ValueError:
+                        continue
+        self.graph_data.sort(key=lambda entry: entry['time'])
+        self.graph_times = [entry['time'] for entry in self.graph_data]
 
-            self.graph_data.sort(key=lambda x: x['time'])
+    def _append_graph_entry(self, timestamp, pressure, resistance, current, voltage):
+        timestamp = float(timestamp)
+        if np.isfinite(timestamp):
+            self.graph_data.append({
+                'time': timestamp,
+                'pressure': float(pressure),
+                'resistance': float(resistance),
+                'current': self._parse_numeric_list(current),
+                'voltage': self._parse_numeric_list(voltage),
+            })
 
-        except Exception as e:
-            raise IOError(f"Error loading graph data: {e}")
+    def get_graph_history(self, timestamp, pipette_id=None):
+        """Up to 100 snapshots on this pipette's clock through the camera time."""
+        if pipette_id is None:
+            data, times = self.graph_data, self.graph_times
+        else:
+            data = self.graph_by_pipette[pipette_id]
+            times = self._graph_times_by_pipette[pipette_id]
+        end = bisect.bisect_right(times, timestamp)
+        return data[max(0, end - 100):end]
 
     def extract_image_data(self, image_path):
         """
@@ -1248,32 +1322,15 @@ class IntegratedTimeline(QMainWindow):
         self.graph_layout.setContentsMargins(5, 5, 5, 5)
         self.graph_layout.setSpacing(5)
 
-        # GraphicsLayoutWidget for 2x2 plots
         self.graphics_layout = pg.GraphicsLayoutWidget()
-        self.graphics_layout.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.graph_layout.addWidget(self.graphics_layout)
-
-        # Create 2x2 grid of plots
-        self.plots = [
-            self.graphics_layout.addPlot(row=0, col=0),
-            self.graphics_layout.addPlot(row=0, col=1),
-            self.graphics_layout.addPlot(row=1, col=0),
-            self.graphics_layout.addPlot(row=1, col=1)
-        ]
-        self.plots[0].setTitle("Voltage")
-        self.plots[0].setLabels(left='Voltage (V)', bottom='Time (s)')
-        self.plots[1].setTitle("Current")
-        self.plots[1].setLabels(left='Current (A)', bottom='Time (s)')
-        self.plots[2].setTitle("Pressure")
-        self.plots[2].setLabels(left='Pressure (mBAR)', bottom='Time (s)')
-        self.plots[3].setTitle("Resistance")
-        self.plots[3].setLabels(left='Resistance (Ohm)', bottom='Time (s)')
-
-        # Initialize plot data objects
-        self.plot_voltage = self.plots[0].plot([], pen=pg.mkPen(color='b', width=2))
-        self.plot_current = self.plots[1].plot([], pen=pg.mkPen(color='r', width=2))
-        self.plot_pressure = self.plots[2].plot([], pen=pg.mkPen(color='g', width=2))
-        self.plot_resistance = self.plots[3].plot([], pen=pg.mkPen(color='m', width=2))
+        self.graphics_layout.addLabel("Load a recording to see ephys.")
+        self.graph_scroll = QtWidgets.QScrollArea()
+        self.graph_scroll.setFrameShape(QFrame.NoFrame)
+        self.graph_scroll.setWidgetResizable(True)
+        self.graph_scroll.setWidget(self.graphics_layout)
+        self.graph_layout.addWidget(self.graph_scroll)
+        self.plots = []
+        self.graph_curves = {}
 
         self.graph_stack.addWidget(self.graph_frame)  # Add 2D graphs to stack
 
@@ -1345,6 +1402,13 @@ class IntegratedTimeline(QMainWindow):
         self.info.setStyleSheet("color: white;")  # Ensure text is visible on dark background
 
         info_frame_layout.addWidget(self.info, stretch=1)
+
+        self.pipette_selector = QComboBox()
+        self.pipette_selector.setAccessibleName("Replay pipette")
+        self.pipette_selector.setToolTip("Choose the pipette for movement readouts, state chapters, and export clip boundaries.")
+        self.pipette_selector.currentIndexChanged.connect(self._on_pipette_changed)
+        self.pipette_selector.hide()
+        info_frame_layout.addWidget(self.pipette_selector)
 
         self.chapter_label = QLabel("Chapter:")
         info_frame_layout.addWidget(self.chapter_label)
@@ -1489,10 +1553,6 @@ class IntegratedTimeline(QMainWindow):
         self._chapter_end_index = -1
         self.directory = None
 
-        # Deques for real-time graphing
-        self.pressure_deque = deque(maxlen=100)
-        self.resistance_deque = deque(maxlen=100)
-
         # Timer for playback
         self.timer = QTimer()
         self.interval = 33  # 33ms for ~30 frames per second
@@ -1513,7 +1573,6 @@ class IntegratedTimeline(QMainWindow):
             return
         was_playing = self.timer.isActive()
         self.timer.stop()
-        previous_index = self.current_index
         previous_tracking = self.recorder_settings["tracking_states"]
         dialog = RecorderSettingsDialog(self.recorder_settings, self)
         if dialog.exec_() == QDialog.Accepted:
@@ -1530,11 +1589,7 @@ class IntegratedTimeline(QMainWindow):
             self._pipette_focuser_init_failed = False
             self._reset_inference_state()
             if previous_tracking != self.recorder_settings["tracking_states"]:
-                self._populate_chapters()
-                self.current_index = min(previous_index, max(0, len(self.data_manager.image_paths) - 1))
-                self.slider.blockSignals(True)
-                self.slider.setValue(self.current_index)
-                self.slider.blockSignals(False)
+                self._populate_chapters(self.current_index)
             if self.enable_replay_inference:
                 self.toggle_replay_inference(True)
             elif self.data_manager.image_paths:
@@ -1823,6 +1878,8 @@ class IntegratedTimeline(QMainWindow):
             self._reset_inference_state()
             self._geometry_camera_initialized = False
             self.refresh_view_order()
+            self._populate_pipettes()
+            self._configure_graph_curves()
 
             self._set_loading_popup_message("Preparing timeline chapters...")
             self._populate_chapters()
@@ -2145,7 +2202,13 @@ class IntegratedTimeline(QMainWindow):
             painter.setPen(color)
             painter.drawText(10, 22 + 20 * index, label)
         painter.setPen(QtGui.QColor(255, 255, 255))
-        painter.drawText(10, 22 + 20 * len(legend), recorded.get('status', 'Recorded geometry unavailable'))
+        status = recorded.get('status', 'Recorded geometry unavailable')
+        if self.data_manager.has_secondary_pipettes:
+            label = self.pipette_selector.currentText()
+            status = f"{label} · {status}"
+            if self.enable_replay_inference:
+                painter.drawText(10, 42 + 20 * len(legend), "Camera inference · pipette identity unknown")
+        painter.drawText(10, 22 + 20 * len(legend), status)
 
         self._draw_overlay_point(
             painter,
@@ -2199,13 +2262,62 @@ class IntegratedTimeline(QMainWindow):
         painter.end()
         return pixmap
 
-    def _populate_chapters(self):
+    def _populate_pipettes(self):
+        manager = self.data_manager
+        with QtCore.QSignalBlocker(self.pipette_selector):
+            self.pipette_selector.clear()
+            for key in manager.pipette_ids:
+                self.pipette_selector.addItem(key.replace("_", " ").capitalize(), key)
+            self.pipette_selector.setCurrentIndex(self.pipette_selector.findData(manager.active_pipette))
+        self.pipette_selector.setVisible(len(manager.pipette_ids) > 1)
+
+    def _on_pipette_changed(self, index):
+        key = self.pipette_selector.itemData(index)
+        if key is None or key == self.data_manager.active_pipette:
+            return
+        self.data_manager.select_pipette(key)
+        self._reset_inference_state()
+        self._populate_chapters(self.current_index)
+        self.update_view()
+
+    def update_movement_info(self, timestamp):
+        manager = self.data_manager
+        entry = manager.get_closest_movement_entry(timestamp)
+        stage = entry
+        if stage is None:
+            # All movement CSVs carry the same stage and microscope encoders.
+            for key in manager.pipette_ids:
+                stage = manager.get_closest_movement_entry(timestamp, key)
+                if stage is not None:
+                    break
+        details = [f"{timestamp - manager.init_image_time:.2f} s"]
+        if stage is not None:
+            if manager.has_secondary_pipettes:
+                x, y, z = stage['motors'][:3]
+                details.extend((f"Stage XY ({x:.1f}, {y:.1f}) µm", f"Scope Z encoder {z:g}"))
+            else:
+                x, y = stage['stage']
+                details.extend((f"Stage XY ({x:.3f}, {y:.3f}) mm", f"Microscope Z {stage['microscope_z']:.3f} mm"))
+        pipette_label = manager.active_pipette.replace("_", " ").capitalize()
+        if entry is None:
+            details.append(f"{pipette_label} movement unavailable")
+        elif manager.has_secondary_pipettes:
+            x, y, z = entry['motors'][3:]
+            details.append(f"{pipette_label} XYZ ({x:.1f}, {y:.1f}, {z:.1f}) µm")
+        else:
+            x, y, z = entry['pipette']
+            details.append(f"{pipette_label} XYZ ({x:.3f}, {y:.3f}, {z:.3f}) mm")
+        if not manager.graph_data:
+            details.append(f"No signal recording for {pipette_label}")
+        self.info.setText("  |  ".join(details))
+
+    def _populate_chapters(self, frame_index=0):
         """Build selectable replay ranges from recorded state windows."""
         frame_count = len(self.data_manager.timestamps)
         full_end = frame_count - 1
         self._chapter_start_index = 0
         self._chapter_end_index = full_end
-        self.current_index = 0
+        self.current_index = max(0, min(frame_index, full_end))
 
         self.chapter_selector.blockSignals(True)
         self.slider.blockSignals(True)
@@ -2231,7 +2343,7 @@ class IntegratedTimeline(QMainWindow):
             self.chapter_selector.setCurrentIndex(0)
             self.slider.setMinimum(0)
             self.slider.setMaximum(max(0, full_end))
-            self.slider.setValue(0)
+            self.slider.setValue(self.current_index)
         finally:
             self.slider.blockSignals(False)
             self.chapter_selector.blockSignals(False)
@@ -2407,104 +2519,203 @@ class IntegratedTimeline(QMainWindow):
             self.update_aux_image()
         super().resizeEvent(event)  # Ensure the base class resizeEvent is also called
 
+    def _configure_graph_curves(self):
+        self.graphics_layout.clear()
+        self.plots.clear()
+        self.graph_curves.clear()
+        manager = self.data_manager
+        keys = manager.graph_pipette_ids
+        multiple = len(keys) > 1
+        self.graphics_layout.setMinimumSize(275 * len(keys) if multiple else 0,
+                                            540 if multiple else 0)
+        self.graph_scroll.horizontalScrollBar().setValue(0)
+        self.graph_scroll.verticalScrollBar().setValue(0)
+        if not keys:
+            self.graphics_layout.addLabel("No ephys recorded.")
+            return
+        metrics = (
+            ('voltage', 'Voltage (V)', 'Sample', 'b'),
+            ('current', 'Current (A)', 'Sample', 'r'),
+            ('pressure', 'Pressure (mbar)', 'Time (s)', 'g'),
+            ('resistance', 'Resistance (MΩ)', 'Time (s)', 'm'),
+        )
+        for column, key in enumerate(keys):
+            label = key.replace('_', ' ').capitalize()
+            channel_color = replay_pipette_color(key)
+            show_header = manager.has_secondary_pipettes
+            if show_header:
+                self.graphics_layout.addLabel(label, row=0, col=column, colspan=1 if multiple else 2,
+                                              color=channel_color, bold=True)
+            curves = {}
+            for index, (metric, axis_label, x_axis, metric_color) in enumerate(metrics):
+                row, col = (index, column) if multiple else divmod(index, 2)
+                plot = self.graphics_layout.addPlot(row=row + int(show_header), col=col)
+                plot.setLabels(left=axis_label, bottom=x_axis)
+                if not multiple:
+                    plot.setTitle(metric.capitalize())
+                pen = pg.mkPen(channel_color if show_header else metric_color, width=2)
+                curves[metric] = plot.plot([], name=label, pen=pen)
+                self.plots.append(plot)
+            self.graph_curves[key] = curves
+
     def update_graphs(self):
-        """Update the 2D graphs with the current timepoint data."""
+        """Show each pipette's electrical and pressure signals at the camera time."""
         if not self.check_data_loaded():
             return
+        timestamp = self.data_manager.timestamps[self.current_index]
+        for key, curves in self.graph_curves.items():
+            history = self.data_manager.get_graph_history(timestamp, key)
+            entry = history[-1] if history else {}
+            times = [row['time'] - self.data_manager.init_image_time for row in history]
+            curves['voltage'].setData(entry.get('voltage', []))
+            curves['current'].setData(entry.get('current', []))
+            curves['pressure'].setData(times, [row['pressure'] for row in history])
+            curves['resistance'].setData(times, [row['resistance'] for row in history])
+        self.update_movement_info(timestamp)
 
-        # Find the closest graph_data entry for the current timestamp
-        current_timestamp = self.data_manager.timestamps[self.current_index]
-        graph_index = next((i for i, data in enumerate(self.data_manager.graph_data) if data['time'] >= current_timestamp), None)
+    def _shared_rig_pose(self, timestamp, scene, positions=None):
+        """Place the shared stage and objective in the displayed tips' frame (mm)."""
+        manager = self.data_manager
+        clearance = (self.recorder_settings['microscope_offset_um'] * manager.scaling_factor
+                     if self.recorder_settings['apply_microscope_offset'] else 0.)
+        if positions is not None:
+            if positions['microscope_z'] is not None:
+                return positions['stage'], positions['microscope_z'], ''
+            return positions['stage'], clearance, 'Schematic objective height'
 
-        if graph_index is not None:
-            graph_data = self.data_manager.graph_data[graph_index]
+        # Each movement CSV repeats the shared encoders. A near first sample
+        # also covers cameras that started a fraction of a second earlier.
+        sample = None
+        home = None
+        scope_scale = None
+        for key, history in manager.geometry_by_pipette.items():
+            if sample is None:
+                entry = manager.get_closest_movement_entry(timestamp, key)
+                if entry is not None and abs(entry['time'] - timestamp) <= 1.0:
+                    sample = entry['motors']
+            if history is None:
+                continue
+            idx = bisect.bisect_right(history.times, timestamp) - 1
+            if idx >= 0:
+                state = history.states[idx]
+                if scope_scale is None:
+                    scope_scale = state['scope_units_per_um']
+                if scene == 'homes' and home is None and state['calibration'] is not None:
+                    candidate = state['calibration']['home']
+                    if candidate.shape == (6,) and np.isfinite(candidate).all():
+                        home = candidate
 
-            # Update deques
-            self.pressure_deque.clear()
-            self.resistance_deque.clear()
-            start_index = max(0, graph_index - 99)
-            for i in range(start_index, graph_index + 1):
-                data = self.data_manager.graph_data[i]
-                self.pressure_deque.append(data['pressure'])
-                self.resistance_deque.append(data['resistance'])
+        if sample is None:
+            return (0., 0.), clearance, 'Rig schematic (no synchronized stage sample)'
+        if home is not None:
+            stage = (sample[:2] - home[3:5]) * manager.scaling_factor
+            if scope_scale:
+                z = (home[5] - sample[2] / scope_scale) * manager.scaling_factor
+                return stage, z, ''
+            return stage, clearance, 'Schematic objective height'
 
-            # Update plot data
-            self.plot_voltage.setData(graph_data['voltage'])
-            self.plot_current.setData(graph_data['current'])
-            self.plot_pressure.setData(list(self.pressure_deque))
-            self.plot_resistance.setData(list(self.resistance_deque))
+        # In the motor-displacement scene only relative travel is meaningful.
+        # Use the same starting sample as the selected pipette when available.
+        rows = manager.movement_data or next(rows for rows in manager.movement_by_pipette.values() if rows)
+        origin = rows[0]['motors']
+        stage = (sample[:2] - origin[:2]) * manager.scaling_factor
+        if scope_scale:
+            delta_z = (origin[2] - sample[2]) * manager.scaling_factor / scope_scale
+            return stage, clearance + delta_z, 'Rig relative to start (schematic objective offset)'
+        return stage, clearance, 'Rig relative to start (schematic objective height)'
 
-            # Retrieve the closest movement data entry based on current_timestamp
-            movement_entry = self.data_manager.get_closest_movement_entry(current_timestamp)
+    def _rig_tips(self, timestamp):
+        manager = self.data_manager
+        tips = {}
+        calibrations = {}
+        reference_z = None
+        for key, history in manager.geometry_by_pipette.items():
+            if history is None:
+                continue
+            calibration, motor = history.calibration_and_motor_at(timestamp)
+            if calibration is not None:
+                calibrations[key] = calibration
+            if reference_z is None and calibration is not None:
+                home = calibration['home']
+                if home.shape == (6,) and np.isfinite(home).all():
+                    reference_z = home[5]
+            tip = calibrated_tip_from_home(calibration, motor)
+            if tip is not None:
+                tips[key] = tip
+        selected = manager.active_pipette
+        entry = manager.get_closest_movement_entry(timestamp)
+        has_sample = entry is not None and abs(entry['time'] - timestamp) <= 1.0
+        if tips and (selected in tips or not has_sample):
+            # All tips share the optical axis and one Z datum, even when the
+            # individual home positions were saved at different scope heights.
+            for key, tip in tips.items():
+                tip[2] += reference_z
+                tips[key] = tip * manager.scaling_factor
+            return tips, calibrations, 'Tips from saved homes (mm)', 'homes'
 
-            if movement_entry:
-                stage_x, stage_y = movement_entry['stage']       # Correctly unpack stage
-                microscope_z = movement_entry['microscope_z']     # Retrieve microscope_z separately
-                pipette_x, pipette_y, pipette_z = movement_entry['pipette']
-                time = current_timestamp - self.data_manager.init_image_time
-                info_text = (
-                    f"Time: {time:.2f} s, "
-                    f"Stage: (X: {stage_x:.2f} mm, Y: {stage_y:.2f} mm, Z: {microscope_z:.2f} mm), "
-                    f"Pipette: (X: {pipette_x:.2f} mm, Y: {pipette_y:.2f} mm, Z: {pipette_z:.2f} mm)<br>"
-                    f"<span style='font-size: 24px; color: red;'>X "
-                    f"<span style='font-size: 24px; color: green;'>Y "
-                    f"<span style='font-size: 24px; color: blue;'>Z"
-                )
-            else:
-                info_text = f"Time: {current_timestamp:.2f} s, No movement data available."
-
-            self.info.setText(info_text)
-        else:
-            self.info.setText("No graph data available for this timestamp.")
+        # Without a calibration the motor coordinates of different manipulators
+        # have unrelated origins. Show only the selected encoder's travel.
+        rows = manager.movement_by_pipette.get(selected, [])
+        if rows and has_sample:
+            delta = (entry['motors'][3:] - rows[0]['motors'][3:]) * manager.scaling_factor
+            return {selected: delta}, calibrations, f'{selected} motor displacement (mm)', selected
+        return {}, calibrations, f'No synchronized movement for {selected}', selected
 
     def update_3d_view(self, timestamp=None):
-        """Update the 3D visualization based on the current timepoint."""
-        if not self.check_data_loaded():
+        manager = self.data_manager
+        if not self.check_data_loaded() or self.current_index >= len(manager.image_paths):
             return
-
-        if self.current_index >= len(self.data_manager.image_paths):
-            return
-
-        # Get the current image timestamp
-        current_timestamp = self.data_manager.timestamps[self.current_index] if timestamp is None else timestamp
-
-        # Retrieve the closest movement data entry based on current_timestamp
-        movement_entry = self.data_manager.get_closest_movement_entry(current_timestamp)
-
-        if movement_entry:
-            reference, phase = phase_reference_for_timestamp(
-                self.data_manager.movement_data, self.data_manager.state_windows, current_timestamp)
-            settings = self.recorder_settings
-            overlay = self._frame_overlay_results or {}
-            image_size = QtGui.QImage(self.data_manager.image_paths[self.current_index]).size()
-            history = self.data_manager.recorded_geometry
-            recorded = history.at(current_timestamp) if history is not None else {}
-            positions = recorded.get('positions')
-            for item in (self.three_d_view.pipette_mesh, self.three_d_view.stage_mesh,
-                         self.three_d_view.microscope_mesh):
-                item.setVisible(positions is not None)
-            if positions is None:
-                if hasattr(self, '_cell_3d_marker'):
-                    self._cell_3d_marker.setData(pos=np.empty((0, 3)))
-                self._reconstruction_positions = None
-                return
-            self.three_d_view.update_objects(
-                microscope_z=positions["microscope_z"],
-                stage_pos=positions["stage"],
-                pipette_pos=positions["pipette"]
-            )
-            if not hasattr(self, "_cell_3d_marker"):
-                self._cell_3d_marker = gl.GLScatterPlotItem(size=12, color=(1, .85, .2, 1), pxMode=True)
-                self.three_d_view.addItem(self._cell_3d_marker)
-            cell_position = positions.get("cell_position")
-            self._cell_3d_marker.setData(pos=np.array([cell_position]) if cell_position is not None else np.empty((0, 3)))
-            self._reconstruction_positions = positions
-            if not getattr(self, "_geometry_camera_initialized", False):
-                self.three_d_view.opts['distance'] = 1.0
-                self._geometry_camera_initialized = True
+        if timestamp is None:
+            timestamp = manager.timestamps[self.current_index]
+        view = self.three_d_view
+        positions = (manager.recorded_geometry.at(timestamp).get('positions')
+                     if manager.recorded_geometry is not None else None)
+        selected = manager.active_pipette
+        tips, calibrations, caption, scene = {}, {}, '', 'single'
+        if manager.has_secondary_pipettes or positions is None:
+            tips, calibrations, caption, scene = self._rig_tips(timestamp)
+            if positions is not None:
+                if scene == 'homes' and selected in tips:
+                    # Both frames use inverse stage calibration for XY and
+                    # positive-up Z, in mm. Translate all tips together so the
+                    # selected tip coincides with its observed cell-relative pose.
+                    offset = positions['pipette'] - tips[selected]
+                    tips = {key: tip + offset for key, tip in tips.items()}
+                else:
+                    tips = {selected: positions['pipette']}
+                caption = f'Tips relative to {selected} target cell (mm)'
+                scene = ('cell', selected)
+        if scene == selected:
+            # Displacement is in the manipulator's local axes.
+            calibrations = {}
+        stage, scope, note = self._shared_rig_pose(timestamp, scene, positions)
+        if note:
+            caption = ' · '.join(filter(None, (caption, note)))
+        if manager.has_secondary_pipettes:
+            view.show_tips(tips, selected, caption, calibrations)
+            legacy_tip = None
         else:
-            # Optionally, handle cases where no movement data is available
-            pass
+            view.show_tips({}, selected, caption)
+            legacy_tip = positions['pipette'] if positions is not None else tips.get(selected)
+        view.pipette_mesh.setVisible(legacy_tip is not None)
+        view.stage_mesh.setVisible(stage is not None)
+        view.microscope_mesh.setVisible(scope is not None)
+        view.update_objects(scope, stage, legacy_tip)
+        self._reconstruction_positions = positions
+        if positions is not None and not hasattr(self, '_cell_3d_marker'):
+            self._cell_3d_marker = gl.GLScatterPlotItem(size=12, color=(1, .85, .2, 1), pxMode=True)
+            view.addItem(self._cell_3d_marker)
+        if hasattr(self, '_cell_3d_marker'):
+            cell = positions.get('cell_position') if positions else None
+            self._cell_3d_marker.setData(pos=np.array([cell]) if cell is not None else np.empty((0, 3)))
+        if not getattr(self, '_geometry_camera_initialized', False) or scene != self._camera_scene:
+            travel = None
+            if scene == selected and tips:
+                motors = np.array([row['motors'][3:] for row in manager.movement_data])
+                travel = (motors - motors[0]) * manager.scaling_factor
+            view.frame_rig(travel)
+            self._camera_scene = scene
+            self._geometry_camera_initialized = True
 
 # ------------------- Main Function -------------------
 

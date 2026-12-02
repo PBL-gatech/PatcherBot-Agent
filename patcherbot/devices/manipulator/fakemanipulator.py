@@ -5,17 +5,30 @@ It has 9 axes, numbered 1 to 9.
 
 from __future__ import print_function, absolute_import
 from .manipulator import Manipulator
+from functools import wraps
 
 from numpy import zeros, clip, pi
 import numpy as np
 import time
 import math
+import threading
 
 __all__ = ['FakeManipulator']
+
+
+def _with_motion_lock(method):
+    """Position reads advance simulated motion and must serialize with commands."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._motion_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
 
 class FakeManipulator(Manipulator):
     def __init__(self, min=None, max=None):
         Manipulator.__init__(self)
+        self._motion_lock = threading.RLock()
         # Minimum and maximum positions for all axes.
         self.min = min
         self.max = max
@@ -45,6 +58,7 @@ class FakeManipulator(Manipulator):
         """
         self.max_accel = accel
 
+    @_with_motion_lock
     def position(self, axis=None):
         """
         Returns the current position(s) in micrometers.
@@ -66,6 +80,7 @@ class FakeManipulator(Manipulator):
 
 
 
+    @_with_motion_lock
     def position_group(self, axes):
         """
         Returns the current positions for the given axes.
@@ -87,6 +102,7 @@ class FakeManipulator(Manipulator):
         return np.array(self.x)[indices]
 
 
+    @_with_motion_lock
     def update_axis(self, axis):
         """
         Updates the position on the given axis if a command is being executed.
@@ -124,6 +140,7 @@ class FakeManipulator(Manipulator):
         self.cmd_time[idx] = None
         return False
 
+    @_with_motion_lock
     def absolute_move(self, x, axis, speed=None):
         """
         Moves the given axis to an absolute position x (in um).
@@ -159,6 +176,7 @@ class FakeManipulator(Manipulator):
         direction = math.copysign(1, target - current_pos) if target != current_pos else 0
         self.speeds[axis-1] = used_speed * direction
 
+    @_with_motion_lock
     def absolute_move_group(self, x, axes, speed=None):
         """
         Moves a group of axes to the specified absolute positions.
@@ -222,6 +240,7 @@ class FakeManipulator(Manipulator):
             targets.append(current_pos + displacement)
         self.absolute_move_group(targets, axes, speed)
 
+    @_with_motion_lock
     def absolute_move_group_velocity(self, vel, axes):
         """
         Moves the given group of axes continuously at the specified velocity.
@@ -261,6 +280,7 @@ class FakeManipulator(Manipulator):
         """
         self.absolute_move_group_velocity(vel, axes)
 
+    @_with_motion_lock
     def stop(self, axis):
         """
         Stops any movement on the specified axis.
@@ -323,8 +343,7 @@ class FakeManipulator(Manipulator):
         while True:
             all_reached = True
             for i, axis in enumerate(axes):
-                self.update_axis(axis)
-                current_pos = self.x[axis-1]
+                current_pos = self.position(axis)
                 target = position[i] if position.size > 1 else position.item()
                 if abs(current_pos - target) > precision:
                     all_reached = False

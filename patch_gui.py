@@ -4,7 +4,6 @@ faulthandler.enable()
 # faulthandler.dump_traceback_later(5)
 
 import sys
-import atexit
 from PyQt5.QtWidgets import QApplication, QMessageBox
 import traceback
 from patcherbot.utils.exception_handler import set_global_exception_hook
@@ -15,6 +14,8 @@ set_global_exception_hook()
 
 from patcherbot.utils.log_utils import setup_logging
 from patcherbot.utils.RecordingStateManager import RecordingStateManager
+from patcherbot.utils.FileLogger import FileLogger
+from patcherbot.utils.rig_sampling import GraphRecorder
 from patcherbot.utils.multipipette_helper import pipette_label
 from patcherbot.interface import AutoPatchInterface
 from patcherbot.interface.pipettes import PipetteInterface
@@ -120,6 +121,15 @@ def main():
     gui = PatchGui(camera, pipette_camera, pipette_controller, patch_controller, recording_state_manager)
     # The Electrophysiology window shows every pipette side by side.
     graphs = EPhysGraph(pipette_graph_interfaces, recording_state_manager)
+    graph_writers = FileLogger.for_pipettes(
+        recording_state_manager, "graph_recording", patch_controller.autopatchers)
+    graph_recorder = GraphRecorder(
+        recording_state_manager, daq,
+        {key: patcher.pressure for key, patcher in patch_controller.autopatchers.items()},
+        graph_writers,
+    )
+    app.aboutToQuit.connect(graph_recorder.close)
+    graph_recorder.start()
     # graphs.location_on_the_screen()
     graphs.show()
     # The live window follows the active pipette (chosen in the main window's

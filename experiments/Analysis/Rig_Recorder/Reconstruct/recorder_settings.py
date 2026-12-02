@@ -2,7 +2,13 @@
 
 import math
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
+
+
+def replay_pipette_color(pipette_id):
+    """Stable channel color shared by 3D markers, live traces, and videos."""
+    number = int(pipette_id.rsplit('_', 1)[-1])
+    return QtGui.QColor.fromHsv((196 + 137 * number) % 360, 190, 255)
 
 
 DEFAULT_SETTINGS = {

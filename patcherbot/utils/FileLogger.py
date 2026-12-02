@@ -1,145 +1,128 @@
 import logging
-from datetime import datetime
-import threading
-from collections import deque
-import imageio
 import os
-import logging
+import threading
 import time
+from collections import deque
+from queue import Queue
 
-import pandas as pd
+import imageio
+import numpy as np
 
 
-class FileLogger(threading.Thread):
+class _CsvWriter(threading.Thread):
+    """One ordered, bounded queue per file, drained before stop returns."""
+
+    def __init__(self, filename, header):
+        super().__init__(name=f"Write {os.path.basename(filename)}", daemon=True)
+        self.filename = filename
+        self.header = header
+        self.rows = Queue(maxsize=128)
+        self.error = None
+
+    def run(self):
+        file = None
+        next_flush = 0
+        try:
+            for row in iter(self.rows.get, None):
+                if self.error is not None:
+                    continue
+                try:
+                    if file is None:
+                        os.makedirs(os.path.dirname(self.filename), exist_ok=True)
+                        file = open(self.filename, "a", encoding="utf-8")
+                        if file.tell() == 0:
+                            file.write(self.header + "\n")
+                    # tolist() uses Python number literals for NumPy traces.
+                    fields = (v.tolist() if hasattr(v, "tolist") else v for v in row)
+                    file.write(";".join(map(str, fields)) + "\n")
+                    now = time.monotonic()
+                    if now >= next_flush:
+                        file.flush()
+                        next_flush = now + 0.25
+                except Exception as exc:
+                    self.error = exc
+                    logging.exception("Unable to record %s", self.filename)
+                    # Keep draining so a failed disk never strands a producer.
+        finally:
+            if file is not None:
+                try:
+                    file.close()
+                except OSError as exc:
+                    self.error = exc
+                    logging.exception("Unable to close %s", self.filename)
+
+
+class FileLogger:
     def __init__(self, recording_state_manager, folder_path="experiments/Data/", recorder_filename="recording", filetype="csv", isVideo=False, frame_batch_size=500, frame_folder_name="camera_frames", aux_frame_folder_name="aux_camera_frames"):
-        super().__init__()
         self.recording_state_manager = recording_state_manager
-        self.time_truth = datetime.now()
+        self.time_truth = recording_state_manager.session_time
+        self.image_type = "webp"
 
-        self.image_type  = "webp"
-
-        testMode = self.recording_state_manager.testMode
-        if testMode:
+        folder_path = os.fspath(folder_path)
+        if recording_state_manager.testMode:
             folder_path = folder_path.replace("Data/", "Data/TEST_")
-
         self.frame_folder_name = frame_folder_name
         self.aux_frame_folder_name = aux_frame_folder_name
-
         self.folder_path = os.path.join(folder_path, self.time_truth.strftime("%Y_%m_%d-%H_%M"))
         self.camera_folder_path = os.path.join(self.folder_path, self.frame_folder_name)
         self.aux_camera_folder_path = os.path.join(self.folder_path, self.aux_frame_folder_name)
         self.filename = os.path.join(self.folder_path, recorder_filename + "." + filetype)
-        self.file = None
+        self._writer = None
+        self._writer_lock = threading.Lock()
+        self._closed = False
+        self._last_csv_time = None
         self.last_frameno = 0
         self.last_aux_frameno = 0
         self.frame_batch_size = frame_batch_size
         self.frame_batch_limit = int(frame_batch_size * 0.8)
-
-        self.batch_mode_movements = False
-        self.batch_mode_graph = False
-
-        self.write_event = threading.Event()
-        self.write_event.set()
         self.is_video = isVideo
-        self.write_frame = threading.Event() if isVideo else None
-        if self.write_frame:
-            self.write_frame.set()
-
+        self.write_frame = threading.Event()
+        self.write_frame.set()
         self.batch_frames = deque(maxlen=frame_batch_size)
-        # self.graph_contents = deque(maxlen=frame_batch_size)
-        self.movement_contents = deque(maxlen=frame_batch_size)
+        self.folder_created = False
+        if not isVideo:
+            recording_state_manager.register_recorder(self)
 
-        self.last_movement_time = None
-        self.last_graph_time = None
-        self.folder_created = False  # Flag to track folder creation
-
-        logging.info(f"FileLogger initialized. Folder path set to: {self.folder_path}")
+    @classmethod
+    def for_pipettes(cls, manager, basename, pipette_keys, folder_path="experiments/Data/rig_recorder_data/"):
+        """The first selected pipette keeps the filename used by older readers."""
+        return {
+            key: cls(manager, folder_path, basename if index == 0 else f"{basename}_{key}")
+            for index, key in enumerate(pipette_keys)
+        }
 
     def create_folder(self):
-        # Check if the recording is enabled before creating the folder
         if self.recording_state_manager.is_recording_enabled() and not self.folder_created:
             try:
                 os.makedirs(self.camera_folder_path, exist_ok=True)
                 os.makedirs(self.aux_camera_folder_path, exist_ok=True)
-                self.folder_created = True  # Set the flag to True once folder is created
-                print(f"Created folder at: {self.folder_path}")
+                self.folder_created = True
             except OSError as exc:
                 logging.error("Error creating folder for recording: %s", exc)
 
+    def _queue_row(self, header, row):
+        with self.recording_state_manager.recording_tick() as enabled:
+            if not enabled:
+                return
+            with self._writer_lock:
+                if self._closed or self._last_csv_time == row[0]:
+                    return
+                if self._writer is None:
+                    self._writer = _CsvWriter(self.filename, header)
+                    self._writer.start()
+                self._writer.rows.put(row)
+                self._last_csv_time = row[0]
 
-    def open(self):
-        self.file = open(self.filename, "a+")
-        self.file.seek(0, os.SEEK_END)
-        is_empty = self.file.tell() == 0
-
-        if is_empty:
-            headers = {
-                "movement_recording.csv": "timestamp;st_x;st_y;st_z;pi_x;pi_y;pi_z",
-                "graph_recording.csv": "timestamp;pressure;resistance;current;voltage",
-            }
-            header = headers.get(os.path.basename(self.filename))
-            if header:
-                self.file.write(f"{header}\n")
-                self.file.flush()
-
-
-        print(f"Opened file at: {self.filename}")
-
-    def _write_to_file(self, contents):
-        if self.file is None:
-            self.open()
-        self.file.write(contents)
-        self.file.flush()
-        self.write_event.set()  # Signal that writing is done
-        # print("Wrote file contents at path: ", self.filename)
-
-    def _write_to_file_batch(self, contents):
-        if self.file is None:
-            self.open()
-        self.file.writelines(contents)
-        self.file.flush()
-        self.write_event.set()  # Signal that writing is done
-        # print("Wrote file contents at path: ", self.filename)
-
-    def write_graph_data(self, time_value, pressure: float, resistance: float, current, voltage):
-    # ? time_current is probably not necessary, will remove in a future commit when confirmed.
-    # def write_graph_data(self, time_value, pressure: float, resistance: float, time_current, current):
-        if not self.recording_state_manager.is_recording_enabled():
-            return
-        if time_value == self.last_graph_time:
-            return
-        self.last_graph_time = time_value
-        self.create_folder()  # Create the folder if recording is enabled and it's the first time
-        # content = f"timestamp:{time_value}  pressure:{pressure}  resistance:{resistance}  / current:{current}\n"
-        content = f"{time_value};{pressure};{resistance};{current};{voltage}\n"
-        self.write_event.clear()
-        threading.Thread(target=self._write_to_file, args=(content,)).start()
+    def write_graph_data(self, time_value, pressure, resistance, current, voltage):
+        # The writer may still be formatting this row when the caller reuses
+        # its buffers. Snapshot the numeric data before handing it off.
+        self._queue_row("timestamp;pressure;resistance;current;voltage",
+                        (time_value, pressure, resistance,
+                         np.array(current, copy=True), np.array(voltage, copy=True)))
 
     def write_movement_data_batch(self, time_value, stage_x, stage_y, stage_z, pipette_x, pipette_y, pipette_z):
-        # start_time = time.perf_counter_ns()
-        if not self.recording_state_manager.is_recording_enabled():
-            return
-        if time_value == self.last_movement_time:
-            return
-        self.last_movement_time = time_value
-        self.create_folder()  # Create the folder if recording is enabled and it's the first time
-        content = f"{time_value};{stage_x};{stage_y};{stage_z};{pipette_x};{pipette_y};{pipette_z}\n"
-
-        #print('New Pos: ' + content)
-
-        self.movement_contents.append(content)
-        if len(self.movement_contents) >= self.frame_batch_limit:
-            # logging.info(f"Batch size reached for MOVEMENT. Writing to disk at {datetime.now() - self.time_truth} seconds after start")
-            self._flush_contents(self.movement_contents)
-        # end_time = time.perf_counter_ns()
-        # print(f"Time taken to write movement data: {(end_time - start_time)/1e6} ms")
-
-    def _flush_contents(self, data):
-        if data:
-            contents = data.copy()
-            data.clear()
-            self.write_event.clear()
-            threading.Thread(target=self._write_to_file_batch, args=(contents,)).start()
+        self._queue_row("timestamp;st_x;st_y;st_z;pi_x;pi_y;pi_z",
+                        (time_value, stage_x, stage_y, stage_z, pipette_x, pipette_y, pipette_z))
 
     def _save_image(self, frame, path, wait=False):
         if wait:
@@ -197,55 +180,23 @@ class FileLogger(threading.Thread):
         self._save_image(frame, image_path)
         self.last_aux_frameno = frameno
 
-    def setBatchGraph(self, value=True):
-        self.batch_mode_graph = value
-    def setBatchMoves(self, value=True):
-        self.batch_mode_movements = value
-
-    def flush_movement_data(self):
-        if not self.write_event.is_set():
-            self.write_event.wait()
-        if not self.movement_contents:
-            return
-
-        try:
-            os.makedirs(self.folder_path, exist_ok=True)
-        except OSError as exc:
-            logging.error("Error ensuring movement folder exists: %s", exc)
-
-        if self.file is None:
-            self.open()
-
-        contents = list(self.movement_contents)
-        self.movement_contents.clear()
-
-        self.write_event.clear()
-        self.file.writelines(contents)
-        self.file.flush()
-        self.write_event.set()
-
     def handle_recording_stopped(self):
-        if self.is_video and self.write_frame:
+        if self.is_video:
             self._save_image_sleep()
             self.write_frame.wait()
-        self.flush_movement_data()
+            return
+        with self._writer_lock:
+            if self._writer is None:
+                return
+            writer = self._writer
+            writer.rows.put(None)
+            writer.join()
+            self._writer = None
+            self._last_csv_time = None
+            if writer.error is not None:
+                raise OSError(f"Recording failed for {self.filename}") from writer.error
 
     def close(self):
-        if self.file is not None:
-            logging.info("Closing file: %s", self.filename)
-            # if self.batch_mode_graph and self.graph_contents:
-            #     self._flush_contents(self.graph_contents)
-            if self.batch_mode_movements and self.movement_contents:
-                self._flush_contents(self.movement_contents)
-            self.write_event.wait()  # Wait for the last task to complete
-
-            self.file.close()
-            self.file = None
-
-        self.write_frame.wait()
-        logging.info("Closing CSV recorder writing thread")
-        if self.batch_frames:
-            self._write_batch_to_disk()
-        if self.is_video:
-            logging.info("Closing frame saving thread")
-
+        with self._writer_lock:
+            self._closed = True
+        self.handle_recording_stopped()

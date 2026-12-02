@@ -100,3 +100,7 @@ experiments/Datasets/temp_dataset.hdf5
 !/tests/test_nidaq_signal_path.py
 !/tests/test_multipipette_helper.py
 !/tests/test_multipipette_motion.py
+!/tests/test_movement_recording.py
+!/tests/test_recorder_writes.py
+!/tests/test_rig_graph_sampling.py
+!/tests/test_rig_replay_multipipette.py
