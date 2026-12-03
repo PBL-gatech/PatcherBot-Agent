@@ -90,10 +90,13 @@ class EPhysLogger(threading.Thread):
             image_path = os.path.join(self.folder_path, f"{filename_override}.png")
         else:
             image_path = f"{self.filename}_{index}.png"
-        exporter = QtGui.QImage(plot.width(), plot.height(), QtGui.QImage.Format_ARGB32)
-        painter = QtGui.QPainter(exporter)
-        plot.render(painter)
-        painter.end()
+        if isinstance(plot, QtGui.QImage):
+            exporter = plot   # already rendered (e.g. ProtocolGraph.render_image)
+        else:
+            exporter = QtGui.QImage(plot.width(), plot.height(), QtGui.QImage.Format_ARGB32)
+            painter = QtGui.QPainter(exporter)
+            plot.render(painter)
+            painter.end()
 
         if exporter.save(image_path):
             logging.info("Saved plot to %s", image_path)
@@ -132,10 +135,13 @@ class EPhysLogger(threading.Thread):
         self.create_folder()
         basename = self._optogenetic_basename(index, protocol_type)
         image_path = os.path.join(self.folder_path, f"{basename}.webp")
-        exporter = QtGui.QImage(plot.width(), plot.height(), QtGui.QImage.Format_ARGB32)
-        painter = QtGui.QPainter(exporter)
-        plot.render(painter)
-        painter.end()
+        if isinstance(plot, QtGui.QImage):
+            exporter = plot
+        else:
+            exporter = QtGui.QImage(plot.width(), plot.height(), QtGui.QImage.Format_ARGB32)
+            painter = QtGui.QPainter(exporter)
+            plot.render(painter)
+            painter.end()
 
         if exporter.save(image_path):
             logging.info("Saved plot to %s", image_path)
