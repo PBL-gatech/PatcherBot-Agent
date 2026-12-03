@@ -101,6 +101,11 @@ class CalibrationConfig(Config):
     collision_velocity_lookahead_s = NumberWithUnit(
         0.5, unit="s", bounds=(0, 10),
         doc="How far ahead the collision guard projects velocity commands")
+    collision_overlay = Boolean(
+        False,
+        # Tints the main camera image in the active pipette's colour where the
+        # guard lets it move and shades/hatches where it doesn't (2+ pipettes).
+        doc="Show the active pipette's allowed region on the camera image")
     pipette_detector_type = param.Selector(default="v5", objects=["v5", "yolo1"],
                                            doc="Pipette detector type (restart required)")
     pipette_detector_device = param.String(default="auto",
@@ -162,7 +167,8 @@ class CalibrationConfig(Config):
         ("Display", ["position_update", "record_overlays"]),
         ("Pressure", ["native_zero", "native_per_mbar", "reader_offset", "reader_scale"]),
         ("Positions", ["home_position", "home_position_stage", "safe_position", "safe_position_stage", "bath_position", "safe_position_delta_um", "home_position_delta_um"]),
-        ("Collision", ["collision_guard_enabled", "collision_tolerance_um", "collision_velocity_lookahead_s"]),
+        ("Collision", ["collision_guard_enabled", "collision_tolerance_um", "collision_velocity_lookahead_s",
+                       "collision_overlay"]),
     ]
 
     # ---- per-pipette values in the config editor ----

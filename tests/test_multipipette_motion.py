@@ -364,6 +364,32 @@ class GuardTests(unittest.TestCase):
             self.assertIn(fragment, message)
         self.assertEqual(reported, [message])
 
+    def test_allowed_region_for_overlay(self):
+        guard = guard_for(rig())
+        region = guard.allowed_region("pipette_0", (0.0, 0.0), (2000, 600))
+        self.assertIsNone(region["reason"])
+        self.assertTrue(region["inside"])
+        xs = [vertex[0] for vertex in region["allowed"]]
+        # Image from x=-2 (padding) up to 100 um short of pipette_1's tip at x=1000.
+        self.assertAlmostEqual(max(xs), 900.0)
+        self.assertAlmostEqual(min(xs), -2.0)
+        np.testing.assert_allclose(region["others"]["pipette_1"], [1000.0, 0.0])
+        np.testing.assert_allclose(region["tip"], [0.0, 0.0])
+        # pipette_1 sees the mirror image: allowed from x=1100 rightwards.
+        region = guard.allowed_region("pipette_1", (0.0, 0.0), (2000, 600))
+        self.assertAlmostEqual(min(vertex[0] for vertex in region["allowed"]), 100.0)
+        # Moving the stage shifts the picture with it.
+        shifted = guard.allowed_region("pipette_0", (50.0, 0.0), (2000, 600))
+        self.assertAlmostEqual(max(vertex[0] for vertex in shifted["allowed"]), 950.0)
+        # A tip already past the limit is reported.
+        past = guard_for(rig(p0=(950.0, 0.0, 0.0))).allowed_region("pipette_0", (0.0, 0.0), (2000, 600))
+        self.assertFalse(past["inside"])
+        # Unlocated / single pipette.
+        units = rig()
+        units["pipette_0"].calibrated = False
+        self.assertIn("not calibrated", guard_for(units).allowed_region("pipette_0", (0, 0), (10, 10))["reason"])
+        self.assertIsNone(guard_for({"pipette_0": rig()["pipette_0"]}).allowed_region("pipette_0", (0, 0), (10, 10)))
+
     def test_cells(self):
         guard = guard_for(rig())
         right_cell = np.array([-1100.0, 0.0, 0.0])           # world (1100, 0): past pipette_1

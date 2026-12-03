@@ -135,6 +135,20 @@ def move_allowed(active, target, other, tolerance, other_shaft=None):
                for before, after in zip(start, end))
 
 
+def _clip_polygon(polygon, normal, limit):
+    """The part of convex ``polygon`` (list of XY arrays) where ``normal . p <= limit``."""
+    clipped = []
+    for index, start in enumerate(polygon):
+        end = polygon[(index + 1) % len(polygon)]
+        start_excess = float(np.dot(normal, start)) - limit
+        end_excess = float(np.dot(normal, end)) - limit
+        if start_excess <= 0:
+            clipped.append(start)
+        if (start_excess < 0 < end_excess) or (end_excess < 0 < start_excess):
+            clipped.append(start + (end - start) * (start_excess / (start_excess - end_excess)))
+    return clipped
+
+
 def _usable(unit):
     return bool(getattr(unit, "calibrated", False)) and not getattr(unit, "must_be_recalibrated", False)
 
@@ -290,6 +304,59 @@ class WorkspaceGuard:
                 if reason is not None:
                     unlocated[key] = reason
         return {"enabled": self.enabled, "unlocated": unlocated}
+
+    def allowed_region(self, key, stage_xy, image_size):
+        """Where ``key``'s tip may be moved automatically, in camera image pixels.
+
+        For the camera overlay. ``stage_xy`` is the current stage XY (um) and
+        ``image_size`` the camera's ``(width, height)``. The region is the part
+        of the image on ``key``'s side of every other located pipette's limit,
+        tolerance included (the same rule as the move checks); being convex,
+        it is one polygon. Reads the pipettes' positions.
+
+        Returns None when there aren't two pipettes, otherwise a dict:
+
+        * ``reason``: why ``key`` can't be placed (then nothing else is set), else None;
+        * ``allowed``: polygon vertices (unflipped image px); empty if no part
+          of the image is allowed;
+        * ``tip``: ``key``'s tip (image px);
+        * ``others``: ``{other_key: tip (image px)}``;
+        * ``inside``: whether ``key``'s tip is currently within the region
+          (a tip already past a limit may still move, as long as it doesn't go further).
+        """
+        if len(self.units) < 2:
+            return None
+        reason = self.unlocated_reason(key)
+        if reason is not None:
+            return {"reason": reason}
+        matrix = self._stage_matrix()
+        offset = self._stage_pixels(stage_xy)
+
+        def to_um(pixel):
+            return np.linalg.solve(matrix, np.asarray(pixel, dtype=float) - offset)
+
+        def to_pixel(um):
+            return matrix @ um + offset
+
+        width, height = (float(size) for size in image_size)
+        pad = 2.0  # so the image edges of the region fall just outside the picture
+        polygon = [to_um(corner) for corner in ((-pad, -pad), (width + pad, -pad),
+                                                (width + pad, height + pad), (-pad, height + pad))]
+        seed = self.locate(key, self.units[key].position())
+        tolerance = self.tolerance
+        inside = True
+        others = {}
+        for other_key, (other, shaft) in self._seeds(key).items():
+            others[other_key] = to_pixel(other)
+            normals = boundary_normals(seed, other, shaft)
+            # Coincident tips have no line to draw (the checks fall back to a
+            # distance); leave them out of the picture.
+            for normal in normals:
+                polygon = _clip_polygon(polygon, normal, float(np.dot(normal, other)) - tolerance)
+            if normals and boundary_margin(seed, other, seed, tolerance, shaft) < 0:
+                inside = False
+        return {"reason": None, "allowed": [to_pixel(vertex) for vertex in polygon],
+                "tip": to_pixel(seed), "others": others, "inside": inside}
 
     def _seeds(self, mover):
         """``{key: (tip XY, shaft direction)}`` for every located pipette except ``mover``."""

@@ -14,6 +14,7 @@ from patcherbot.controller import TaskController
 from patcherbot.gui import CameraGui
 from patcherbot.interface import command
 from patcherbot.devices.manipulator.calibratedunit import CalibrationError
+from patcherbot.utils.multipipette_helper import pipette_color, pipette_label
 import datetime
 import cv2
 
@@ -38,10 +39,22 @@ class ManipulatorGui(CameraGui):
         self.control_thread.start()
         self.interface_signals[self.interface] = (self.pipette_command_signal,
                                                   self.pipette_reset_signal)
+        # Collision overlay first, so the other overlays are drawn on top of it.
+        self.display_edit_funcs.append(self.draw_collision_overlay)
         self.display_edit_funcs.append(self.draw_scale_bar)
         self.display_edit_funcs.append(self.display_manipulator)
         self.display_edit_funcs.append(self.show_tip)
         self.add_config_gui(self.interface.calibration_config)
+
+        # Collision overlay (Calibration tab > Collision): the active pipette's
+        # allowed region, recomputed a few times a second while switched on.
+        self._collision_region = None
+        self._collision_region_error = None
+        if len(getattr(self.interface, "calibrated_units", {})) > 1:
+            self._collision_overlay_timer = QtCore.QTimer(self)
+            self._collision_overlay_timer.setInterval(200)
+            self._collision_overlay_timer.timeout.connect(self._refresh_collision_region)
+            self._collision_overlay_timer.start()
 
         self.show_tip_on = False
         self.tip_x, self.tip_y = None, None
@@ -68,6 +81,119 @@ class ManipulatorGui(CameraGui):
         painter.setPen(pen)
         painter.setFont(QFont("Arial", int(pixmap.height()/20)))
         c_x, c_y = pixmap.width() *19.0 / 20, pixmap.height() * 19.0 / 20
+
+    # ---- collision overlay ----
+    def _refresh_collision_region(self):
+        """Recompute the active pipette's allowed region (only while the overlay is on)."""
+        if not getattr(self.interface.calibration_config, "collision_overlay", False):
+            self._collision_region = None
+            return
+        camera = self.microscope_camera
+        try:
+            key = self.interface.active_pipette
+            stage_xy = np.asarray(self.interface.calibrated_stage.position(), dtype=float).reshape(-1)[:2]
+            region = self.interface.collision_guard.allowed_region(
+                key, stage_xy, (camera.width, camera.height))
+        except Exception as error:  # e.g. a device busy or not yet calibrated
+            message = f"Collision overlay unavailable: {error}"
+            if message != self._collision_region_error:
+                self._collision_region_error = message
+                logging.getLogger(__name__).debug(message)
+            self._collision_region = dict(key=None, reason=str(error), at=time.monotonic())
+            return
+        self._collision_region_error = None
+        if region is not None:
+            region = dict(region, key=key, at=time.monotonic(),
+                          image_shape=(camera.height, camera.width))
+        self._collision_region = region
+
+    def draw_collision_overlay(self, pixmap):
+        """Tint where the active pipette may move automatically in its colour;
+        shade and hatch where the collision guard would stop it."""
+        if getattr(self, 'active_camera_role', 'main') != 'main':
+            return
+        if not getattr(self.interface.calibration_config, "collision_overlay", False):
+            return
+        region = self._collision_region
+        if region is None or time.monotonic() - region["at"] > 2.:
+            return
+        painter = QtGui.QPainter(pixmap)
+        try:
+            painter.setRenderHint(QtGui.QPainter.Antialiasing)
+            painter.setFont(QFont("Arial", max(8, int(pixmap.height() / 45))))
+            key = region.get("key")
+            label = pipette_label(key) if key is not None else "Collision overlay"
+            if region.get("reason") is not None:
+                self._draw_overlay_text(painter, f"{label}: no collision limits shown "
+                                                 f"({region['reason']})", QtGui.QColor("#ff8c00"))
+                return
+            camera = self.microscope_camera
+            if region["image_shape"] != (camera.height, camera.width):
+                return
+            width, height = camera.width, camera.height
+            sx, sy = pixmap.width() / width, pixmap.height() / height
+            flipped = getattr(camera, "flipped", False)
+
+            def to_display(point):
+                x, y = float(point[0]), float(point[1])
+                if flipped:
+                    x = width - 1 - x
+                return QtCore.QPointF(x * sx, y * sy)
+
+            color = QtGui.QColor(pipette_color(key))
+            whole = QtGui.QPainterPath()
+            whole.addRect(QtCore.QRectF(0, 0, pixmap.width(), pixmap.height()))
+            allowed = QtGui.QPainterPath()
+            if len(region["allowed"]) >= 3:
+                allowed.addPolygon(QtGui.QPolygonF([to_display(p) for p in region["allowed"]]))
+                allowed.closeSubpath()
+            forbidden = whole.subtracted(allowed)
+
+            # Forbidden: dark shade + hatching in the pipette's colour.
+            painter.fillPath(forbidden, QtGui.QColor(0, 0, 0, 80))
+            hatch = QtGui.QColor(color)
+            hatch.setAlpha(130)
+            painter.fillPath(forbidden, QtGui.QBrush(hatch, Qt.BDiagPattern))
+            # Allowed: light tint in the pipette's colour, solid outline at the limit.
+            tint = QtGui.QColor(color)
+            tint.setAlpha(45)
+            painter.fillPath(allowed, tint)
+            outline = QtGui.QColor(color)
+            outline.setAlpha(220)
+            pen = QtGui.QPen(outline, 2)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(allowed)
+
+            # The other pipettes' tips (the limits go through them), in their colours.
+            for other_key, tip in region["others"].items():
+                ring = QtGui.QPen(QtGui.QColor(pipette_color(other_key)), 2)
+                ring.setCosmetic(True)
+                painter.setPen(ring)
+                painter.drawEllipse(to_display(tip), 7, 7)
+
+            guard = self.interface.collision_guard
+            notes = []
+            if not guard.enabled:
+                notes.append("guard OFF")
+            if not region["inside"]:
+                notes.append("tip is past a limit: it may only move back")
+            text = f"{label}: allowed region (tolerance {guard.tolerance:.0f} µm)"
+            if notes:
+                text += " - " + ", ".join(notes)
+            self._draw_overlay_text(painter, text, color if not notes else QtGui.QColor("#f2c200"))
+        finally:
+            painter.end()
+
+    @staticmethod
+    def _draw_overlay_text(painter, text, color):
+        metrics = painter.fontMetrics()
+        x, y = 8, 8 + metrics.ascent()
+        backing = QtCore.QRectF(4, 4, metrics.boundingRect(text).width() + 8, metrics.height() + 8)
+        painter.fillRect(backing, QtGui.QColor(0, 0, 0, 140))
+        painter.setPen(color)
+        painter.drawText(x, y + 2, text)
 
     def draw_scale_bar(self, pixmap, text=True, autoscale=True,
                        position=True):
