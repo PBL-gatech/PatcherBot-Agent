@@ -1,9 +1,12 @@
-"""Collision guard: the active pipette stays on its own side of every other tip.
+"""Collision guard: the active pipette stays on its own side of every other
+tip, and no two pipette axes cross.
 
-The rule
---------
+The rules
+---------
 Seen from above (XY only, Z ignored), for the pipette being moved (the
-*active* pipette) and each other pipette:
+*active* pipette) and each other pipette, both of these must hold:
+
+**Tip line.**
 
 1. draw the line joining the two tips;
 2. draw the line perpendicular to it through the *other* pipette's tip;
@@ -11,22 +14,24 @@ Seen from above (XY only, Z ignored), for the pipette being moved (the
    *automatically* to any point on that same side, keeping at least
    ``collision_tolerance_um`` from the line.
 
-With several other pipettes, the target must satisfy this for each of them.
 Because the line goes through the other tip, the active pipette can come up
 to ``collision_tolerance_um`` of the other tip but never get beyond it.
 
-The limit may not cut through the other pipette's shaft (the axis running
-from its tip back to its manipulator). The perpendicular through the other
-tip has two halves, one on each side of the line joining the tips. If the
-shaft points back towards the active pipette, the half on the shaft's side
-is replaced by the shaft itself; the other half is left unchanged. The limit
-is then a bent line (perpendicular on one side, shaft on the other) and the
-active tip must keep ``collision_tolerance_um`` from both parts. The shaft
-direction comes from the pipette's calibration (its manipulator x axis,
-which the pipette lies along), i.e. the same frame the tips are placed in.
+**Axes.** Each pipette is treated as a segment (practically a ray) of
+``AXIS_LENGTH_UM`` starting at its tip and running back along its axis
+towards its manipulator. The axis direction comes from the pipette's
+calibration (its manipulator x axis, which the pipette lies along), i.e. the
+same frame the tips are placed in. Everywhere along a move, the active
+pipette's axis must stay at least ``collision_tolerance_um`` from every other
+pipette's axis, so neither pipette can cross the other's shaft. The whole
+area swept by the active axis during the move is checked, not just the end
+point, so a move cannot jump over another shaft.
 
-* A pipette that is already past a line (e.g. after a manual jog) may still
-  be moved as long as the move doesn't take it further past; retreating
+With several other pipettes, the move must satisfy both rules for each of them.
+
+* A pipette that already breaks a rule (e.g. after a manual jog: past a
+  tip line, or with its axis crossing or too close to another axis) may still
+  be moved as long as the move doesn't make things worse; retreating
   always works.
 * Manual moves (keyboard jogs, raise/lower) run inside ``guard.manual()``
   and are never checked.
@@ -60,79 +65,161 @@ import numpy as np
 
 from .errors import AutopatchError
 
-__all__ = ["CollisionError", "WorkspaceGuard", "GuardedPipetteDevice", "boundary_normals",
-           "boundary_margin", "move_allowed"]
+__all__ = ["CollisionError", "WorkspaceGuard", "GuardedPipetteDevice", "AXIS_LENGTH_UM",
+           "boundary_margin", "move_allowed", "axis_clearance", "swept_axis_clearance",
+           "axis_move_allowed"]
 
 LOGGER = logging.getLogger(__name__)
 
+# Length (um, XY) of the segment standing in for each pipette's axis, from its
+# tip back towards its manipulator. More than the size of the bath.
+AXIS_LENGTH_UM = 10000.0
+
 
 class CollisionError(AutopatchError):
-    """A pipette was asked to move past another pipette's tip."""
+    """A pipette was asked to move past another pipette's tip or across its axis."""
 
 
 # ------------------------------------------------------------------
-# The rule (pure functions)
+# Tip line (pure functions)
 # ------------------------------------------------------------------
-def boundary_normals(active, other, other_shaft=None):
-    """Unit normals of the straight pieces of the limit through ``other``'s
-    tip, each pointing from the active side to the far side.
+def boundary_margin(active, other, point, tolerance):
+    """Signed distance (um) from ``point`` to the limit set by ``other``'s tip.
 
-    * The perpendicular to the line joining the tips (always).
-    * The shaft's line, when ``other_shaft`` (unit XY vector from ``other``'s
-      tip towards its manipulator) points back towards the active side, i.e.
-      when the perpendicular's half on the shaft's side would cut the shaft.
-      Requiring the active side of both lines replaces just that half of the
-      perpendicular with the shaft and leaves the other half as it is.
-
-    Empty if the tips coincide.
+    The limit is the line through ``other``'s tip perpendicular to the line
+    joining the tips, moved ``tolerance`` towards the active side. Positive =
+    on the active side with room to spare; negative = that far past the limit.
     """
-    active, other = (np.asarray(v, dtype=float)[:2] for v in (active, other))
+    active, other, point = (np.asarray(v, dtype=float)[:2] for v in (active, other, point))
     offset = other - active
     distance = float(np.linalg.norm(offset))
     if distance < 1e-9:
-        return []
-    normal = offset / distance
-    normals = [normal]
-    if other_shaft is not None:
-        shaft = np.asarray(other_shaft, dtype=float)[:2]
-        if float(np.dot(normal, shaft)) < 0:
-            across = np.array([-shaft[1], shaft[0]])
-            if float(np.dot(across, normal)) < 0:
-                across = -across          # point away from the active tip
-            normals.append(across)
-    return normals
-
-
-def _margins(active, other, point, tolerance, other_shaft):
-    other, point = (np.asarray(v, dtype=float)[:2] for v in (other, point))
-    normals = boundary_normals(active, other, other_shaft)
-    if not normals:
         # Coincident tips: no direction to draw the line along; fall back to
         # plain distance from the other tip.
-        return [float(np.linalg.norm(point - other)) - tolerance]
-    return [float(np.dot(other - point, normal)) - tolerance for normal in normals]
+        return float(np.linalg.norm(point - other)) - tolerance
+    return float(np.dot(other - point, offset / distance)) - tolerance
 
 
-def boundary_margin(active, other, point, tolerance, other_shaft=None):
-    """Signed distance (um) from ``point`` to the limit set by ``other``.
-
-    The limit is the line through ``other``'s tip perpendicular to the line
-    joining the tips, with its half on the shaft side replaced by ``other``'s
-    shaft when needed (``boundary_normals``), moved ``tolerance`` towards the
-    active side. Positive = on the active side with room to spare; negative
-    = that far past the limit.
-    """
-    return min(_margins(active, other, point, tolerance, other_shaft))
-
-
-def move_allowed(active, target, other, tolerance, other_shaft=None):
+def move_allowed(active, target, other, tolerance):
     """True if moving the active tip from ``active`` to ``target`` stays on its
-    side of each piece of ``other``'s limit, or at least doesn't go further
-    past any piece it is already past."""
-    start = _margins(active, other, active, tolerance, other_shaft)
-    end = _margins(active, other, target, tolerance, other_shaft)
-    return all(after >= 0 or (before < 0 and after >= before - 1e-9)
-               for before, after in zip(start, end))
+    side of ``other``'s tip line, or at least doesn't go further past it."""
+    before = boundary_margin(active, other, active, tolerance)
+    after = boundary_margin(active, other, target, tolerance)
+    return after >= 0 or (before < 0 and after >= before - 1e-9)
+
+
+# ------------------------------------------------------------------
+# Axes (pure functions). An axis is the segment from a tip, along its unit
+# shaft direction (towards the manipulator), of length AXIS_LENGTH_UM.
+# ------------------------------------------------------------------
+def _xy(v):
+    return np.asarray(v, dtype=float).reshape(-1)[:2]
+
+
+def _cross(a, b):
+    return float(a[0] * b[1] - a[1] * b[0])
+
+
+def _point_segment_distance(p, a, b):
+    ab = b - a
+    length2 = float(np.dot(ab, ab))
+    t = 0.0 if length2 < 1e-18 else min(1.0, max(0.0, float(np.dot(p - a, ab)) / length2))
+    return float(np.linalg.norm(p - (a + t * ab)))
+
+
+def _segments_intersect(a0, a1, b0, b1, eps=1e-9):
+    """True if the segments touch or cross (collinear overlap included)."""
+    d1, d2 = _cross(b1 - b0, a0 - b0), _cross(b1 - b0, a1 - b0)
+    d3, d4 = _cross(a1 - a0, b0 - a0), _cross(a1 - a0, b1 - a0)
+    if ((d1 > eps and d2 < -eps) or (d1 < -eps and d2 > eps)) and \
+            ((d3 > eps and d4 < -eps) or (d3 < -eps and d4 > eps)):
+        return True
+    # Touching / collinear cases: an end point lies on the other segment.
+    return min(_point_segment_distance(a0, b0, b1), _point_segment_distance(a1, b0, b1),
+               _point_segment_distance(b0, a0, a1), _point_segment_distance(b1, a0, a1)) <= eps
+
+
+def _segment_distance(a0, a1, b0, b1):
+    if _segments_intersect(a0, a1, b0, b1):
+        return 0.0
+    return min(_point_segment_distance(a0, b0, b1), _point_segment_distance(a1, b0, b1),
+               _point_segment_distance(b0, a0, a1), _point_segment_distance(b1, a0, a1))
+
+
+def _axis(tip, shaft, length):
+    tip = _xy(tip)
+    return tip, tip + length * _xy(shaft)
+
+
+def axis_clearance(active, active_shaft, other, other_shaft, length=AXIS_LENGTH_UM):
+    """Signed clearance (um) between the active and the other pipette's axes.
+
+    Positive: the distance between the two axes. Negative: the axes cross,
+    by how far back from the nearer tip the crossing lies (i.e. how deep one
+    pipette is over the other's shaft).
+    """
+    a0, a1 = _axis(active, active_shaft, length)
+    b0, b1 = _axis(other, other_shaft, length)
+    if not _segments_intersect(a0, a1, b0, b1):
+        return _segment_distance(a0, a1, b0, b1)
+    da, db = a1 - a0, b1 - b0
+    denom = _cross(da, db)
+    if abs(denom) > 1e-9 * length * length:
+        s = _cross(b0 - a0, db) / denom            # fraction along the active axis
+        t = _cross(b0 - a0, da) / denom            # fraction along the other axis
+        return -min(max(s, 0.0), max(t, 0.0)) * length
+    # Collinear and overlapping: depth = overlap length.
+    unit = da / length
+    ends = sorted((float(np.dot(b0 - a0, unit)), float(np.dot(b1 - a0, unit))))
+    return -max(0.0, min(length, ends[1]) - max(0.0, ends[0]))
+
+
+def _convex_hull(points):
+    """Counter-clockwise convex hull (monotone chain) of 2D points."""
+    pts = sorted({(round(float(p[0]), 9), round(float(p[1]), 9)) for p in points})
+    if len(pts) <= 2:
+        return [np.array(p) for p in pts]
+
+    def half(sequence):
+        chain = []
+        for p in sequence:
+            while len(chain) >= 2 and _cross(np.subtract(chain[-1], chain[-2]),
+                                             np.subtract(p, chain[-2])) <= 0:
+                chain.pop()
+            chain.append(p)
+        return chain
+
+    lower, upper = half(pts), half(reversed(pts))
+    return [np.array(p) for p in lower[:-1] + upper[:-1]]
+
+
+def swept_axis_clearance(active_path, active_shaft, other, other_shaft, length=AXIS_LENGTH_UM):
+    """Unsigned clearance (um) between the other pipette's axis and the area
+    swept by the active pipette's axis while its tip moves anywhere within the
+    convex hull of ``active_path`` (0 if they touch)."""
+    shaft = _xy(active_shaft)
+    tips = [_xy(p) for p in active_path]
+    hull = _convex_hull(tips + [tip + length * shaft for tip in tips])
+    b0, b1 = _axis(other, other_shaft, length)
+    edges = list(zip(hull, hull[1:] + hull[:1])) if len(hull) > 2 else [(hull[0], hull[-1])]
+    if len(hull) > 2 and all(_cross(q - p, b0 - p) >= 0 for p, q in edges):
+        return 0.0                                  # other tip inside the swept area
+    return min(_segment_distance(p, q, b0, b1) for p, q in edges)
+
+
+def axis_move_allowed(active_path, active_shaft, other, other_shaft, tolerance,
+                      length=AXIS_LENGTH_UM):
+    """True if moving the active tip from ``active_path[0]`` through the rest of
+    ``active_path`` (anywhere within their convex hull) keeps its axis at least
+    ``tolerance`` from the other axis, or, if it is already closer than that
+    (or crossing), doesn't make any end point worse."""
+    start, targets = active_path[0], active_path[1:]
+    before = axis_clearance(start, active_shaft, other, other_shaft, length)
+    if before >= tolerance:
+        return swept_axis_clearance(active_path, active_shaft, other, other_shaft,
+                                    length) >= tolerance
+    return all(axis_clearance(target, active_shaft, other, other_shaft, length) >= before - 1e-9
+               for target in targets)
 
 
 def _clip_polygon(polygon, normal, limit):
@@ -402,29 +489,57 @@ class WorkspaceGuard:
         raise CollisionError(message)
 
     def _check_points(self, key, current_um, targets_um, what):
+        """Check moving ``key``'s tip from ``current_um`` to anywhere within the
+        box spanned by it and ``targets_um`` (all checked as end points; the
+        axis rule also covers the whole swept area)."""
         seed = self._mover_seed(key, current_um)
         if seed is None:
             return
         tolerance = self.tolerance
+        targets = [self.locate(key, target_um) for target_um in targets_um]
+        seeds = self._seeds(key)
+
+        # Tip line.
         worst = None
-        for target_um in targets_um:
-            target = self.locate(key, target_um)
-            for other_key, (other, shaft) in self._seeds(key).items():
-                if move_allowed(seed, target, other, tolerance, shaft):
+        for target in targets:
+            for other_key, (other, _shaft) in seeds.items():
+                if move_allowed(seed, target, other, tolerance):
                     continue
-                overshoot = -boundary_margin(seed, other, target, tolerance, shaft)
+                overshoot = -boundary_margin(seed, other, target, tolerance)
                 if worst is None or overshoot > worst[0]:
                     worst = (overshoot, other_key, other, target)
-        if worst is None:
+        if worst is not None:
+            overshoot, other_key, other, target = worst
+            self._block(
+                f"Collision guard stopped {key}: {what} would take it {overshoot:.0f} um past "
+                f"the limit at {other_key}'s tip, which is {self._direction_word(target, other)} in "
+                f"the camera image. {key} must stay on its own side of the line through "
+                f"{other_key}'s tip, at least {tolerance:.0f} um short of it. "
+                f"Move {other_key} away first, or switch off the collision guard (status-bar shield) "
+                f"(debugging only).")
+
+        # Axes.
+        shaft = self.shaft_direction(key)
+        if shaft is None:
             return
-        overshoot, other_key, other, target = worst
-        self._block(
-            f"Collision guard stopped {key}: {what} would take it {overshoot:.0f} um past "
-            f"the limit at {other_key}'s tip, which is {self._direction_word(target, other)} in "
-            f"the camera image. {key} must stay on its own side of the line through {other_key}'s "
-            f"tip (never across {other_key}'s shaft), at least {tolerance:.0f} um short of it. "
-            f"Move {other_key} away first, or switch off the collision guard (status-bar shield) "
-            f"(debugging only).")
+        path = [seed] + targets
+        for other_key, (other, other_shaft) in seeds.items():
+            if other_shaft is None or axis_move_allowed(path, shaft, other, other_shaft, tolerance):
+                continue
+            closest = min(axis_clearance(target, shaft, other, other_shaft) for target in targets)
+            if closest < 0:
+                detail = f"its axis would cross {other_key}'s axis ({-closest:.0f} um back from the tip)"
+            else:
+                closest = min(closest, swept_axis_clearance(path, shaft, other, other_shaft))
+                detail = (f"its axis would come within {closest:.0f} um of {other_key}'s axis "
+                          f"(or cross it on the way)" if closest > 0 else
+                          f"its axis would cross {other_key}'s axis on the way")
+            self._block(
+                f"Collision guard stopped {key}: {what} is not allowed, {detail}. Pipette axes "
+                f"(each tip back {AXIS_LENGTH_UM:.0f} um towards its manipulator) must stay at least "
+                f"{tolerance:.0f} um apart. {other_key}'s tip is "
+                f"{self._direction_word(seed, other)} in the camera image. Move {other_key} away "
+                f"first, or switch off the collision guard (status-bar shield) (debugging only).")
 
     def check_move(self, key, current_um, target_um):
         """Check a discrete move of ``key`` from ``current_um`` to ``target_um``.
@@ -464,8 +579,9 @@ class WorkspaceGuard:
             return
         point = self.cell_location(cell)
         tolerance = self.tolerance
-        for other_key, (other, shaft) in self._seeds(key).items():
-            margin = boundary_margin(seed, other, point, tolerance, shaft)
+        shaft = self.shaft_direction(key)
+        for other_key, (other, other_shaft) in self._seeds(key).items():
+            margin = boundary_margin(seed, other, point, tolerance)
             if margin < 0:
                 self._block(
                     f"{key} may not patch this cell: it is {-margin:.0f} um past the limit at "
@@ -473,6 +589,17 @@ class WorkspaceGuard:
                     f"camera image; tolerance {tolerance:.0f} um). Patch it with {other_key}, move "
                     f"{other_key} away first, or switch off the collision guard (status-bar shield) "
                     f"(debugging only).")
+            if shaft is None or other_shaft is None:
+                continue
+            clearance = axis_clearance(point, shaft, other, other_shaft)
+            if clearance < tolerance:
+                where = (f"its axis would cross {other_key}'s axis" if clearance < 0 else
+                         f"its axis would be only {clearance:.0f} um from {other_key}'s axis")
+                self._block(
+                    f"{key} may not patch this cell: {where} (tolerance {tolerance:.0f} um; "
+                    f"{other_key} is {self._direction_word(point, other)} in the camera image). "
+                    f"Patch it with {other_key}, move {other_key} away first, or switch off the "
+                    f"collision guard (status-bar shield) (debugging only).")
 
 
 class GuardedPipetteDevice:
