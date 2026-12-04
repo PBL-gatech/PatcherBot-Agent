@@ -837,17 +837,20 @@ Two pipettes with identical `pipette_z_rotation` only get a warning; the fake ri
 - The legacy top-level `manip/home/safe/bath` keys are always **pipette_0's**, and are omitted when pipette_0 isn't in the file. The rig replay and dataset builders read those keys alongside pipette_0's movement recording.
 - A legacy file loads into pipette_0 only.
 
-### 12.3 Collision guard (all pipettes, line through the other tip)
+### 12.3 Collision guard (all pipettes, line through the other tip, non-crossing axes)
 [`WorkspaceGuard`](../patcherbot/controller/collision.py):
-- **Rule** (viewed from above, XY only), for the pipette being moved (*active*) and each other pipette:
-  1. draw the line joining the two tips;
-  2. draw the line perpendicular to it through the **other** pipette's tip;
-  3. the active pipette may be moved *automatically* to any point on its own side of that line, at least `collision_tolerance_um` (default 100 µm) short of it.
-  - **Shafts:** the limit may not cut the other pipette's shaft (from its tip back to its manipulator, direction from its calibration). If the shaft points back toward the active pipette, the half of the perpendicular on the shaft's side of the tip-to-tip line is replaced by the shaft line; the other half is unchanged. The active tip keeps `collision_tolerance_um` from both parts.
+- **Rules** (viewed from above, XY only), for the pipette being moved (*active*) and each other pipette, both must hold:
+  - **Tip line:**
+    1. draw the line joining the two tips;
+    2. draw the line perpendicular to it through the **other** pipette's tip;
+    3. the active pipette may be moved *automatically* to any point on its own side of that line, at least `collision_tolerance_um` (default 100 µm) short of it.
+  - **Axes:** each pipette is treated as a ray from its tip back along its axis towards its manipulator (direction from its calibration), cut to `AXIS_LENGTH_UM` (1 mm, well beyond the field of view).
+    - Throughout the move, the active pipette's axis must stay at least `collision_tolerance_um` from every other pipette's axis, so neither pipette can cross the other's shaft.
+    - The whole area the active axis sweeps during the move is checked, so a move can't jump over a shaft.
   - With several other pipettes, every one of these limits applies.
   - All pipettes are treated the same; whichever one is moving is "active".
   - The active pipette can come up to `collision_tolerance_um` of the other tip, but never past the line through it.
-  - A pipette already past a limit (e.g. after a manual jog) may still move as long as the move doesn't take it further past.
+  - A pipette already breaking a rule (e.g. after a manual jog: past a tip line, or with its axis crossing or too close to another axis) may still move as long as the move doesn't make it worse.
 - **Where pipettes are:** in stage-frame µm (camera pixels minus the stage reference, converted with the stage calibration). This doesn't change as the stage moves, because the manipulators ride on it.
   - A tip is placed from an anchor (latest confirmed tip detection, then trusted detection, then "tip at the image centre at home") plus the pipette's calibration matrix, the same way the camera overlay draws it. The calibration offset `r0` isn't used.
 - **Enforcement:** every pipette's manipulator device is wrapped in a [`GuardedPipetteDevice`](../patcherbot/controller/collision.py), installed on both the raw unit and the calibrated unit.

@@ -19,8 +19,8 @@ import numpy as np
 
 from patcherbot.configs.CalibrationConfig import CalibrationConfig
 from patcherbot.controller.collision import (
-    CollisionError, GuardedPipetteDevice, WorkspaceGuard, boundary_margin, boundary_normals,
-    move_allowed,
+    CollisionError, GuardedPipetteDevice, WorkspaceGuard, axis_clearance, axis_move_allowed,
+    boundary_margin, move_allowed, swept_axis_clearance,
 )
 from patcherbot.controller.patch import AutoPatcher
 from patcherbot.configs.Config import EditorGrid
@@ -239,32 +239,6 @@ class RuleTests(unittest.TestCase):
         self.assertTrue(move_allowed(at(0), at(1300, 500), at(1000, 1000), 100))
         self.assertFalse(move_allowed(at(0), at(1300, 800), at(1000, 1000), 100))
 
-    def test_line_never_cuts_the_other_shaft(self):
-        # pipette_1's tip at (1000, 1000), shaft running +x back to its manipulator.
-        other, shaft = at(1000, 1000), np.array([1.0, 0.0])
-        # Active coming from the lower left: the shaft is on the far side, only
-        # the plain perpendicular applies.
-        normals = boundary_normals(at(0), other, shaft)
-        self.assertEqual(len(normals), 1)
-        np.testing.assert_allclose(normals[0], [0.7071, 0.7071], atol=1e-4)
-        # Active at the lower right: the perpendicular (x - y = 0) would cut the
-        # shaft and let the active tip reach (1600, 1400), above the shaft.
-        active = at(2000, 0)
-        self.assertTrue(move_allowed(active, at(1600, 1400), other, 100))          # plain rule
-        normals = boundary_normals(active, other, shaft)
-        np.testing.assert_allclose(normals[1], [0.0, 1.0], atol=1e-9)              # shaft line
-        self.assertFalse(move_allowed(active, at(1600, 1400), other, 100, shaft))
-        self.assertTrue(move_allowed(active, at(1600, 890), other, 100, shaft))
-        self.assertFalse(move_allowed(active, at(1600, 910), other, 100, shaft))
-        # Only the shaft-side half changes: on the other side of the tip-to-tip
-        # line the plain perpendicular still applies, so (500, 400) -- past it --
-        # stays refused even though it is well below the shaft.
-        self.assertFalse(move_allowed(active, at(500, 400), other, 100))
-        self.assertFalse(move_allowed(active, at(500, 400), other, 100, shaft))
-        self.assertTrue(move_allowed(active, at(717, 435), other, 100, shaft))
-        # Active tip right over the shaft (only after a manual move): it can step off it.
-        self.assertTrue(move_allowed(at(1500, 1000), at(1500, 800), other, 100, shaft))
-
     def test_cannot_get_past_the_other_tip(self):
         active, other = at(0), at(1000)
         for _ in range(5):
@@ -276,6 +250,49 @@ class RuleTests(unittest.TestCase):
     def test_already_too_close_may_not_get_worse(self):
         self.assertTrue(move_allowed(at(980), at(970), at(1000), 100))
         self.assertFalse(move_allowed(at(980), at(990), at(1000), 100))
+
+
+class AxisRuleTests(unittest.TestCase):
+    # Other pipette: tip at (1000, 1000), axis running +x back to its manipulator.
+    other, other_shaft = at(1000, 1000), np.array([1.0, 0.0])
+    left, up = np.array([-1.0, 0.0]), np.array([0.0, 1.0])
+
+    def test_clearance(self):
+        # Parallel axes 500 um apart.
+        self.assertAlmostEqual(axis_clearance(at(1500, 500), self.left, self.other, self.other_shaft), 500)
+        # Active tip below the other shaft, its axis pointing up through it: crosses
+        # 300 um back from the active tip.
+        self.assertAlmostEqual(axis_clearance(at(1500, 700), self.up, self.other, self.other_shaft), -300)
+        # Same, but the crossing is further back than AXIS_LENGTH_UM: ignored.
+        self.assertGreater(axis_clearance(at(1500, -500), self.up, self.other, self.other_shaft), 0)
+        # Axis pointing away from the other shaft: clearance is tip to shaft.
+        self.assertAlmostEqual(axis_clearance(at(1500, 700), -self.up, self.other, self.other_shaft), 300)
+
+    def test_both_axes_are_checked(self):
+        # Active axis runs up (+y) from its tip. At (950, 900) the active tip is
+        # 112 um from the other's axis (fine on its own), but the other's tip is
+        # only 50 um from the active axis: refused.
+        target = at(950, 900)
+        self.assertGreater(np.hypot(50, 100), 100)
+        self.assertAlmostEqual(axis_clearance(target, self.up, self.other, self.other_shaft), 50)
+        self.assertFalse(axis_move_allowed([at(500, 900), target], self.up,
+                                           self.other, self.other_shaft, 100))
+        self.assertTrue(axis_move_allowed([at(500, 900), at(850, 900)], self.up,
+                                          self.other, self.other_shaft, 100))
+
+    def test_cannot_jump_over_a_shaft(self):
+        # Both end points have clear axes, but the active axis (pointing +y) would
+        # sweep across the other shaft on the way.
+        start, end = at(1500, 1200), at(1500, -200)
+        self.assertGreaterEqual(axis_clearance(start, self.up, self.other, self.other_shaft), 100)
+        self.assertGreaterEqual(axis_clearance(end, self.up, self.other, self.other_shaft), 100)
+        self.assertEqual(swept_axis_clearance([start, end], self.up, self.other, self.other_shaft), 0)
+        self.assertFalse(axis_move_allowed([start, end], self.up, self.other, self.other_shaft, 100))
+
+    def test_already_crossing_may_not_get_worse(self):
+        start = at(1500, 700)                              # crossing by 300 um
+        self.assertTrue(axis_move_allowed([start, at(1500, 800)], self.up, self.other, self.other_shaft, 100))
+        self.assertFalse(axis_move_allowed([start, at(1500, 600)], self.up, self.other, self.other_shaft, 100))
 
 
 class GuardTests(unittest.TestCase):
@@ -293,13 +310,13 @@ class GuardTests(unittest.TestCase):
         # rig(): pipette_0 on the left (shaft -x), pipette_1 mirrored on the right (shaft +x).
         np.testing.assert_allclose(guard.shaft_direction("pipette_0"), [-1.0, 0.0], atol=1e-9)
         np.testing.assert_allclose(guard.shaft_direction("pipette_1"), [1.0, 0.0], atol=1e-9)
-        # pipette_0 at the lower right of pipette_1's tip may not climb over its shaft.
+        # pipette_0 at the lower right of pipette_1's tip may not climb over its axis.
         units = rig(p0=(2000.0, 0.0, 0.0))
         units["pipette_1"]._tip_reference = (np.array([1000.0, 1000.0]), np.zeros(3), np.zeros(2))
         guard = guard_for(units)
         with self.assertRaises(CollisionError) as caught:
             guard.check_move("pipette_0", at(2000), at(1600, 1400))
-        self.assertIn("shaft", str(caught.exception))
+        self.assertIn("axis", str(caught.exception))
         guard.check_move("pipette_0", at(2000), at(1600, 800))
 
     def test_y_aligned_pipette_is_respected(self):
