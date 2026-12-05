@@ -106,6 +106,7 @@ class DAQAcquisitionThread(threading.Thread):
 
                 # ---------- enqueue for GUI / callback ---------------------
                 packet = {
+                    "read_started_qpc":    cycle_start,  # host start of this buffered NI read
                     "timeData":            t_r,
                     "respData":            respData,
                     "readData":            readData,

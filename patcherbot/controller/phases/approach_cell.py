@@ -84,12 +84,7 @@ class ApproachCellPhase(PhaseController):
         self.config.track_max_unseen_travel_um = getattr(self.controller.config, 'track_max_unseen_travel_um', 3.0)
         self.config.cell_shift_fusion = getattr(self.controller.config, 'cell_shift_fusion', True)
         self.initialized = False
-        self.recovering_cell = False
-        self.recovery_attempted = False
-        self.recovery_target_z = None
-        self.visual_fallback = False
-        self.final_search_reference_xy = None
-        self.endpoint_wide_attempted = False
+        self.spear_travel_um = 0.0
         self.interrupted = False
         if self.mode not in ("Manual", "Classic", "Adaptive", "Agent", "Training"):
             raise AutopatchError(f"Unsupported Approach mode: {self.mode}")
@@ -129,15 +124,11 @@ class ApproachCellPhase(PhaseController):
     def observe(self, **kwargs):
         anchor = self.pipette_anchor
         options = dict(cell_inference=True, pipette_inference=True, cached_ephys=True,
-            pipette_anchor=anchor,
-            cell_masks=(self.searcher.searching or self.operation == self.search or
-                (self.operation == self.spear and self.config.track_cell)))
+                       pipette_anchor=anchor, cell_masks=False)
         options.update(kwargs)
-        if getattr(self, 'visual_fallback', False):
-            final_look = self.speared and self.operation == self.search
-            options['cell_inference'] = final_look and kwargs.get('cell_inference', False)
-            options['cell_masks'] = (final_look and self.final_search_reference_xy is not None
-                                     and kwargs.get('cell_masks', False))
+        if self.operation == self.search or (self.phase_name == "Approach" and self.operation == self.spear):
+            # Search owns its captured batches. Approach descent uses its motor endpoint.
+            options.update(cell_inference=False, cell_masks=False, pipette_inference=False)
         self.observation = super().observe(**options)
         if self.initial_observation is None:
             self.initial_observation = deepcopy(self.observation)
@@ -286,16 +277,16 @@ class ApproachCellPhase(PhaseController):
         if self.mode == "Training":
             return
         self.next_action = self.operation
-        if self.operation == self.spear and not getattr(self, 'visual_fallback', False):
+        if self.operation == self.spear:
             remaining_depth = self.calculate_progress()
             if abs(remaining_depth) <= self.depth_tolerance_um:
                 # Already at the stopping distance: do the final alignment pass.
                 self.speared = True
-                self.next_action = self.search
+                self.next_action = self.operation = self.search
             elif remaining_depth < 0:
                 self.controller.warning("Pipette is past the intended depth; continuing final alignment")
                 self.speared = True
-                self.next_action = self.search
+                self.next_action = self.operation = self.search
 
     def act(self):
         if self.next_action is not None and not self.action_gate():
@@ -314,80 +305,30 @@ class ApproachCellPhase(PhaseController):
             self.controller.sleep(0.1)
 
     def search(self, *, bounds=None):
-        endpoint = getattr(self, 'speared', False) and self.phase_name == 'Approach'
+        endpoint = self.speared and self.phase_name == "Approach"
+        step_um = 2.0
         if endpoint:
-            def confirm(z, reference):
-                radius = self.config.search_z_radius_um
-                self.final_search_reference_xy = reference
-                try:
-                    return self.searcher.run(self, bounds=(z - radius, z + radius), speed=self.config.search_speed)
-                finally:
-                    self.final_search_reference_xy = None
-
-            def complete(result):
-                if result is None:
-                    return None
-                if result == 'not_found':
-                    self.searcher.tracker.using_fallback = True
-                    self.controller.info('Approach endpoint did not confirm the cell; retaining the previous depth')
-                    self.finish(success=True)
-                    return result
-                self.cell_observation = result
-                self.cell_search_motor_z = self.observation['pipette']['raw_position'][2]
-                self.visual_fallback = False
-                self.shift_cell, self.operation = True, self.shift
-                return result
-
-            if not getattr(self, 'visual_fallback', False):
-                radius = self.config.search_z_radius_um
-                local_bounds = bounds if bounds is not None else (self.cell_focus_z - radius, self.cell_focus_z + radius)
-                result = self.searcher.run(self, bounds=local_bounds, speed=self.config.search_speed)
-                if result != 'not_found':
-                    return complete(result)
-            else:
-                probe = self.observe(cell_inference=True, cell_masks=False, pipette_inference=False)
-                if probe is None or not self.motion_checkpoint():
-                    return None
-                cells = probe.get('cell') or {}
-                raw = cells.get('cell_detections')
-                rows = [] if raw is None else list(raw)
-                nomination = dict(probe, cell=dict(cells,
-                    cell_seed_points=[row[:2] for row in rows], cell_targets=rows))
-                selected = self._select_cell(nomination) if rows else None
-                if selected is not None:
-                    reference = np.asarray(probe['stage']['pixel_position']) - np.asarray(selected[:2])
-                    result = confirm(float(probe['stage']['raw_position'][2]), reference)
-                    if result != 'not_found':
-                        return complete(result)
-            if getattr(self, 'endpoint_wide_attempted', False):
-                return complete('not_found')
-            self.endpoint_wide_attempted = True
-            radius = getattr(self.config, 'final_search_z_radius_um', 10.)
-            detection = self.searcher.look_for_cell(self,
-                bounds=(self.cell_focus_z - radius, self.cell_focus_z + radius))
-            if detection is None or detection == 'not_found':
-                return complete(detection)
-            return complete(confirm(*detection))
-
-        if bounds is None:
-            radius = self.config.search_z_radius_um
-            bounds = (self.cell_focus_z - radius, self.cell_focus_z + radius)
-        result = self.searcher.run(self, bounds=bounds, speed=self.config.search_speed)
+            start = self.cell_focus_z
+            count = int(np.ceil((self.spear_travel_um + 5.0) / step_um))
+        else:
+            # Start the initial search 10 um above the saved plane. After
+            # Hunt descent, search from that plane toward greater depth.
+            start = self.cell_focus_z - 10.0 if bounds is None else bounds[0]
+            count = 10
+        depths = [start + step_um * index for index in range(1, count + 1)]
+        result = self.searcher.search_steps(self, depths)
         if result is None:
             return None
-        if result == 'not_found':
+        if result == "not_found":
             self.searcher.tracker.using_fallback = True
-            if (getattr(self, 'recovery_attempted', False) and self.recovering_cell
-                    and self.phase_name == 'Approach'):
-                self.visual_fallback = True
-                self.recovering_cell = False
-                self.operation = self.spear
-                self.controller.info('Recovery sweep found no cell; continuing to the saved Approach target')
+            if endpoint:
+                self.controller.info("Approach endpoint search retained the last accepted cell depth")
+                self.finish(success=True)
                 return result
         else:
+            self.searcher.tracker.using_fallback = False
             self.cell_observation = result
-            self.cell_search_motor_z = self.observation['pipette']['raw_position'][2]
-            self.visual_fallback = False
+            self.cell_search_motor_z = self.unit.position()[2]
         self.shift_cell, self.operation = True, self.shift
         return result
 
@@ -418,44 +359,24 @@ class ApproachCellPhase(PhaseController):
             return
         if self.shift_cell:
             self.operation = self.scan
-            self.recovering_cell = False
         elif self.speared:
             self.finish(success=True)
         else:
             self.operation = self.spear
 
     def spear(self):
-        if getattr(self, 'visual_fallback', False):
-            result = self.spearer.run(self, target_z=self.recovery_target_z,
-                speed=abs(self.config.max_clearing_speed), tracker=None)
-            if result is not None:
-                self.speared = True
-                self.operation = self.search
-            return
         viewing_z = self.cell_focus_z if self.config.track_cell else self.hover_z
-        positioned = self.searcher.move_to(self, viewing_z, self.config.search_speed)
-        if positioned is None:
+        if self.searcher.move_to(self, viewing_z, self.config.search_speed) is None:
             return
         self.calculate_geometry()
-        motor_z = self.observation["pipette"]["raw_position"][2]
-        target_z = motor_z + max(0.0, self.calculate_progress())
-        speed = abs(self.config.max_clearing_speed)
-        tracker = self.searcher.tracker if self.config.track_cell else None
-        result = self.spearer.run(self, target_z=target_z, speed=speed, tracker=tracker)
-        if result == "cell_lost":
-            if self.phase_name == 'Approach':
-                self.recovery_target_z = target_z
-                if self.recovery_attempted:
-                    self.visual_fallback = True
-                    self.recovering_cell = False
-                    self.controller.info('Cell lost again after recovery; continuing to the saved Approach target')
-                    return
-                self.recovery_attempted = True
-            self.recovering_cell = True
-            self.operation = self.search
-            return
+        start_z = float(self.unit.position()[2])
+        target_z = start_z + max(0.0, self.calculate_progress())
+        tracker = self.searcher.tracker if self.phase_name == "Hunt" and self.config.track_cell else None
+        result = self.spearer.run(self, target_z=target_z,
+            speed=abs(self.config.max_clearing_speed), tracker=tracker)
         if result is not None:
-            self.speared = True
+            self.spear_travel_um = abs(float(self.unit.position()[2]) - start_z)
+            self.speared = result != "cell_lost"
             self.operation = self.search
 
     def _start(self):

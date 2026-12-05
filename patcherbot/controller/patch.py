@@ -113,6 +113,19 @@ class AutoPatcher(TaskController):
         self.hunt_cell_phase = HuntCellPhase(self)
         self.gigaseal_phase = GigasealPhase(self)
         self.break_in_phase = BreakInPhase(self)
+        if getattr(self.config, "hunt_soma_preload", False):
+            from patcherbot.deepLearning.soma_service import preload_soma_for_config
+            try:
+                self.soma_preload = preload_soma_for_config(self.config)
+            except Exception:
+                logging.getLogger(__name__).exception("Soma preload failed; Hunt will retry the selected model")
+            helper = getattr(self.calibrated_stage, "cellDetectHelper", None)
+            preload_search = getattr(helper, "preload_hunt_search", None)
+            if preload_search is not None and getattr(self.config, "hunt_soma_tracking", False):
+                try:
+                    preload_search()
+                except Exception:
+                    logging.getLogger(__name__).exception("PIDNet Search preload failed; the first batch will retry")
 
     def _origin_position(self):
         xy = np.asarray(self.calibrated_stage.position(), dtype=float).reshape(-1)

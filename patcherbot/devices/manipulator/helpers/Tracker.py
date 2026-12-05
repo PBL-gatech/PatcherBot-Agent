@@ -29,13 +29,12 @@ class Tracker:
         self.last_cell_frame_time = None
         self.last_frame = self.last_frame_time = None
         self.mask_reference = None
-        self.largest_area_px = 0
 
     def copy_state_from(self, other):
         """Carry reliable tracking history into a new phase without its callbacks or policy."""
         for name in ('area_px', 'original_area_px', 'target_points_xy', 'lost',
                      'using_fallback', 'last_cell_reference_xy', 'last_cell_frame_time',
-                     'last_frame', 'last_frame_time', 'mask_reference', 'largest_area_px'):
+                     'last_frame', 'last_frame_time', 'mask_reference'):
             setattr(self, name, deepcopy(getattr(other, name)))
 
     def set_reference_mask(self, observation, *, area_px=None):
@@ -78,11 +77,10 @@ class Tracker:
             return  # Cached/older frames cannot re-arm tracking or replace anchors.
         self.last_frame, self.last_frame_time = frame, captured
         if not self.lost:
-            if self.target_points_xy and self.area_px >= self.largest_area_px:
+            if self.target_points_xy:
                 self.mask_reference = (np.asarray(mask, dtype=bool).copy(),
                     np.asarray(observation["stage"]["pixel_position"]).copy(),
                     np.asarray(self.target_points_xy[0], dtype=float), captured)
-                self.largest_area_px = self.area_px
             self.using_fallback = False
             if self.target_points_xy:
                 self.remember(observation, self.target_points_xy[0])

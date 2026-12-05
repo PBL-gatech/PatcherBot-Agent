@@ -4,6 +4,7 @@ from .manipulator import Manipulator
 import time
 import threading
 import re
+from math import isfinite
 
 __all__ = ['ScientificaSerial']
 
@@ -467,6 +468,8 @@ class ScientificaSerialNoEncoder(Manipulator):
         self._lock = threading.Lock()
         self._supports_stage_z_profile = None
         self.current_pos = [0, 0, 0]
+        self._position_sample = None  # (QPC query start, physical XYZ in micrometres)
+        self._last_motion_qpc = float('-inf')
         self._current_objective = 1
 
         self.set_max_accel(1000)
@@ -544,15 +547,75 @@ class ScientificaSerialNoEncoder(Manipulator):
         '''Sends a command to the stage and returns the response
         '''
         with self._lock:
-            # start  = time.perf_counter_ns()
+            if cmd.split(' ', 1)[0].strip().lower() in ('abs', 'absz', 'rel', 'vj', 'obj', 'stop'):
+                self._last_motion_qpc = time.perf_counter()
+                self._position_sample = None
             self.comPort.write(cmd.encode())
-            resp = self.comPort.read_until(b'\r') #read reply to message
-            resp = resp[:-1]
-            # if resp == b'A':
-            #     print(f"command received: {resp}")
-            # end = time.perf_counter_ns()
-            # print(f"Time taken to send command: {(end - start)/1e6} ms")
-        return resp.decode()
+            return self.comPort.read_until(b'\r')[:-1].decode()
+
+    def sample_position(self):
+        """Read and publish one XYZ transaction atomically, dating it from query start."""
+        with self._lock:
+            started = time.perf_counter()
+            self.comPort.write(SerialCommands.GET_X_Y_Z.encode())
+            response = self.comPort.read_until(b'\r')
+            if not response.endswith(b'\r'):
+                raise ValueError("Incomplete Scientifica position response")
+            xyz = tuple(int(part) / 10.0 for part in response[:-1].split(b'\t')[:3])
+            if len(xyz) != 3:
+                raise ValueError("Expected three Scientifica position coordinates")
+            self._position_sample = (started, xyz)
+            self.current_pos = list(xyz)
+            return self._position_sample
+
+    def cached_position_sample(self):
+        return self._position_sample
+
+    def guarded_relative_move_xy(self, delta, axes, *, evidence_at, expires_at, authorize_write):
+        """One XY command with final authorization inside the port mutex, immediately before .write()."""
+        axes = tuple(axes)
+        if len(delta) != 2 or len(axes) != 2 or set(axes) != {1, 2}:
+            raise ValueError("Guarded relative motion requires exactly the two physical XY axes")
+        if not all(isfinite(item) for item in (*delta, evidence_at, expires_at)) or expires_at < evidence_at:
+            raise ValueError("Nonfinite or unordered guarded XY authorization")
+        command = SerialCommands.SET_X_Y_POS_REL.format(
+            int(delta[axes.index(1)] * 10), int(delta[axes.index(2)] * 10)).encode()
+        clock = time.perf_counter
+        if not self._lock.acquire(timeout=max(0., expires_at - clock())):
+            return dict(written=False, reason="serial lock exceeded camera deadline")
+        try:
+            now = clock()
+            sample = self._position_sample
+            if now > expires_at:
+                return dict(written=False, reason="stale at serial dispatch")
+            if self._last_motion_qpc > evidence_at:
+                return dict(written=False, reason="stage command after camera exposure")
+            if sample is None:
+                return dict(written=False, reason="awaiting timestamped stage position")
+            # The callback only reads already published state. It must never talk to this port.
+            allowed, reason, valid_until = authorize_write(sample)
+            if not allowed:
+                return dict(written=False, reason=reason)
+            write_started = clock()
+            if not isfinite(valid_until) or write_started > min(expires_at, valid_until):
+                return dict(written=False, reason="evidence expired at serial write")
+            try:
+                count = self.comPort.write(command)
+                write_returned = clock()
+            finally:
+                # A failed host call can leave the physical result unknown.
+                self._last_motion_qpc = write_started
+                self._position_sample = None
+            if count != len(command):
+                raise IOError(f"Partial Scientifica XY write ({count}/{len(command)}); motion outcome unknown")
+            response = self.comPort.read_until(b'\r')
+            if not response.endswith(b'\r') or response.strip() != b'A':
+                raise IOError(f"Unconfirmed Scientifica XY command ({response!r}); motion outcome unknown")
+            return dict(written=True, before=sample[1], focus_sample_qpc=sample[0],
+                        write_started_qpc=write_started, write_returned_qpc=write_returned,
+                        ack_received_qpc=clock())
+        finally:
+            self._lock.release()
 
     def position(self, axis=None):
         if axis == 1:
@@ -569,15 +632,9 @@ class ScientificaSerialNoEncoder(Manipulator):
         '''
         while True:
             startTime = time.time()
-            xyz = self._sendCmd(SerialCommands.GET_X_Y_Z)
-            xyz = xyz.split('\t')
-            
             try:
-                xPos = int(xyz[0]) / 10.0
-                yPos = int(xyz[1]) / 10.0
-                zPos = int(xyz[2]) / 10.0
-                self.current_pos = [xPos, yPos, zPos]
-            except:
+                self.sample_position()
+            except (ValueError, UnicodeError):
                 print('error reading position')
 
             sleepTime = 1 / freq - (time.time() - startTime)

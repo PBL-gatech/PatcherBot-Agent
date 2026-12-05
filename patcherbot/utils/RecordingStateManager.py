@@ -14,6 +14,7 @@ class RecordingStateManager:
 
     def __init__(self):
         self._recording_enabled = False
+        self.full_field_recording = threading.Event()
         self._lock = threading.Lock()
         self.sample_number = 0
         self.testMode = False
@@ -46,12 +47,20 @@ class RecordingStateManager:
     def toggle_recording(self):
         with self._lock:
             self._recording_enabled = not self._recording_enabled
+            if self._recording_enabled:
+                self.full_field_recording.set()
+            else:
+                self.full_field_recording.clear()
             # print("Recording state toggled to:", self._recording_enabled)
             return self._recording_enabled
 
     def set_recording(self, state: bool) -> None:
         with self._lock:
             self._recording_enabled = state
+            if state:
+                self.full_field_recording.set()
+            else:
+                self.full_field_recording.clear()
             # print("Recording state set to:", self._recording_enabled)
 
     def is_recording_enabled(self) -> bool:

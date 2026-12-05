@@ -41,6 +41,9 @@ class LiveFeedQt(QtWidgets.QLabel):
         self.setAlignment(Qt.AlignCenter)
 
         self.recording_state_manager = recording_state_manager
+        if hasattr(self.camera, "open_shift_roi"):
+            self.camera._soma_wide_recording = recording_state_manager.is_recording_enabled
+            self.camera._soma_recording_event = recording_state_manager.full_field_recording
         self.recorder = FileLogger(recording_state_manager, folder_path="experiments/Data/rig_recorder_data/", isVideo=True, filetype="csv", recorder_filename="camera_frames", frame_folder_name=frame_folder_name)
         self._uses_aux_folder = frame_folder_name == self.recorder.aux_frame_folder_name
         self.log_processed_frames = bool(log_processed_frames)
@@ -87,14 +90,24 @@ class LiveFeedQt(QtWidgets.QLabel):
         self.log_processed_frames = bool(value)
 
     def set_camera_metadata(self, camera: Camera) -> None:
+        if hasattr(self.camera, "open_shift_roi"):
+            self.camera.require_wide_field()
         self.camera = camera
+        if hasattr(camera, "open_shift_roi"):
+            self.camera._soma_wide_recording = self.recording_state_manager.is_recording_enabled
+            self.camera._soma_recording_event = self.recording_state_manager.full_field_recording
         self.width, self.height = self.camera.width, self.camera.height
 
     @QtCore.pyqtSlot()
     def update_image(self):
         try:
             # get last frame from camera
-            frame_info = self.camera.last_frame_pair()
+            # Preview can retain the last properly timestamped full field during an optional
+            # stationary burst. Recording always requests the full sensor stream.
+            read_pair = self.camera.last_frame_pair
+            if not self.recording_state_manager.is_recording_enabled():
+                read_pair = getattr(self.camera, "preview_last_frame_pair", read_pair)
+            frame_info = read_pair()
             if frame_info is None:
                 return
             frameno, frame_time, processed_frame, raw_frame = frame_info

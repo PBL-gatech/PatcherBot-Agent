@@ -25,7 +25,14 @@
     },
     "camera": {
       "class": "patcherbot.devices.camera.pcocamera.PcoCamera",
-      "params": {}
+      "params": {
+        "soma_exposure_ms": 1.0,
+        "soma_binning": [2, 4],
+        "soma_direct_transfer": true,
+        "soma_frame_period_ms": 30.0,
+        "soma_bounded_event_wait": true,
+        "soma_shift_roi_profile": {"side": 512, "exposure_ms": 4.0, "max_frames": 4}
+      }
     },
     "pipette_camera": {
       "class": "patcherbot.devices.camera.PipetteCamera.PipetteCamera",

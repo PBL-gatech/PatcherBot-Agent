@@ -1,7 +1,9 @@
 import math
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
+from itertools import islice
 
 import numpy as np
 
@@ -30,6 +32,129 @@ class Searcher:
     @property
     def searching(self):
         return self.sweep_bounds is not None
+
+    def _capture_step(self, phase, depth, seen):
+        if not position_focus(self.focus, phase, depth):
+            return None
+        settled = time.monotonic()
+        while capture_checkpoint(phase):
+            frame = self.focus.camera.last_raw_frame_data(include_timing=True)
+            if frame is not None:
+                number, stamp, image, timing = frame
+                acquired = timing.get('acquired_at')
+                if acquired is None:
+                    acquired = timing.get('retrieval_started_at')
+                if (number is not None and number not in seen and stamp is not None
+                        and image is not None and acquired is not None
+                        and math.isfinite(acquired) and acquired >= settled):
+                    captured = stamp.timestamp() if hasattr(stamp, 'timestamp') else float(stamp)
+                    if math.isfinite(captured):
+                        seen.add(number)
+                        stage = deepcopy(phase.controller.observer.get_stage())
+                        return dict(stage=stage, image=dict(frame_number=number, time=captured, timing=dict(timing)),
+                                    cell_reference_frame=image.copy())
+            if time.monotonic() - settled >= FocusHelper.CONFIRM_TIMEOUT_S:
+                raise FocusCaptureIncomplete(f'No fresh settled cell frame at Z={depth:g} um')
+            time.sleep(0.005)
+        return None
+
+    def _step_cell(self, phase, observation, rows, expected_xy):
+        expected = (self.tracker.position(observation, phase.cell[0])
+                    if expected_xy is None else np.asarray(expected_xy, dtype=float))
+        session = getattr(phase, 'soma_session', None)
+        tracking = session is not None and session.seeded
+        if tracking:
+            # Detect on the exact image that supplied this cell track. Other cells in
+            # the original calibration radius cannot take over a temporarily lost soma.
+            expected = session.point_for_frame(observation['image']['frame_number'])
+            if expected is None:
+                return None
+            expected = np.asarray(expected, dtype=float)
+        frame = observation['cell_reference_frame']
+        height, width = frame.shape[:2]
+        nearest = None
+        radius = phase.config.search_xy_radius_um
+        if (expected_xy is not None or getattr(self.tracker, 'last_cell_reference_xy', None) is not None
+                or getattr(phase, 'cell_observation', None) is not None
+                or getattr(phase, 'speared', False) or getattr(phase, 'search_bounds', None) is not None):
+            radius = min(radius, getattr(phase.config, 'final_search_xy_radius_um', 5.0))
+        for row in rows:
+            if len(row) < 4 or row[3] is None:
+                continue
+            box = np.asarray(row[3], dtype=float)
+            if (box.shape != (4,) or not np.isfinite(box).all() or not math.isfinite(row[2])
+                    or box[2] <= box[0] or box[3] <= box[1]):
+                continue
+            if tracking and (np.any(expected < box[:2]) or np.any(expected >= box[2:])):
+                continue
+            point = (box[:2] + box[2:]) / 2
+            if not (0 <= point[0] < width and 0 <= point[1] < height):
+                continue
+            delta_um = phase.stage.pixels_to_um_relative(np.r_[point - expected, 0.0])
+            distance = np.linalg.norm(delta_um[:2])
+            if distance <= radius:
+                if tracking and nearest is not None:
+                    return None  # Two boxes contain the tracked point on this frame.
+                if nearest is None or distance < nearest[0]:
+                    nearest = distance, tuple(point), float(row[2]), tuple(box)
+        if nearest is None:
+            return None
+        _, point, confidence, box = nearest
+        target = dict(seed_point_xy=point, target_points_xy=[point], box_xyxy=box, mask=None)
+        observation['cell'] = dict(cell_detections=[(*point, confidence, box)], cell_masks=[],
+                                   cell_centroids=[point], cell_targets=[target], cell_seed_points=[point],
+                                   cell_boxes=[box], stage=observation['stage'])
+        return observation
+
+    def search_steps(self, phase, depths, *, expected_xy=None):
+        """Capture one settled objective frame per depth and inspect boxes in acquisition order."""
+        self.best_observation = self.last_best_observation = self.best_score = None
+        self.best_target_points_xy = []
+        self.best_area_px = 0
+        seen = set()
+        depths = iter(depths)
+        while capture_checkpoint(phase):
+            batch = []
+            for depth in islice(depths, 10):
+                observation = self._capture_step(phase, depth, seen)
+                if observation is None:
+                    return None
+                batch.append(observation)
+            if not batch:
+                return 'not_found'
+            if not capture_checkpoint(phase):
+                return None
+            def infer_batch():
+                helper = phase.stage.cellDetectHelper
+                images = [item['cell_reference_frame'] for item in batch]
+                dispatch = getattr(helper, 'detect_search_batch', None)
+                if dispatch is not None:
+                    return dispatch(images, soma_active=getattr(phase, 'soma_session', None) is not None)
+                return helper._ensure_detector().detect_cells_batch(images, include_boxes=True)
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(infer_batch)
+                while not pending.done():
+                    if not capture_checkpoint(phase):
+                        return None
+                    wait([pending], timeout=0.02)
+                rows = pending.result()
+            if not capture_checkpoint(phase):
+                return None
+            if len(rows) != len(batch):
+                raise FocusCaptureIncomplete('Cell detector returned an incomplete focus batch')
+            for observation, detections in zip(batch, rows):
+                winner = self._step_cell(phase, observation, detections, expected_xy)
+                if winner is None:
+                    continue
+                if not capture_checkpoint(phase):
+                    return None
+                self.best_observation = self.last_best_observation = winner
+                self.best_target_points_xy = winner['cell']['cell_seed_points']
+                self.best_score = winner['cell']['cell_detections'][0][2]
+                self.tracker.remember(winner, self.best_target_points_xy[0])
+                return winner
+        return None
 
     @staticmethod
     def _contains(mask, point):

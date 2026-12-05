@@ -687,14 +687,32 @@ class _PIDNetAdapter:
         include_boxes: bool = False, include_context: bool = False
     ):
         tensor, meta = _SegFormerAdapter._prepare(img)
-        tensor = tensor.unsqueeze(0).to(self.device)
+        outputs = self._forward(tensor.unsqueeze(0).to(self.device))
+        return self._decode(outputs, meta, max_outputs, include_boxes, include_context)
+
+    @torch.inference_mode()
+    def predict_batch(self, images, *, include_boxes=False):
+        """Run one forward pass and decode each image in acquisition order."""
+        if not images:
+            return []
+        prepared = [_SegFormerAdapter._prepare(image) for image in images]
+        tensor = torch.stack([sample for sample, _ in prepared]).to(self.device)
+        outputs = self._forward(tensor)
+        return [
+            self._decode({name: values[i:i + 1] for name, values in outputs.items()},
+                         meta, None, include_boxes)
+            for i, (_, meta) in enumerate(prepared)
+        ]
+
+    def _forward(self, tensor):
         with torch.autocast(
             device_type=self.device.type,
             dtype=torch.bfloat16,
             enabled=self.device.type == "cuda",
         ):
-            outputs = self.model(tensor)
+            return self.model(tensor)
 
+    def _decode(self, outputs, meta, max_outputs, include_boxes, include_context=False):
         quality = outputs["quality"].float().sigmoid()
         quality *= quality.eq(F.max_pool2d(quality, 3, stride=1, padding=1))
         ltrb = F.softplus(outputs["ltrb_raw"].float()) + 1e-3

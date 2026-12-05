@@ -1,0 +1,10 @@
+{
+  "source": "C:\\Users\\sa-forest\\Documents\\GitHub\\Neuron_Detection\\training\\BoxPromptSoma_20261205\\finetune\\best.pt",
+  "source_sha256": "89090a33f8329157c9f8f1f0c88c6113f974fb4c91edfcaaf18a5717b26bfd14",
+  "onnx_sha256": "34ae480446d8a0a04c3012c61026f7cfde7254caea57733f635cc253b706c48e",
+  "grid": 160,
+  "opset": 17,
+  "precision": "FP32 exact original trained parameters",
+  "torch_version": "2.9.1+cu128",
+  "onnx_version": "1.20.0"
+}

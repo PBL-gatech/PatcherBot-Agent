@@ -24,6 +24,9 @@ approach_pipette_speed: 20
 slice_start_distance: 75
 max_distance: 30
 hunt_limit_target_radius: true
+hunt_soma_tracking: true
+hunt_soma_preload: true
+hunt_soma_max_age_ms: 33
 hunt_timeout: 200
 hunt_target_radius: 50
 hunt_contact_distance: 5
@@ -32,7 +35,7 @@ hunt_resistance_band_percent: 8
 hunt_search_margin: 5
 hunt_progress_cycles: 4
 hunt_min_progress_percent: 25
-max_descent_speed: -10
+max_descent_speed: -30
 max_clearing_speed: -100
 use_centroid: true
 cell_shift_fusion: true

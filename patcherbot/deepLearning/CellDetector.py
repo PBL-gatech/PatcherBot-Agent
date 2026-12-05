@@ -302,6 +302,13 @@ class CellDetector2(CellDetector):
             logger.warning("%s inference failed: %s", self.model_type, exc)
             return []
 
+    def detect_cells_batch(self, images, *, include_boxes=False):
+        """Return one list of detections per captured image."""
+        predict_batch = getattr(self.adapter, "predict_batch", None)
+        if predict_batch is not None:
+            return predict_batch(images, include_boxes=include_boxes)
+        return [self.adapter.predict(image, include_boxes=include_boxes) for image in images]
+
     def detect_cells_with_context(
         self, img: np.ndarray, max_outputs: Optional[int] = None, *, include_boxes: bool = True
     ) -> dict:

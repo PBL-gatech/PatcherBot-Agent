@@ -2,6 +2,7 @@
 import time
 import math
 import logging
+from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -12,10 +13,14 @@ class ActionHelper:
     def start(self, device, *, target, deadline, read_position,
               move_velocity, abort_check, label, info,
               direction=None, reversal_tolerance=0.2,
-              reversal_slack=0.0, reversal_origin=None):
+              reversal_slack=0.0, reversal_origin=None, endpoint_tolerance=None,
+              dispatch_lock=None, authorize=None):
         """Start one cancellable encoder monitor; its thread owns the result."""
 
         sample_position = read_position
+        tolerance = self.MOTION_ENDPOINT_TOLERANCE_UM
+        stop_margin = tolerance if endpoint_tolerance is None else endpoint_tolerance
+
         def read_position():
             position = float(sample_position())
             if not math.isfinite(position):
@@ -27,16 +32,19 @@ class ActionHelper:
                 abort_check()
                 if motion.stop_requested.is_set():
                     return
-                position = read_position()
-                sign = direction if direction is not None else (1.0 if target > position else -1.0)
-                tolerance = self.MOTION_ENDPOINT_TOLERANCE_UM
-                if sign * (target - position) <= tolerance:
-                    motion.reached = True
-                    return
-                abort_check()
-                if motion.stop_requested.is_set():
-                    return
-                move_velocity(sign)
+                with motion.dispatch_lock:
+                    if authorize is not None and not authorize():
+                        motion.denied = True
+                        return
+                    position = read_position()
+                    sign = direction if direction is not None else (1.0 if target > position else -1.0)
+                    if sign * (target - position) <= stop_margin:
+                        motion.reached = True
+                        return
+                    abort_check()
+                    if motion.stop_requested.is_set():
+                        return
+                    move_velocity(sign)
                 origin = position if reversal_origin is None else reversal_origin
 
                 def sample(expired):
@@ -60,7 +68,7 @@ class ActionHelper:
                         info(f'{label}: reversal drift within tolerance; {details}')
                     return False
 
-                motion.reached = self.monitor(sample, endpoint=-tolerance, tolerance=tolerance,
+                motion.reached = self.monitor(sample, endpoint=-stop_margin, tolerance=tolerance,
                     start_time=0.0, deadline=deadline, cancelled=motion.stop_requested.is_set,
                     pause=lambda: motion.stop_requested.wait(0.01), reversed=check_progress,
                     report_drift=lambda progress: check_progress(progress, report=True),
@@ -77,6 +85,8 @@ class ActionHelper:
 
         motion = Thread(target=run, name=label.replace(' ', ''), daemon=True)
         motion.device, motion.abort_check, motion.label = device, abort_check, label
+        motion.dispatch_lock = dispatch_lock if dispatch_lock is not None else nullcontext()
+        motion.denied = False
         motion.stop_requested = Event()
         motion.done, motion.reached, motion.error = False, False, None
         motion.start()
@@ -124,7 +134,8 @@ class ActionHelper:
         """Cancel and join an owned monitor before another operation starts."""
         motion.stop_requested.set()
         try:
-            motion.device.stop()
+            with motion.dispatch_lock:
+                motion.device.stop()
         finally:
             motion.join(timeout=0.5)
             if motion.is_alive():

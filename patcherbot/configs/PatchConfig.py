@@ -44,6 +44,10 @@ class PatchConfig(Config):
     approach_pipette_speed = NumberWithUnit(20, bounds=(1, 10000), doc='Pipette-centering speed during approach', unit='μm/s')
     slice_start_distance = NumberWithUnit(75, bounds=(0, 100), doc='Initial distance above target cell in slice', unit='μm') # 20 um default
     max_distance = NumberWithUnit(30, bounds=(0, 100), doc='Maximum movement during hunt', unit='μm')
+    hunt_soma_tracking = Boolean(False, doc='Use the accepted Search box to track a soma during Adaptive Hunt cell Shift')
+    hunt_soma_preload = Boolean(False, doc="Warm the selected soma model during controller setup for Adaptive Hunt")
+    hunt_soma_max_age_ms = NumberWithUnit(33, bounds=(1, 1000), unit='ms',
+                                         doc='Maximum camera evidence age at a tracked XY command')
     hunt_limit_target_radius = Boolean(True, doc='Limit detection matching to the selected target radius')
     hunt_timeout = NumberWithUnit(200, bounds=(1, 3600), unit='s',
                                  doc='Overall time allowed for Adaptive Hunt')
@@ -122,7 +126,7 @@ class PatchConfig(Config):
                       'track_max_unseen_travel_um']),
         ('Hunt', ['max_distance', 'max_descent_speed', 'cell_R_increase', 'hunt_search_margin', 'hunt_timeout',
                   'hunt_progress_cycles', 'hunt_min_progress_percent', 'hunt_limit_target_radius',
-                  'hunt_target_radius', 'hunt_contact_distance', 'hunt_contact_plane_tolerance_um',
+                  'hunt_soma_tracking', 'hunt_soma_preload', 'hunt_soma_max_age_ms', 'hunt_target_radius', 'hunt_contact_distance', 'hunt_contact_plane_tolerance_um',
                   'hunt_resistance_band_percent']),
         ('X1 focus', ['x1_focus_mode', 'x1_focus_score_threshold']),
         ('Sealing', ['pressure_sealing', 'gigaseal_R', 'gigaseal_min_delta_R', 'hold_switch', 'increase_slope_gate', 'constant_slope_gate', 'decrease_slope_gate', 'measurement_speed', 'Vramp_amplitude', 'seal_min_time', 'seal_deadline']),
