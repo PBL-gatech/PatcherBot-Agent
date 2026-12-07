@@ -24,21 +24,12 @@ class PcoCamera(Camera):
 
     PCO_RECORDER_LATEST_IMAGE = 0xFFFFFFFF
 
-    def __init__(self, width: int = 1280, height: int = 1280, soma_exposure_ms=None,
-                 soma_binning=(1, 1), soma_direct_transfer=True, soma_frame_period_ms=0., soma_shift_roi_profile=None, soma_bounded_event_wait=False):
+    def __init__(self, width: int = 1280, height: int = 1280):
         super().__init__()
 
         self.width = width # update superclass img width / height vars
         self.height = height
         self.auto_normalize = False
-        self._soma_capture = None
-        self._shift_roi_lease = None
-        self.soma_shift_roi_profile = soma_shift_roi_profile
-        self.soma_exposure_ms = soma_exposure_ms
-        self.soma_binning = tuple(soma_binning)
-        self.soma_direct_transfer = bool(soma_direct_transfer)
-        self.soma_frame_period_ms = soma_frame_period_ms
-        self.soma_bounded_event_wait = bool(soma_bounded_event_wait)
 
         #setup the pco camera for continuous streaming
         self.cam = PandaCamera()
@@ -76,62 +67,12 @@ class PcoCamera(Camera):
 
         self.start_acquisition() #start thread that updates camera gui
 
-    def snap_soma_frame(self):
-        if self.soma_exposure_ms is None:
-            raw, processed = self.snap()
-            return raw, processed, None
-        if self._soma_capture is None:
-            from .soma_capture import PcoSomaCapture
-            capture = PcoSomaCapture(self, self.soma_exposure_ms, self.soma_binning)
-            self._soma_capture = capture
-            try:
-                capture.start()
-            except Exception:
-                self._soma_capture = None
-                raise
-        try:
-            raw, timing = self._soma_capture.snap()
-        except Exception:
-            self.end_soma_capture()
-            raise
-        self.frameno = timing["source_frame_number"]
-        return raw, self.preprocess(raw), timing
-
-    def open_shift_roi(self, callback, center, stationary):
-        from .soma_roi import open_shift_roi
-        return open_shift_roi(self, callback, center, stationary)
-
-    def snap_private_soma_frame(self, frame_id, retrieval_qpc):
-        from .soma_roi import capture_private
-        return capture_private(self, frame_id, retrieval_qpc)
-
-    def _copy_for_display(self, input_img):
-        capture = getattr(self, "_soma_capture", None)
-        if capture is not None:
-            return capture.copy_for_display(input_img)
-        return super()._copy_for_display(input_img)
-
-    def end_soma_capture(self):
-        self.require_wide_field()
-        self._shift_roi_lease = None
-        if self._soma_capture is not None:
-            self._soma_capture.restore()
-            self._soma_capture = None
-
     def set_exposure(self, value: float) -> None:
-        self.require_wide_field()
-        capture = self._soma_capture
-        if capture is None:
-            self.cam.set_exposure_time(value / 1000)
-        else:
-            capture.request_exposure(value)
+        self.cam.set_exposure_time(value / 1000)
 
     def get_exposure(self):
         '''return the exposure time of the camera in ms
         '''
-        capture = getattr(self, "_soma_capture", None)
-        if capture is not None and capture._wide_sensor is not None:
-            return capture._wide_sensor[3] * 1000  # live UI reports the public acquisition profile
         exposure = self.cam.get_exposure_time() # this is in seconds
         self.currExposure = exposure
         return exposure * 1000 #convert to ms
@@ -164,7 +105,6 @@ class PcoCamera(Camera):
         self.cam.wait_for_first_image()
 
     def normalize(self, img = None) -> None:
-        self.require_wide_field()
 
         if not self.auto_normalize:
             print("NORMALIZING")   
@@ -181,22 +121,14 @@ class PcoCamera(Camera):
         #maybe 2 stdevs instead?
         self.lowerBound = img.min()
         self.upperBound = img.max()
-        capture = getattr(self, '_soma_capture', None)
-        if capture is not None:
-            capture.set_bounds(float(self.lowerBound),float(self.upperBound))
 
     def unnormalize(self, img = None) -> None:
-        self.require_wide_field()
         if not self.auto_normalize:
             print("UNNORMALIZING")
         self.lowerBound = 0
         self.upperBound = 255
-        capture = getattr(self, '_soma_capture', None)
-        if capture is not None:
-            capture.set_bounds(0.,255.)
 
     def autonormalize(self,flag = None):
-        self.require_wide_field()
         self.auto_normalize = flag
         return self.auto_normalize
 
@@ -211,10 +143,6 @@ class PcoCamera(Camera):
         #     return self.lastFrame
         # else:
         # print('-----get 16 bit image----- PcoCamera.py')
-        capture = getattr(self, '_soma_capture', None)
-        if capture is not None:
-            self.require_wide_field()
-            return capture.latest_native16()
         self.frameno = self.cam.rec.get_status()['dwProcImgCount']
         # self.get_frame_rate()
         

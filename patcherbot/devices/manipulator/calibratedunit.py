@@ -1022,7 +1022,7 @@ class CalibratedStage(CalibratedUnit):
         self.abort_if_requested()
         self.focusHelper.autofocus(dist=self.config.autofocus_dist)
 
-    def reference_relative_move(self, pos_pix, *, authorize_motion=None, guarded_write=None):
+    def reference_relative_move(self, pos_pix):
         '''
         Moves the unit by vector r in reference camera system, without moving the stage.
 
@@ -1037,10 +1037,6 @@ class CalibratedStage(CalibratedUnit):
 
         self.abort_if_requested()
         pos_microns = dot(self.Minv, pos_pix)
-        if guarded_write is not None:
-            return self.dev.guarded_relative_move_xy(pos_microns, self.axes, **guarded_write)
-        if authorize_motion is not None and not authorize_motion():
-            return False
         self.relative_move(pos_microns)
 
     @property
@@ -1153,7 +1149,7 @@ class CalibratedStage(CalibratedUnit):
         return big_image
     
 
-    def center_on_cell(self, cell, check_same_cell=False, use_centroid = True, max_error_px=None, reference_point=None, detected_px=None, *, authorize_motion=None, guarded_write=None):
+    def center_on_cell(self, cell, check_same_cell=False, use_centroid = True, max_error_px=None, reference_point=None, detected_px=None):
         """
         Find the cell centroid in pixel space and nudge the stage so the centroid
         is centred in the camera view.
@@ -1163,24 +1159,21 @@ class CalibratedStage(CalibratedUnit):
         pipeline keeps working.
         
         """
-        if guarded_write is not None and detected_px is None:
-            raise ValueError("A guarded move requires the reserved camera target")
-        if guarded_write is None:
-            _cell_coords, reference_image, _position = cell
+        _cell_coords, reference_image, _position = cell
 
-            # capture new image
-            _, _, _, image = self.camera.raw_frame_queue[0]
-            # compute expected cell location in the current camera frame (stage bookkeeping)
-            stage_ref_px = np.asarray(self.reference_position(), dtype=np.float32)
-            queued_ref_px = np.asarray(_cell_coords, dtype=np.float32)
-            expected_px = stage_ref_px[:2] - queued_ref_px[:2]
+        # capture new image
+        _, _, _, image = self.camera.raw_frame_queue[0]
+        # compute expected cell location in the current camera frame (stage bookkeeping)
+        stage_ref_px = np.asarray(self.reference_position(), dtype=np.float32)
+        queued_ref_px = np.asarray(_cell_coords, dtype=np.float32)
+        expected_px = stage_ref_px[:2] - queued_ref_px[:2]
 
-            # reference thumbnails are cropped around the cell, so default to the crop centre
-            ref_h, ref_w = reference_image.shape[:2]
-            template_prompt = (np.array([ref_w / 2.0, ref_h / 2.0], dtype=np.float32)
-                               if reference_point is None else np.asarray(reference_point, dtype=np.float32))
+        # reference thumbnails are cropped around the cell, so default to the crop centre
+        ref_h, ref_w = reference_image.shape[:2]
+        template_prompt = (np.array([ref_w / 2.0, ref_h / 2.0], dtype=np.float32)
+                           if reference_point is None else np.asarray(reference_point, dtype=np.float32))
 
-            self.info(f"Centering on cell at approx. {expected_px} px")
+        self.info(f"Centering on cell at approx. {expected_px} px")
         if detected_px is None:
             cell_track_helper = self._ensure_cell_track_helper()
             centroid = cell_track_helper.find_centroid(
@@ -1205,10 +1198,9 @@ class CalibratedStage(CalibratedUnit):
         error_px = desired_px - centroid[:n_axes] 
 
         # -------- debug ---------------------------------------------------
-        if guarded_write is None:
-            self.debug(f"centroid_px = {centroid}")
-            self.debug(f"desired_px  = {desired_px}")
-            self.info(f"error_px    = {error_px}")
+        self.debug(f"centroid_px = {centroid}")
+        self.debug(f"desired_px  = {desired_px}")
+        self.info(f"error_px    = {error_px}")
         # ------------------------------------------------------------------
 
         # ------------------------------------------------------------------
@@ -1218,27 +1210,12 @@ class CalibratedStage(CalibratedUnit):
         if not np.isfinite(max_error_px) or max_error_px <= 0:
             raise ValueError("Cell centering limit must be finite and positive.")
         if np.any(np.abs(error_px) > max_error_px):
-            if guarded_write is None:
-                self.warning(f"Clamping extreme pixel error (>{max_error_px} px).")
+            self.warning(f"Clamping extreme pixel error (>{max_error_px} px).")
             error_px = np.clip(error_px, -max_error_px, max_error_px)
 
         # ------------------------------------------------------------------
 
-        if guarded_write is not None:
-            receipt = self.reference_relative_move(error_px, guarded_write=guarded_write)
-            if receipt["written"]:
-                self.wait_until_still()
-                # Query only after idle acknowledgement so the tracker sees measured settlement.
-                sample_time, after = self.dev.sample_position()
-                axes = np.asarray(self.axes) - 1
-                delta_um = (np.asarray(after) - receipt["before"])[axes]
-                receipt.update(image_delta_xy=self.um_to_pixels_relative(delta_um)[:2], settled_qpc=sample_time)
-            return receipt
-        if authorize_motion is not None:
-            if self.reference_relative_move(error_px, authorize_motion=authorize_motion) is False:
-                return False
-        else:
-            self.reference_relative_move(error_px)   # px → µm handled inside
+        self.reference_relative_move(error_px)   # px → µm handled inside
         self.wait_until_still()
 
         # more debug (final position in µm and px)

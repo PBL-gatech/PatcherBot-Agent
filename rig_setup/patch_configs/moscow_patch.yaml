@@ -25,8 +25,6 @@ slice_start_distance: 75
 max_distance: 30
 hunt_limit_target_radius: true
 hunt_soma_tracking: true
-hunt_soma_preload: true
-hunt_soma_max_age_ms: 33
 hunt_timeout: 200
 hunt_target_radius: 50
 hunt_contact_distance: 5

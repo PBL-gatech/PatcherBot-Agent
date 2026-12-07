@@ -37,13 +37,15 @@ class Observer:
 
     def observe(self, *, pipette_inference=False, cell_inference=False, cell_masks=False,
                 num_measurements=None, interval=None, raw_resistance=False, cached_ephys=False,
-                pipette_anchor=None):
+                pipette_anchor=None, zoom_detector=None, select_detection=None):
         timestamp = self.get_time()
         frame = self.get_image()
         image = frame.pop("image")
         self.inference_image, self.inference_frame_number = image, frame["frame_number"]
         if cell_inference or cell_masks:
-            cell = self.get_cell(image, include_masks=cell_masks, detect=image is not None)
+            options = (dict(zoom_detector=zoom_detector, select_detection=select_detection)
+                       if zoom_detector is not None else {})
+            cell = self.get_cell(image, include_masks=cell_masks, detect=image is not None, **options)
             stage = cell["stage"]
         else:
             cell = None
@@ -123,7 +125,7 @@ class Observer:
         return dict(raw_position=raw_position, pixel_position=pixel_position, pipette_detection=detection)
 
     def get_cell(self, image=None, *, detect=True, stage_data=None, include_masks=True, seed_points=None,
-                 include_interior_points=True, select_detection=None):
+                 include_interior_points=True, select_detection=None, zoom_detector=None):
         """Collect detections, optional masks/centroids/interior targets, and their stage coordinates."""
         stage = self.get_stage() if stage_data is None else stage_data
         if image is None and detect:
@@ -133,7 +135,7 @@ class Observer:
                                   'cell_segmenter_class', 'CellSegmenter4')
         if segmenter_class not in ('CellSegmentor1', 'CellSegmentor2', 'CellSegmenter4'):
             raise ValueError(f'Unsupported cell segmenter class: {segmenter_class}')
-        use_refiner = include_masks and segmenter_class == 'CellSegmenter4'
+        use_refiner = include_masks and segmenter_class == 'CellSegmenter4' and zoom_detector is None
         context = None
         detector = None
         if detect and image is not None:
@@ -147,6 +149,11 @@ class Observer:
                 selected = select_detection(dict(stage=stage, cell=dict(
                     cell_seed_points=[row[:2] for row in detections], cell_targets=detections)))
                 detections = [] if selected is None else [selected]
+        if zoom_detector is not None and detections is not None and len(detections):
+            cell = self.stage.cellDetectHelper.refine_soma(image, detections[0], stage, zoom_detector)
+            if cell is not None:
+                return cell
+            detections = []
         points = [] if detections is None else [row[:2] for row in detections]
         boxes = [] if detections is None else [row[3] for row in detections]
         if seed_points is not None:

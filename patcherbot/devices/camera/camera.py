@@ -30,17 +30,6 @@ __all__ = ['Camera', 'FakeCamera', 'RecordedVideoCamera']
 
 
 
-class _WideRawQueue(collections.deque):
-    """A direct raw-frame reader requests normal acquisition; an old entry retains its real timestamp."""
-    def __init__(self, on_read):
-        super().__init__(maxlen=1)
-        self.on_read = on_read
-
-    def __getitem__(self, index):
-        self.on_read()
-        return super().__getitem__(index)
-
-
 class AcquisitionThread(threading.Thread):
     def __init__(self, camera, queues, raw_queues):
         self.camera = camera
@@ -72,25 +61,10 @@ class AcquisitionThread(threading.Thread):
         last_frame = 0
         while self.running:
             snap_time = time.time()
-            retrieval_qpc = time.perf_counter()
             retrieval_started_at = time.monotonic()
             try:
-                timing = None
-                owns_buffers = False
-                if self.camera._soma_callbacks and hasattr(self.camera, 'snap_soma_frame'):
-                    if getattr(self.camera, "_shift_roi_lease", None) is not None:
-                        if self.camera.snap_private_soma_frame(last_frame, retrieval_qpc):
-                            last_frame += 1
-                            continue  # private images never enter either public queue
-                    raw, processed, timing = self.camera.snap_soma_frame()
-                    owns_buffers = True
-                else:
-                    end_soma = getattr(self.camera, 'end_soma_capture', None)
-                    if end_soma is not None:
-                        end_soma()
-                    raw, processed = self.camera.snap()
-                    if not self.camera._soma_callbacks:
-                        time.sleep(0.02)
+                raw, processed = self.camera.snap()
+                time.sleep(0.02)  # Simulate processing time
                 # logging.debug(f"frame captured")
             except Exception as ex:
                 print('something went wrong acquiring an image, waiting for 100ms: ')
@@ -99,13 +73,12 @@ class AcquisitionThread(threading.Thread):
                 continue
             frame_time = datetime.datetime.now()
             elapsed = snap_time - start_time
-            processed_image = processed.copy() if not owns_buffers and hasattr(processed, "copy") else processed
-            raw_image = raw.copy() if not owns_buffers and hasattr(raw, "copy") else raw
+            processed_image = processed.copy() if hasattr(processed, "copy") else processed
+            raw_image = raw.copy() if hasattr(raw, "copy") else raw
             processed_entry = (last_frame, frame_time, elapsed, processed_image)
             raw_entry = (last_frame, frame_time, elapsed, raw_image)
             self.camera._update_frame_pair(
-                processed_entry, raw_entry, retrieval_started_at=retrieval_started_at, frame_timing=timing,
-                retrieval_qpc=retrieval_qpc)
+                processed_entry, raw_entry, retrieval_started_at=retrieval_started_at)
             # Put image into queues for disk storage and display
             for queue in self.queues:
                 queue.append(processed_entry)
@@ -122,9 +95,6 @@ class AcquisitionThread(threading.Thread):
                 last_report = snap_time
                 acquired_frames = 0
         
-        end_soma = getattr(self.camera, 'end_soma_capture', None)
-        if end_soma is not None:
-            end_soma()
         # Put the end marker into the queues
         for queue in self.queues:
             queue.append((None, None, None, None))
@@ -140,7 +110,7 @@ class Camera(object):
         super(Camera, self).__init__()
         self._file_queue = None
         self._last_frame_queue = collections.deque(maxlen=1)
-        self.raw_frame_queue = _WideRawQueue(self.require_wide_field)
+        self.raw_frame_queue = collections.deque(maxlen=1)
         self._acquisition_thread = None
         self._file_thread = None
         self._debug_write_delay = 0
@@ -155,7 +125,6 @@ class Camera(object):
         self.cell_list = []
         self._frame_pair_lock = threading.Lock()
         self._last_frame_pair = None
-        self._soma_callbacks = ()
         
         self.last_frame_time = None
         self.fps = 0
@@ -233,11 +202,8 @@ class Camera(object):
 
     # def inpaint(self, img, mask):
 
-    def _copy_for_display(self, input_img):
-        return input_img.copy()
-
     def preprocess(self, input_img):
-        img = self._copy_for_display(input_img)
+        img = input_img.copy()
 
         circles, stop_show_time = self._transient_circles
         if circles and time.time() < stop_show_time:
@@ -306,39 +272,12 @@ class Camera(object):
         raw = self.raw_snap()
         return raw, self.preprocess(raw)
 
-    def require_wide_field(self):
-        lease = getattr(self, "_shift_roi_lease", None)
-        if lease is not None:
-            lease.cancel()
-
-    def subscribe_soma_frames(self, callback):
-        with self._frame_pair_lock:
-            if callback not in self._soma_callbacks:
-                self.require_wide_field()
-                self._soma_callbacks += (callback,)
-
-    def unsubscribe_soma_frames(self, callback):
-        with self._frame_pair_lock:
-            self.require_wide_field()
-            self._soma_callbacks = tuple(cb for cb in self._soma_callbacks if cb != callback)
-
-    def _update_frame_pair(self, processed_entry, raw_entry, *, retrieval_started_at=None, frame_timing=None, retrieval_qpc=None) -> None:
+    def _update_frame_pair(self, processed_entry, raw_entry, *, retrieval_started_at=None) -> None:
         with self._frame_pair_lock:
             # snap() may return a buffered image; sensor capture time is unknown.
             timing = dict(acquired_at=None, retrieval_started_at=retrieval_started_at,
-                          available_at=time.monotonic(), available_qpc=time.perf_counter(), retrieval_qpc=retrieval_qpc,
-                          timestamp_basis="camera_retrieval")
-            if frame_timing is not None:
-                timing.update(frame_timing)
+                          available_at=time.monotonic(), timestamp_basis="camera_retrieval")
             self._last_frame_pair = (processed_entry, raw_entry, timing)
-            subscribers = self._soma_callbacks
-        for callback in subscribers:
-            try:
-                subscriber_timing = dict(timing, clock="perf_counter", acquired_at=timing.get("acquired_qpc"),
-                                         available_at=timing["available_qpc"], retrieval_started_at=retrieval_qpc)
-                callback(raw_entry[0], raw_entry[-1], subscriber_timing)
-            except Exception:
-                logging.exception("Soma frame callback failed")
 
     def raw_snap(self):
         return None
@@ -357,7 +296,6 @@ class Camera(object):
         -------
         (frame_number, frame)
         '''
-        self.require_wide_field()
         try:
             # * the deque has a maxsize of 1, so we can do this
             # maybe we should use a list instead of a deque?
@@ -376,7 +314,6 @@ class Camera(object):
         -------
         (frame_number, date, frame)
         '''
-        self.require_wide_field()
         try:
             last_entry = self._last_frame_queue[0]
             return last_entry[0], last_entry[1], last_entry[-1]
@@ -396,15 +333,10 @@ class Camera(object):
             if self._last_frame_pair is None:
                 return None
             _, raw_entry, timing = self._last_frame_pair
-        self.require_wide_field()
         result = (raw_entry[0], raw_entry[1], raw_entry[-1])
         return result + (dict(timing),) if include_timing else result
 
     def last_frame_pair(self) -> None | tuple[int, datetime.datetime, np.ndarray, np.ndarray]:
-        self.require_wide_field()
-        return self.preview_last_frame_pair()
-
-    def preview_last_frame_pair(self) -> None | tuple[int, datetime.datetime, np.ndarray, np.ndarray]:
         '''
         Return the latest processed/raw frame pair
         '''

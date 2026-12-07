@@ -771,10 +771,88 @@ class _PIDNetAdapter:
         return detections
 
 
+class SomaCropPredictor:
+    """Run the fixed 200-pixel prompt on the model device and decode its native mask."""
+
+    def __init__(self, model):
+        self.model = model
+        device = next(self.model.parameters()).device
+        def tensor(value):
+            return torch.as_tensor(value, dtype=torch.float32, device=device)
+
+        self._gaussian = [tensor(cv2.getGaussianKernel(n, sigma).ravel()).view(1, 1, 1, n)
+                          for n, sigma in ((13, 1.5), (25, np.sqrt(12**2 - 1.5**2) / 4))]
+        sobel = tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]])
+        self._sobel = torch.stack((sobel, sobel.T)).unsqueeze(1)
+        axis = torch.arange(160, device=device)
+        self._index, self._weight = axis * 5 // 4, (4 - axis % 4).float() / 5
+
+    def _planes(self, gray):
+        if gray.shape != (200, 200) or gray.dtype != np.uint8:
+            raise ValueError("Expected a 200 x 200 uint8 grayscale crop")
+        image = torch.as_tensor(np.ascontiguousarray(gray), device=self._sobel.device).float()[None, None]
+
+        def blur(image, kernel):
+            radius = kernel.size(-1) // 2
+            image = F.conv2d(F.pad(image, (radius, radius, 0, 0), "reflect"), kernel)
+            return F.conv2d(F.pad(image, (0, 0, radius, radius), "reflect"), kernel.transpose(2, 3))
+        def stretch(values, samples):
+            ordered = samples.flatten().sort()[0]
+            rank, fraction = divmod((ordered.numel() - 1) * 0.01, 1)
+            rank = int(rank)
+            low = torch.lerp(ordered[rank], ordered[rank + 1], fraction)
+            high = torch.lerp(ordered[-1 - rank], ordered[-2 - rank], fraction)
+            return ((values - low) / (high - low).clamp_min(0.001)).clamp(0, 1)
+
+        fine = blur(image, self._gaussian[0])
+        sampled = fine[..., ::4, ::4]
+        broad = blur(sampled, self._gaussian[1])
+        padded = F.pad(broad, (0, 1, 0, 1), "reflect")
+        broad_native = F.interpolate(padded, size=(201, 201), mode="bilinear", align_corners=True)
+        intensity = stretch(image, image)
+        detail = stretch(fine - broad_native[..., :200, :200], sampled - broad)
+        gradients = F.conv2d(F.pad(intensity, (1, 1, 1, 1), "reflect"), self._sobel)
+        edges = (gradients.square().sum(1, keepdim=True) / 32).sqrt().clamp_max(1)
+        rgb = torch.cat((intensity, detail, edges), 1).mul(255).round()
+        def area_axis(values):
+            # Four adjacent outputs each integrate a 1.25-pixel interval across two source pixels.
+            return torch.lerp(values[..., self._index + 1], values[..., self._index], self._weight)
+
+        small = area_axis(area_axis(rgb).transpose(-1, -2)).transpose(-1, -2).round()
+        return torch.cat((small, torch.full_like(small[:, :1], 255)), 1)
+
+    @torch.inference_mode()
+    def predict(self, gray):
+        inputs = self._planes(gray).to(dtype=next(self.model.parameters()).dtype).div_(255)
+        probability = self.model(inputs).sigmoid()[0, 0].float().cpu().numpy()
+        foreground = cv2.resize(probability, (200, 200), interpolation=cv2.INTER_LINEAR) >= 0.5
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(foreground.astype(np.uint8))
+        if count == 1:
+            return None
+        mask = labels == (1 + stats[1:, cv2.CC_STAT_AREA].argmax())
+        distances = cv2.distanceTransform(np.pad(mask.astype(np.uint8), 1), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        y, x = np.unravel_index(distances.argmax(), distances.shape)
+        return (int(x - 1), int(y - 1)), mask
+
+
 class CDModelFactory:
     """Construct a supported inference backend without exposing model internals."""
 
     SUPPORTED_MODELS = ("segformer", "pidnet")
+
+    @staticmethod
+    def create_zoom(model_path=None, device=None):
+        """Load the rig export or the research repository's native crop checkpoint."""
+        from runpy import run_path
+
+        here = Path(__file__).resolve()
+        native = here.parents[3] / "code/neuron_detection/box_prompt_pilot/model.py"
+        device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if not native.is_file() or (model_path is not None and Path(model_path).suffix == ".ts"):
+            export = here.parents[1] / "soma_runtime/selected.ts"
+            return torch.jit.load(str(model_path or export), map_location=device).eval()
+        checkpoint = here.parents[3] / "training/BoxPromptSoma_20261205/finetune/best.pt"
+        return run_path(str(native))["load_model"](model_path or checkpoint, device)
 
     @classmethod
     def create(

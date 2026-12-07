@@ -46,7 +46,7 @@ class HuntCellPhase(ApproachCellPhase):
         self.last_checked_rise = 0.0
         self.resistance_lock, self.resistance_stop = RLock(), Event()
         self.resistance_worker = None
-        self.soma_session = None
+        self.zoom_detector = None
         self.resistance_tripped = False
         self.interrupted_sweep = None
         self.at_depth_limit = False
@@ -81,14 +81,9 @@ class HuntCellPhase(ApproachCellPhase):
             source_searcher = getattr(approach, 'searcher', None)
             if source_searcher is not None:
                 self.searcher.tracker.copy_state_from(source_searcher.tracker)
-        if self.mode == "Adaptive" and getattr(self.controller.config, "hunt_soma_tracking", False):
-            from patcherbot.deepLearning.soma_service import SomaTrackingSession
-
-            self.soma_session = SomaTrackingSession(
-                max_age_s=self.controller.config.hunt_soma_max_age_ms / 1000.0)
-            self.soma_session.start(self.stage.camera)
-            if self.cell_observation is not None:
-                self._seed_soma(self.cell_observation)
+        if self.mode == 'Adaptive' and getattr(self.controller.config, 'hunt_soma_tracking', False):
+            from patcherbot.deepLearning.CellDetector import CelldetectorZoom
+            self.zoom_detector = CelldetectorZoom()
         self.controller.pressure.set_pressure(self.config.pressure_near)
         self.controller.sleep(3)
         self.baseline = float(self.controller.resistanceRamp())
@@ -99,7 +94,7 @@ class HuntCellPhase(ApproachCellPhase):
         self.initialized = True
         self.operation = self.manual_step
         if self.mode == "Adaptive":
-            need_search = self.cell_observation is None or (self.soma_session is not None and not self.soma_session.seeded)
+            need_search = self.cell_observation is None or self.zoom_detector is not None
             self.operation = self.search if need_search else self.spear
         worker = getattr(self.controller.daq, "_daq_acq_thread", None)
         packets = getattr(worker, "_last_data_queue", ())
@@ -118,10 +113,10 @@ class HuntCellPhase(ApproachCellPhase):
         options.update(kwargs)
         if self.interrupted or self.awaiting_operator:
             options.update(cell_inference=False, pipette_inference=False, cell_masks=False)
-        elif (getattr(self, "soma_session", None) is not None and self.operation == self.shift and self.shift_cell):
-            options.update(cell_inference=False, cell_masks=False, pipette_inference=False)
         elif self.search_disabled:
             options.update(cell_inference=False, cell_masks=False)
+        if getattr(self, 'zoom_detector', None) is not None and options['cell_masks']:
+            options.update(zoom_detector=self.zoom_detector, select_detection=self._select_cell)
         observation = super().observe(**options)
         if self.mode != "Adaptive":
             self.searcher.tracker.set_reference_mask(observation)
@@ -170,36 +165,6 @@ class HuntCellPhase(ApproachCellPhase):
                 if self.resistance_stop.wait(0.005):
                     return False
         return False
-
-    def _cached_soma_resistance_deadline(self, now_qpc):
-        """Return the cached packet's QPC expiry without waiting or issuing hardware commands."""
-        if not self.resistance_lock.acquire(blocking=False):
-            return None
-        try:
-            worker = getattr(self.controller.daq, "_daq_acq_thread", None)
-            queue = getattr(worker, "_last_data_queue", ())
-            packet = queue[-1] if queue else None
-            if (packet is None or packet is not self.last_packet or self.resistance_error is not None
-                    or self.interrupted or self.resistance_tripped or self.checking_contact or self.finished
-                    or self.awaiting_operator or self.resistance_stop.is_set() or self.controller.abort_requested
-                    or self.controller.success_requested):
-                return None
-            started = packet.get("read_started_qpc")
-            if started is None or not np.isfinite(started) or not 0 <= now_qpc - started <= self.packet_max_age:
-                return None
-            # Recheck Hunt's time and descent limits using published pose only; the watchdog
-            # may hold its resistance lock while stopping this same serial device.
-            remaining = self.config.hunt_timeout - (time.monotonic() - self.started_at)
-            get_pose = getattr(self.unit.dev, "cached_position_sample", None)
-            pose = get_pose() if get_pose is not None else None
-            if remaining <= 0 or pose is None:
-                return None
-            pipette_z = pose[1][self.unit.axes[2] - 1]
-            if not np.isfinite(pipette_z) or abs(pipette_z - self.start_position[2]) >= self.config.max_distance:
-                return None
-            return min(started + self.packet_max_age, now_qpc + remaining)
-        finally:
-            self.resistance_lock.release()
 
     def _align_before_descent(self):
         """Make one calibrated, XY-only correction, then verify motor readback."""
@@ -290,25 +255,6 @@ class HuntCellPhase(ApproachCellPhase):
         except (AttributeError, IndexError, TypeError, ValueError):
             return False
 
-    def _seed_soma(self, winner):
-        """Only the accepted frame and its own PIDNet box establish this Hunt's soma identity."""
-        session = self.soma_session
-        frame = winner.get("cell_reference_frame")
-        metadata = winner.get("image", {})
-        rows = winner.get("cell", {}).get("cell_detections")
-        if (frame is None or metadata.get("frame_number") is None or rows is None or
-                len(rows) != 1 or len(rows[0]) < 4 or rows[0][3] is None):
-            return
-        if session.seeded:
-            if session.confirm_search(metadata["frame_number"]):
-                self.controller.info(f"Soma contrast confirmed on Search frame={metadata['frame_number']}")
-            return
-        delta = np.asarray(self.stage.reference_position())[:2] - winner["stage"]["pixel_position"]
-        decision = session.seed(metadata["frame_number"], frame, rows[0][3], metadata.get("timing"),
-                                image_delta_xy=delta)
-        self.controller.info(f"Soma Search seed frame={metadata['frame_number']} box={rows[0][3]} "
-                             f"initialized={session.seeded} decision={decision['reason']}")
-
     def search(self):
         previous = self.cell_observation
         if self.search_disabled:
@@ -320,17 +266,11 @@ class HuntCellPhase(ApproachCellPhase):
             return
         result = super().search(bounds=self.search_bounds)
         if self.operation == self.shift:
-            session = getattr(self, "soma_session", None)
-            if session is not None:
-                if isinstance(result, dict):
-                    self._seed_soma(result)
-                if not session.seeded:
+            if getattr(self, 'zoom_detector', None) is not None:
+                if result == 'not_found':
                     self.cell_observation = previous
                     self.operation = self.search
-                    self.controller.warning("Hunt has no supported soma seed; holding XY and repeating Search")
-                elif result == 'not_found':
-                    self.cell_observation = previous
-                    self.controller.info("Hunt Search missed the tracked soma; requiring fresh image support in Shift")
+                    self.controller.warning("Hunt has no supported soma; holding XY and repeating Search")
                 self.descent_origin = self.search_bounds = None
                 self.speared = False
                 return
@@ -583,10 +523,4 @@ class HuntCellPhase(ApproachCellPhase):
                     success = False
                     raise AutopatchError("Hunt resistance watcher did not stop")
         finally:
-            try:
-                super().finish(success=success)
-            finally:
-                session = getattr(self, "soma_session", None)
-                if session is not None:
-                    self.soma_session = None
-                    session.close()
+            super().finish(success=success)

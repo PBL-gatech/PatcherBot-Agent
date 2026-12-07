@@ -110,11 +110,5 @@ experiments/Datasets/temp_dataset.hdf5
 # Keep the local box segmenter and its trained checkpoint portable.
 !/patcherbot/deepLearning/cellModel/cell_refiner_100k.pt
 !/tests/test_refiner_search_integration.py
-!/tests/test_soma_hunt_integration.py
-!/tests/test_soma_private_roi.py
 !/tests/test_soma_camera_lifecycle.py
-!/tests/test_soma_direct_capture.py
-!/tests/test_soma_private_restart.py
 /experiments/hunt_debug
-
-!/tests/test_soma_search_isolation.py

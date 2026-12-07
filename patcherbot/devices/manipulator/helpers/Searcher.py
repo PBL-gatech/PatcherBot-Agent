@@ -61,15 +61,6 @@ class Searcher:
     def _step_cell(self, phase, observation, rows, expected_xy):
         expected = (self.tracker.position(observation, phase.cell[0])
                     if expected_xy is None else np.asarray(expected_xy, dtype=float))
-        session = getattr(phase, 'soma_session', None)
-        tracking = session is not None and session.seeded
-        if tracking:
-            # Detect on the exact image that supplied this cell track. Other cells in
-            # the original calibration radius cannot take over a temporarily lost soma.
-            expected = session.point_for_frame(observation['image']['frame_number'])
-            if expected is None:
-                return None
-            expected = np.asarray(expected, dtype=float)
         frame = observation['cell_reference_frame']
         height, width = frame.shape[:2]
         nearest = None
@@ -85,21 +76,25 @@ class Searcher:
             if (box.shape != (4,) or not np.isfinite(box).all() or not math.isfinite(row[2])
                     or box[2] <= box[0] or box[3] <= box[1]):
                 continue
-            if tracking and (np.any(expected < box[:2]) or np.any(expected >= box[2:])):
-                continue
             point = (box[:2] + box[2:]) / 2
             if not (0 <= point[0] < width and 0 <= point[1] < height):
                 continue
             delta_um = phase.stage.pixels_to_um_relative(np.r_[point - expected, 0.0])
             distance = np.linalg.norm(delta_um[:2])
             if distance <= radius:
-                if tracking and nearest is not None:
-                    return None  # Two boxes contain the tracked point on this frame.
                 if nearest is None or distance < nearest[0]:
                     nearest = distance, tuple(point), float(row[2]), tuple(box)
         if nearest is None:
             return None
         _, point, confidence, box = nearest
+        zoom = getattr(phase, 'zoom_detector', None)
+        if zoom is not None:
+            cell = phase.stage.cellDetectHelper.refine_soma(frame, (*point, confidence, box),
+                                                           observation['stage'], zoom)
+            if cell is None:
+                return None
+            observation['cell'] = cell
+            return observation
         target = dict(seed_point_xy=point, target_points_xy=[point], box_xyxy=box, mask=None)
         observation['cell'] = dict(cell_detections=[(*point, confidence, box)], cell_masks=[],
                                    cell_centroids=[point], cell_targets=[target], cell_seed_points=[point],
@@ -107,7 +102,7 @@ class Searcher:
         return observation
 
     def search_steps(self, phase, depths, *, expected_xy=None):
-        """Capture one settled objective frame per depth and inspect boxes in acquisition order."""
+        """Capture one settled frame per depth and accept the first supported cell in order."""
         self.best_observation = self.last_best_observation = self.best_score = None
         self.best_target_points_xy = []
         self.best_area_px = 0
@@ -127,9 +122,6 @@ class Searcher:
             def infer_batch():
                 helper = phase.stage.cellDetectHelper
                 images = [item['cell_reference_frame'] for item in batch]
-                dispatch = getattr(helper, 'detect_search_batch', None)
-                if dispatch is not None:
-                    return dispatch(images, soma_active=getattr(phase, 'soma_session', None) is not None)
                 return helper._ensure_detector().detect_cells_batch(images, include_boxes=True)
 
             with ThreadPoolExecutor(max_workers=1) as executor:

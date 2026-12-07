@@ -10,8 +10,6 @@ from .CellTrackHelper import CellTrackHelper
 
 
 class Shifter:
-    MAX_FOCUS_SAMPLE_AGE_S = .050  # elapsed since the physical XYZ query began
-
     def __init__(self, segmentor=None, matcher=None):
         self.segmentor = CellSegmentor2() if segmentor is None else segmentor
         self.matcher = PatchMatcher() if matcher is None else matcher
@@ -215,119 +213,6 @@ class Shifter:
         # A stage move since acquisition changes image coordinates for the same cell.
         return target + calibrated - expected, 'search'
 
-    def _shift_soma(self, phase, session, observation, max_error_px):
-        stage = phase.controller.calibrated_stage
-        center = np.array([stage.camera.width, stage.camera.height]) / 2
-        # Both values are physical micrometres from Observer.get_stage(). This
-        # observation follows focus relocation and encoder settlement.
-        try:
-            target_z = float(phase.cell_observation["stage"]["raw_position"][2])
-            settled_z = float(observation["stage"]["raw_position"][2])
-        except (KeyError, IndexError, TypeError, ValueError):
-            phase.controller.info("Cell Shift HOLD: missing accepted or settled focus readback")
-            return None
-        tolerance = phase.config.hunt_contact_plane_tolerance_um
-
-        def on_plane(z):
-            return np.isfinite([target_z, z, tolerance]).all() and 0 < tolerance and abs(z - target_z) <= tolerance
-
-        focus = phase.unit.microscope
-        device = getattr(stage, "dev", None)
-        if (device is None or getattr(focus, "dev", None) is not device or getattr(focus, "axis", None) != 3
-                or not callable(getattr(device, "guarded_relative_move_xy", None))):
-            phase.controller.info("Cell Shift HOLD: camera-synchronous XY write unavailable on this stage")
-            return None
-        if not on_plane(settled_z):
-            phase.controller.info(f"Cell Shift HOLD: focus readback={settled_z:g} um, accepted={target_z:g} um")
-            return None
-        settled = session.clock()
-        previous_reason = None
-        tried_private = False
-        initial_pose = device.cached_position_sample() if getattr(stage.camera, "soma_shift_roi_profile", None) else None
-        initial_motion = getattr(device, "_last_motion_qpc", None)
-        def stationary():
-            sample = device.cached_position_sample()
-            return (sample is not None and initial_pose is not None and initial_motion is not None
-                    and getattr(device, "_last_motion_qpc", None) == initial_motion
-                    and 0 <= session.clock()-sample[0] <= self.MAX_FOCUS_SAMPLE_AGE_S
-                    and sample[1][:2] == initial_pose[1][:2] and on_plane(sample[1][2])
-                    and not phase.interrupted)
-        while phase.motion_checkpoint():
-            if session.clock() - settled >= FocusHelper.CONFIRM_TIMEOUT_S:
-                phase.operation = phase.search
-                return None
-            decision = session.decision(not_before=settled, require_acquisition=True, require_optical=True)
-            if decision["status"] != "target":
-                if not tried_private and initial_pose is not None and stationary():
-                    tried_private = session.try_shift_roi(settled, stationary)
-                if decision["reason"] != previous_reason:
-                    phase.controller.info(f"Cell Shift HOLD: {decision['reason']}")
-                    previous_reason = decision["reason"]
-                if decision["reason"] == "unverified seed contrast":
-                    phase.operation = phase.search
-                    return None
-                session.wait_for_change(decision.get("frame_id"), 0.02)
-                continue
-            # Waiting for DAQ, operator checks and any phase transitions precede frame reservation.
-            if not phase._check_resistance_before_motion() or not phase.action_gate():
-                return None
-            decision = session.begin_stage_move(settled)
-            if decision["status"] != "target":
-                continue
-            image_delta = np.zeros(2)
-            try:
-                target = decision["xy"]
-                if not self._in_frame(target, stage.camera):
-                    raise ValueError("Tracked cell point outside camera frame")
-                def authorize_write(sample):
-                    # Called under the driver's serial mutex. Only cached, nonblocking reads here.
-                    now = session.clock()
-                    sampled_at, xyz_um = sample
-                    focus_deadline = sampled_at + self.MAX_FOCUS_SAMPLE_AGE_S
-                    if not np.isfinite(sampled_at) or not sampled_at <= now <= focus_deadline:
-                        return False, "stale focus readback", now
-                    if not on_plane(xyz_um[2]):
-                        return False, "focus changed", now
-                    resistance_deadline = phase._cached_soma_resistance_deadline(now)
-                    if resistance_deadline is None:
-                        return False, "unconfirmed current resistance or Hunt state", now
-                    checked = session.reserved_decision(decision)
-                    return checked["status"] == "target", checked["reason"], min(focus_deadline, resistance_deadline)
-
-                if np.array_equal(np.rint(target), np.rint(center)):
-                    sample = device.cached_position_sample()
-                    if sample is None:
-                        continue
-                    valid, reason, _ = authorize_write(sample)
-                    if valid:
-                        return observation if phase.motion_checkpoint() else None
-                    if reason == "focus changed":
-                        return None
-                    continue
-
-                receipt = stage.center_on_cell(phase.cell, detected_px=target, max_error_px=max_error_px,
-                    guarded_write=dict(evidence_at=decision["evidence_at"],
-                                       expires_at=decision["evidence_at"] + session.max_age_s,
-                                       authorize_write=authorize_write))
-                if not receipt["written"]:
-                    phase.controller.info(f"Cell Shift HOLD at serial dispatch on frame={decision['frame_id']} "
-                                          f"reason={receipt['reason']} age_s={session.clock()-decision['evidence_at']:.6f}")
-                    if receipt["reason"] == "focus changed":
-                        return None
-                    continue
-                image_delta = receipt["image_delta_xy"]
-                age_ms = 1000 * (receipt["write_started_qpc"] - decision["evidence_at"])
-                phase.controller.info(f"Cell Shift source=tracked_soma frame={decision['frame_id']} "
-                    f"field={decision.get('field_kind','full')} native_xyxy={decision.get('native_xyxy')} "
-                    f"target_xy={target} contrast_ratio={decision['contrast_ratio']:.3f} "
-                    f"serial_write_start_age_ms={age_ms:.3f} write_qpc={receipt['write_started_qpc']:.9f} "
-                    f"write_returned_qpc={receipt['write_returned_qpc']:.9f} ack_qpc={receipt['ack_received_qpc']:.9f} "
-                    f"focus_sample_qpc={receipt['focus_sample_qpc']:.9f} settled_qpc={receipt['settled_qpc']:.9f}")
-                return observation if phase.motion_checkpoint() else None
-            finally:
-                session.end_stage_move(image_delta)
-        return None
-
     def shift_cell(self, phase, *, target_xy, max_error_px):
         """Make one bounded centering move for the selected cell."""
         stage = phase.controller.calibrated_stage
@@ -337,12 +222,6 @@ class Shifter:
             observation = phase.observe(cell_inference=False, cell_masks=False, pipette_inference=False)
             if phase.interrupted:
                 return None
-            session = getattr(phase, "soma_session", None)
-            if session is not None:
-                try:
-                    return self._shift_soma(phase, session, observation, max_error_px)
-                finally:
-                    session.cancel_shift_roi()
             if target_xy is None:
                 target_xy, source = self._cell_shift_target(phase, observation)
             else:

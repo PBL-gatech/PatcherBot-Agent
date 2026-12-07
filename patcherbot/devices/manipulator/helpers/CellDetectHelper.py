@@ -18,37 +18,41 @@ class CellDetectHelper:
             self.cellDetector = CellDetector2(model_type="pidnet")
         return self.cellDetector
 
-    def _normal_search_batch(self, images):
-        return self._ensure_detector().detect_cells_batch(images, include_boxes=True)
-
     @staticmethod
-    def _hunt_search_policy():
-        from importlib import import_module
-        name = "patcherbot.deepLearning.soma_runtime.pidnet_search_policy"
-        try:
-            return import_module(name)
-        except ModuleNotFoundError as exc:
-            if exc.name != name and not name.startswith(exc.name + "."):
-                raise
+    def refine_soma(image, row, stage, detector):
+        """Refine the selected detection on its captured frame and return native coordinates."""
+        import cv2
+
+        cx, cy, confidence, box = row
+        height, width = image.shape[:2]
+        left, top = int(round(cx)) - 100, int(round(cy)) - 100
+        x0, y0 = max(0, left), max(0, top)
+        x1, y1 = min(width, left + 200), min(height, top + 200)
+        crop = image[y0:y1, x0:x1]
+        if not crop.size:
             return None
-
-    def preload_hunt_search(self):
-        policy = self._hunt_search_policy()
-        if policy is not None and policy.selected():
-            policy.shared_search().preload()
-
-    def detect_search_batch(self, images, *, soma_active=False):
-        if not soma_active or len(images) != 10:
-            return self._normal_search_batch(images)
-        policy = self._hunt_search_policy()
-        if policy is None:
-            return self._normal_search_batch(images)
-        if policy.selected():
-            return policy.shared_search().detect(images, self._normal_search_batch)
-        # Also signal a hybrid runner explicitly selected for an instrumented Hunt.
-        with policy.pidnet_search_burst():
-            return self._normal_search_batch(images)
-
+        if crop.ndim == 3:
+            crop = crop[..., 0] if crop.shape[2] == 1 else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        crop = cv2.copyMakeBorder(crop, y0 - top, top + 200 - y1, x0 - left,
+                                  left + 200 - x1, cv2.BORDER_REPLICATE)
+        result = detector.detect_crop(crop)
+        if result is None:
+            return None
+        (x, y), local_mask = result
+        point = (x + left, y + top)
+        if not (x0 <= point[0] < x1 and y0 <= point[1] < y1 and
+                box[0] <= point[0] < box[2] and box[1] <= point[1] < box[3]):
+            return None
+        mask = np.zeros((height, width), dtype=bool)
+        visible = local_mask[y0-top:y1-top, x0-left:x1-left]
+        mask[y0:y1, x0:x1] = visible
+        ys, xs = np.nonzero(visible)
+        bounds = (x0 + xs.min(), y0 + ys.min(), x0 + xs.max() + 1, y0 + ys.max() + 1)
+        centroid = (x0 + xs.mean(), y0 + ys.mean())
+        target = dict(seed_point_xy=point, target_points_xy=[point], box_xyxy=bounds, mask=mask)
+        return dict(cell_detections=[(*point, confidence, bounds)], cell_masks=[mask],
+                    cell_centroids=[centroid], cell_targets=[target], cell_seed_points=[point],
+                    cell_boxes=[bounds], stage=stage)
     def detect_cells(self, frame=None) -> List[Tuple[int, int, float]]:
         if frame is None:
             frame = self.camera.last_raw_frame_data()

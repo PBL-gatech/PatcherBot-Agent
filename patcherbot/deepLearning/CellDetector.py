@@ -325,6 +325,26 @@ class CellDetector2(CellDetector):
             img, max_outputs=max_outputs, include_boxes=include_boxes
         )
     
+
+class CelldetectorZoom(CellDetector):
+    """Find one soma in a native 200 by 200 pixel crop."""
+
+    def __init__(self, model_path=None, device=None):
+        local = Path(__file__).with_name("CDModelFactory.py")
+        path = local if local.is_file() else local.parent / "cellModel" / local.name
+        factory = _import_module_from_path("cell_detector_model_factory", path)
+        self.model = factory.CDModelFactory.create_zoom(model_path, device)
+        self._predictor = factory.SomaCropPredictor(self.model)
+
+    def detect_crop(self, gray):
+        """Return ((x, y), boolean mask) in crop coordinates, or None."""
+        return self._predictor.predict(gray)
+
+    def detect_cell(self, img):
+        result = self.detect_crop(img)
+        return result[0] if result is not None else None
+
+
 if __name__ == '__main__':
     # detector = CellDetectorYOLO1()
     # detector = CellDetector2(device="cuda:0")
