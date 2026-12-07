@@ -595,6 +595,107 @@ class AutoPatcher(TaskController):
                 except Exception:
                     logging.exception("Could not restore device speed after planar drift test")
 
+    def test_z_stage_movement(self, options=None):
+        """Cycle the microscope Z between the cell plane and the calibration height.
+
+        Moves only by encoder (absolute targets, no autofocus) and saves a frame
+        plus the encoder readback at every stop, so Z drift shows up as focus
+        change in the images while the encoder still reads the same position.
+
+        options: dict with output_dir, lift_um (signed relative move from the
+        cell plane, same sign as move_microscope: negative = up), cycles, settle_s.
+        """
+        import csv
+        import cv2
+
+        options = dict(options or {})
+        output_dir = options.get("output_dir") or "experiments/Data/calibration_data"
+        lift_um = float(options.get("lift_um", -1000.0))
+        cycles = int(options.get("cycles", 20))
+        settle_s = float(options.get("settle_s", 1.0))
+        frame_timeout_s = 5.0
+
+        microscope = self.microscope
+        dev, axis = microscope.dev, microscope.axis
+        floor_z = microscope.floor_Z
+        if floor_z is None or not np.isfinite(float(floor_z)):
+            raise RuntimeError("Set the cell plane first (Calibrate Stage or Set floor)")
+        if not np.isfinite(lift_um) or lift_um == 0:
+            raise ValueError(f"Invalid calibration-height lift: {lift_um}")
+        camera = self.calibrated_unit.camera
+        # Same frame as Microscope.move_to_floor: floor_Z and these targets are
+        # device positions on the microscope axis.
+        targets = (("cell_plane", float(floor_z)), ("calibration_height", float(floor_z) + lift_um))
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = Path(output_dir) / f"z_stage_test_{stamp}"
+        image_dir = run_dir / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "run_info.json").write_text(json.dumps(dict(
+            started=datetime.now().astimezone().isoformat(), floor_z=float(floor_z),
+            lift_um=lift_um, cycles=cycles, settle_s=settle_s,
+            targets={label: target for label, target in targets}), indent=2), encoding="utf-8")
+
+        def read_encoder():
+            return float(dev.position(axis))
+
+        def fresh_frame(after):
+            deadline = time.monotonic() + frame_timeout_s
+            while time.monotonic() < deadline:
+                self.abort_if_requested()
+                data = camera.last_raw_frame_data(include_timing=True)
+                if data is not None:
+                    frame_no, _, image, timing = data
+                    retrieved = timing.get("retrieval_started_at")
+                    if image is not None and retrieved is not None and retrieved >= after:
+                        return frame_no, np.asarray(image).copy()
+                time.sleep(0.01)
+            raise RuntimeError(f"No new camera frame within {frame_timeout_s:g} s")
+
+        def sharpness(image):
+            gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            return float(cv2.Laplacian(gray.astype(np.float64), cv2.CV_64F).var())
+
+        self.info(f"Test Z-Stage Movement: {cycles} cycles between cell plane {floor_z:.2f} and "
+                  f"calibration height {targets[1][1]:.2f} (lift {lift_um:g} um); saving to {run_dir}")
+        fields = ["cycle", "plane", "target", "encoder_before", "encoder_after", "encoder_error",
+                  "sharpness", "frame_no", "elapsed_s", "time", "image"]
+        start = time.monotonic()
+        try:
+            with open(run_dir / "z_stage_test.csv", "w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                for cycle in range(cycles):
+                    for label, target in targets:
+                        self.abort_if_requested()
+                        dev.absolute_move(target, axis)
+                        microscope.wait_until_still()
+                        self.sleep(settle_s)
+                        encoder_before = read_encoder()
+                        frame_no, image = fresh_frame(time.monotonic())
+                        encoder_after = read_encoder()
+                        name = f"cycle{cycle:03d}_{label}.png"
+                        if not cv2.imwrite(str(image_dir / name), image):
+                            raise RuntimeError(f"Could not save {name}")
+                        score = sharpness(image)
+                        writer.writerow(dict(cycle=cycle, plane=label, target=target,
+                            encoder_before=encoder_before, encoder_after=encoder_after,
+                            encoder_error=encoder_after - target, sharpness=score,
+                            frame_no=frame_no, elapsed_s=round(time.monotonic() - start, 3),
+                            time=datetime.now().isoformat(timespec="milliseconds"),
+                            image=f"images/{name}"))
+                        handle.flush()
+                        self.info(f"Z test cycle {cycle + 1}/{cycles} {label}: target={target:.2f}, "
+                                  f"encoder={encoder_after:.2f} (err {encoder_after - target:+.2f}), "
+                                  f"sharpness={score:.1f}")
+            self.info(f"Test Z-Stage Movement finished: {run_dir}")
+        finally:
+            try:
+                dev.absolute_move(float(floor_z), axis)
+                dev.wait_until_still([axis])
+            except Exception:
+                logging.exception("Could not return microscope to the cell plane after Z test")
+
 
         
    
