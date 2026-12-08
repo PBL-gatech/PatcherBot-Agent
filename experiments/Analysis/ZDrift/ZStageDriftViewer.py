@@ -1,14 +1,24 @@
-"""Viewer for "Test Z-Stage Movement" runs.
+"""Viewer for the Z drift tests: Test Z-Stage Movement, Test Pipette Z Drift and
+Follow Stage Z.
 
-Shows the cell-plane and calibration-height images side by side as a timelapse,
-with image sharpness over the cycles as a proxy for Z drift: the microscope goes
-back to the same encoder position every cycle, so a change in sharpness means
-the focus moved even though the encoder says it did not.
+Test Z-Stage Movement (z_stage_test_* folders) and Test Pipette Z Drift
+(pipette_z_drift_* folders) cycle one device between two positions by encoder:
+the microscope between the cell plane and the calibration height, or the pipette
+between focus and a lifted position. The two positions' images are shown side
+by side as a timelapse, with image sharpness over the cycles as a proxy for Z
+drift (the encoder returns to the same value every cycle, so a change in
+sharpness means the real position moved), and the device positions over time.
+
+Follow Stage Z (follow_stage_z_* folders): random focal-plane moves around the
+start with the pipette following by the same distance. Shows the image at each
+stop, sharpness per step (the tip should stay in focus), and the microscope and
+pipette positions over time in true um, up positive: if the pipette follows,
+the two traces lie on top of each other.
 
 Usage:
     python experiments/Analysis/ZDrift/ZStageDriftViewer.py [run_folder] [--save]
 
-With no run_folder, opens the newest z_stage_test_* folder under
+With no run_folder, opens the newest run of any kind under
 experiments/Data/calibration_data. --save writes sharpness.png and
 timelapse.gif into the run folder.
 """
@@ -28,40 +38,31 @@ try:
 except ImportError:  # fall back to matplotlib's reader (8-bit PNGs only)
     cv2 = None
 
-PLANES = ("cell_plane", "calibration_height")
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SEARCH = REPO_ROOT / "experiments" / "Data" / "calibration_data"
+# Run folder prefix -> CSV it contains.
+RUN_TYPES = {"z_stage_test_": "z_stage_test.csv", "pipette_z_drift_": "pipette_z_drift.csv",
+             "follow_stage_z_": "follow_stage_z.csv"}
+PLANE_COLORS = ["tab:blue", "tab:orange"]
 
 
 def newest_run(search_root):
-    runs = [p for p in Path(search_root).rglob("z_stage_test_*") if (p / "z_stage_test.csv").is_file()]
+    runs = []
+    for prefix, csv_name in RUN_TYPES.items():
+        runs += [(p.name.removeprefix(prefix), p) for p in Path(search_root).rglob(prefix + "*")
+                 if (p / csv_name).is_file()]
     if not runs:
-        sys.exit(f"No z_stage_test_* run found under {search_root}")
-    return max(runs, key=lambda p: p.name.removeprefix("z_stage_test_"))
+        sys.exit(f"No Z drift run ({', '.join(p + '*' for p in RUN_TYPES)}) found under {search_root}")
+    return max(runs)[1]
 
 
-def load_run(run_dir):
-    rows = list(csv.DictReader(open(run_dir / "z_stage_test.csv", newline="", encoding="utf-8")))
+def read_rows(run_dir, csv_name):
+    rows = list(csv.DictReader(open(run_dir / csv_name, newline="", encoding="utf-8")))
     if not rows:
-        sys.exit(f"{run_dir / 'z_stage_test.csv'} has no rows")
+        sys.exit(f"{run_dir / csv_name} has no rows")
     info_path = run_dir / "run_info.json"
     info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.is_file() else {}
-    by_cycle = {}
-    for row in rows:
-        by_cycle.setdefault(int(row["cycle"]), {})[row["plane"]] = row
-    # A run cut short by abort can end with only the cell-plane stop.
-    cycles = sorted(by_cycle)
-    data = {}
-    for plane in PLANES:
-        sharp = np.array([float(by_cycle[c][plane]["sharpness"]) if plane in by_cycle[c] else np.nan
-                          for c in cycles])
-        err = np.array([float(by_cycle[c][plane]["encoder_error"]) if plane in by_cycle[c] else np.nan
-                        for c in cycles])
-        first = sharp[np.isfinite(sharp)][0] if np.isfinite(sharp).any() else np.nan
-        data[plane] = dict(sharpness=sharp, norm=sharp / first if first else sharp, error=err,
-                           images=[run_dir / by_cycle[c][plane]["image"] if plane in by_cycle[c] else None
-                                   for c in cycles])
-    return np.array(cycles), data, info
+    return rows, info
 
 
 _cache = {}
@@ -87,70 +88,181 @@ def load_image(path):
     return _cache[path]
 
 
-def blank_like(data):
-    for plane in PLANES:
-        for path in data[plane]["images"]:
-            img = load_image(path)
-            if img is not None:
-                return np.zeros_like(img)
+def blank_for(paths):
+    for path in paths:
+        img = load_image(path)
+        if img is not None:
+            return np.zeros_like(img)
     return np.zeros((10, 10))
 
 
-def build_figure(run_dir, cycles, data, info):
-    lift = info.get("lift_um")
-    lift_text = f" ({lift:+g} um)" if lift is not None else ""
-    titles = {"cell_plane": "Cell plane", "calibration_height": f"Calibration height{lift_text}"}
+def normalized(values):
+    finite = values[np.isfinite(values)]
+    return values / finite[0] if finite.size and finite[0] else values
 
-    fig = plt.figure(figsize=(12, 9))
-    fig.suptitle(f"Z-stage drift: {run_dir.name}")
-    grid = fig.add_gridspec(2, 2, height_ratios=(3, 2), left=0.06, right=0.92, top=0.89, bottom=0.14,
-                            hspace=0.25, wspace=0.08)
-    blank = blank_like(data)
+
+# ---- cycle runs (Test Z-Stage Movement, Test Pipette Z Drift) -------------------
+
+def load_cycle_run(run_dir, kind):
+    rows, info = read_rows(run_dir, RUN_TYPES[kind])
+    planes = list(dict.fromkeys(row["plane"] for row in rows))
+    by_cycle = {}
+    for row in rows:
+        by_cycle.setdefault(int(row["cycle"]), {})[row["plane"]] = row
+    # A run cut short by abort can end with only the first position.
+    cycles = np.array(sorted(by_cycle))
+    data = {}
+    for plane in planes:
+        get = lambda name: np.array([float(by_cycle[c][plane][name]) if plane in by_cycle[c] else np.nan
+                                     for c in cycles])
+        sharp = get("sharpness")
+        data[plane] = dict(sharpness=sharp, norm=normalized(sharp), time=get("elapsed_s"),
+                           images=[run_dir / by_cycle[c][plane]["image"] if plane in by_cycle[c] else None
+                                   for c in cycles])
+
+    # Position of the moving device over time, every stop in order.
+    time = np.array([float(r["elapsed_s"]) for r in rows])
+    if kind == "pipette_z_drift_":
+        series = [("Pipette (up from start)", np.array([float(r["pipette_up_um"]) for r in rows]), "tab:red")]
+        scale = float(info.get("scope_units_per_um") or 1.0)
+        scope = np.array([float(r["scope_encoder"]) for r in rows])
+        series.append(("Microscope (up from start)",
+                       (scope - float(info.get("scope_start", scope[0])))
+                       * float(info.get("scope_up_direction", -1)) / scale, "tab:blue"))
+        ylabel = "Position (um)"
+        lift = info.get("lift_um")
+        titles = {"pipette_focus": "Pipette at focus",
+                  "pipette_lifted": f"Pipette lifted ({lift:g} um)" if lift is not None else "Pipette lifted"}
+    else:
+        # Old runs record the microscope in controller units only.
+        floor = float(info.get("floor_z", float(rows[0]["target"])))
+        series = [("Microscope above cell plane",
+                   np.array([floor - float(r["encoder_after"]) for r in rows]), "tab:blue")]
+        ylabel = "Microscope (controller units)"
+        lift = info.get("lift_um")
+        titles = {"cell_plane": "Cell plane",
+                  "calibration_height": "Calibration height" + (f" ({lift:+g} units)" if lift is not None else "")}
+    positions = dict(time=time, series=series, ylabel=ylabel)
+    return dict(cycles=cycles, planes=planes, data=data, positions=positions,
+                titles={p: titles.get(p, p) for p in planes})
+
+
+def build_cycle_figure(run_dir, run, heading):
+    cycles, planes, data, titles = run["cycles"], run["planes"], run["data"], run["titles"]
+    fig = plt.figure(figsize=(12, 10))
+    fig.suptitle(f"{heading}: {run_dir.name}")
+    grid = fig.add_gridspec(3, 2, height_ratios=(3, 1.6, 1.6), left=0.07, right=0.95, top=0.9,
+                            bottom=0.12, hspace=0.45, wspace=0.08)
+    blank = blank_for([p for plane in planes for p in data[plane]["images"]])
     image_axes, image_artists = {}, {}
-    for col, plane in enumerate(PLANES):
+    for col, plane in enumerate(planes[:2]):
         ax = fig.add_subplot(grid[0, col])
         ax.set_axis_off()
         image_axes[plane] = ax
         image_artists[plane] = ax.imshow(blank, cmap="gray", vmin=0, vmax=1)
 
     ax_s = fig.add_subplot(grid[1, :])
-    colors = {"cell_plane": "tab:blue", "calibration_height": "tab:orange"}
-    for plane in PLANES:
-        ax_s.plot(cycles, data[plane]["norm"], "o-", ms=3, color=colors[plane],
-                  label=f"{titles[plane]} sharpness")
+    for color, plane in zip(PLANE_COLORS, planes):
+        ax_s.plot(cycles, data[plane]["norm"], "o-", ms=3, color=color, label=f"{titles[plane]} sharpness")
     ax_s.axhline(1.0, color="0.6", lw=0.8, ls=":")
     ax_s.set_xlabel("Cycle")
     ax_s.set_ylabel("Sharpness / cycle 0")
-    ax_e = ax_s.twinx()
-    for plane in PLANES:
-        ax_e.plot(cycles, data[plane]["error"], "x--", ms=4, lw=0.8, color=colors[plane], alpha=0.6,
-                  label=f"{titles[plane]} encoder error")
-    ax_e.set_ylabel("Encoder error (um)")
-    ax_e.ticklabel_format(axis="y", useOffset=False)
-    handles = ax_s.get_legend_handles_labels()[0] + ax_e.get_legend_handles_labels()[0]
-    labels = ax_s.get_legend_handles_labels()[1] + ax_e.get_legend_handles_labels()[1]
-    ax_s.legend(handles, labels, loc="best", fontsize=8)
+    ax_s.legend(loc="best", fontsize=8)
     marker = ax_s.axvline(cycles[0], color="k", lw=1)
+
+    ax_p = fig.add_subplot(grid[2, :])
+    pos = run["positions"]
+    for label, values, color in pos["series"]:
+        ax_p.plot(pos["time"], values, ".-", ms=4, lw=0.8, color=color, label=label)
+    ax_p.set_xlabel("Time (s)")
+    ax_p.set_ylabel(pos["ylabel"])
+    ax_p.ticklabel_format(axis="y", useOffset=False)
+    ax_p.legend(loc="best", fontsize=8)
+    time_marker = ax_p.axvline(pos["time"][0], color="k", lw=1)
 
     def show(index):
         cycle = cycles[index]
-        for plane in PLANES:
+        for plane in planes[:2]:
             img = load_image(data[plane]["images"][index])
             image_artists[plane].set_data(img if img is not None else blank)
             s = data[plane]["norm"][index]
-            e = data[plane]["error"][index]
-            text = "missing" if not np.isfinite(s) else f"sharpness {s:.3f}x, encoder err {e:+.2f} um"
+            text = "missing" if not np.isfinite(s) else f"sharpness {s:.3f}x"
             image_axes[plane].set_title(f"{titles[plane]}  cycle {cycle}\n{text}", fontsize=10)
         marker.set_xdata([cycle, cycle])
+        t = data[planes[0]]["time"][index]
+        if np.isfinite(t):
+            time_marker.set_xdata([t, t])
 
-    return fig, ax_s, show
+    return fig, show, len(cycles), ax_s, cycles, "Cycle"
 
 
-def interactive(run_dir, cycles, data, info):
-    fig, ax_s, show = build_figure(run_dir, cycles, data, info)
-    n = len(cycles)
-    slider = Slider(fig.add_axes((0.15, 0.04, 0.6, 0.03)), "Cycle", 0, n - 1, valinit=0, valstep=1)
-    play_button = Button(fig.add_axes((0.8, 0.03, 0.08, 0.05)), "Play")
+# ---- Follow Stage Z runs ----------------------------------------------------------
+
+def load_follow_run(run_dir):
+    rows, info = read_rows(run_dir, "follow_stage_z.csv")
+    col = lambda name: np.array([float(r[name]) for r in rows])
+    if "scope_up_um" in rows[0]:
+        scope_up, pipette_up = col("scope_up_um"), col("pipette_up_um")
+        labels = [r["label"] for r in rows]
+    else:
+        # First version (large sweeps, microscope units taken as um): rebuild the offsets.
+        scope = col("scope_encoder")
+        pipette = col("pipette_encoder_z")
+        scope_up = -(scope - scope[0])
+        pipette_up = pipette - pipette[0]
+        labels = [r.get("leg", "") for r in rows]
+    sharp = col("sharpness")
+    return dict(step=col("step").astype(int), label=labels, sharpness=sharp, norm=normalized(sharp),
+                time=col("elapsed_s"), scope_up=scope_up, pipette_up=pipette_up,
+                images=[run_dir / r["image"] for r in rows])
+
+
+def build_follow_figure(run_dir, data, heading="Follow Stage Z"):
+    fig = plt.figure(figsize=(12, 10))
+    fig.suptitle(f"{heading}: {run_dir.name}")
+    grid = fig.add_gridspec(3, 1, height_ratios=(3, 1.6, 1.6), left=0.08, right=0.95, top=0.9,
+                            bottom=0.12, hspace=0.45)
+    ax_img = fig.add_subplot(grid[0])
+    ax_img.set_axis_off()
+    blank = blank_for(data["images"])
+    image_artist = ax_img.imshow(blank, cmap="gray", vmin=0, vmax=1)
+
+    steps = data["step"]
+    ax_s = fig.add_subplot(grid[1])
+    ax_s.plot(steps, data["norm"], "o-", ms=3, color="tab:green", label="sharpness")
+    ax_s.axhline(1.0, color="0.6", lw=0.8, ls=":")
+    ax_s.set_xlabel("Step")
+    ax_s.set_ylabel("Sharpness / start")
+    ax_s.legend(loc="best", fontsize=8)
+    marker = ax_s.axvline(steps[0], color="k", lw=1)
+
+    ax_p = fig.add_subplot(grid[2])
+    ax_p.plot(data["time"], data["scope_up"], "o-", ms=3, lw=0.8, color="tab:blue",
+              label="Microscope focal plane")
+    ax_p.plot(data["time"], data["pipette_up"], "x--", ms=5, lw=0.8, color="tab:red", label="Pipette")
+    ax_p.axhline(0, color="0.6", lw=0.8, ls=":")
+    ax_p.set_xlabel("Time (s)")
+    ax_p.set_ylabel("Up from start (um)")
+    ax_p.legend(loc="best", fontsize=8)
+    time_marker = ax_p.axvline(data["time"][0], color="k", lw=1)
+
+    def show(index):
+        img = load_image(data["images"][index])
+        image_artist.set_data(img if img is not None else blank)
+        ax_img.set_title(
+            f"step {steps[index]} ({data['label'][index]}): microscope {data['scope_up'][index]:+.1f} um, "
+            f"pipette {data['pipette_up'][index]:+.1f} um\nsharpness {data['norm'][index]:.3f}x", fontsize=10)
+        marker.set_xdata([steps[index], steps[index]])
+        time_marker.set_xdata([data["time"][index]] * 2)
+
+    return fig, show, len(steps), ax_s, steps, "Step"
+
+
+# ---- shared display ---------------------------------------------------------------
+
+def interactive(fig, show, n, click_axis, xvalues, slider_label):
+    slider = Slider(fig.add_axes((0.15, 0.03, 0.6, 0.03)), slider_label, 0, n - 1, valinit=0, valstep=1)
+    play_button = Button(fig.add_axes((0.8, 0.02, 0.08, 0.05)), "Play")
     state = dict(playing=False)
 
     def on_slide(value):
@@ -175,9 +287,8 @@ def interactive(run_dir, cycles, data, info):
             toggle()
 
     def on_click(event):
-        if event.inaxes is not None and event.inaxes.get_shared_x_axes().joined(event.inaxes, ax_s) \
-                and event.xdata is not None:
-            slider.set_val(int(np.argmin(np.abs(cycles - event.xdata))))
+        if event.inaxes is click_axis and event.xdata is not None:
+            slider.set_val(int(np.argmin(np.abs(np.asarray(xvalues) - event.xdata))))
 
     slider.on_changed(on_slide)
     play_button.on_clicked(toggle)
@@ -190,28 +301,43 @@ def interactive(run_dir, cycles, data, info):
     plt.show()
 
 
-def save_outputs(run_dir, cycles, data, info):
-    fig, _, show = build_figure(run_dir, cycles, data, info)
-    show(len(cycles) - 1)
+def save_outputs(run_dir, fig, show, n):
+    show(n - 1)
     fig.savefig(run_dir / "sharpness.png", dpi=120)
-    animation = FuncAnimation(fig, lambda i: show(i), frames=len(cycles), interval=400)
+    animation = FuncAnimation(fig, lambda i: show(i), frames=n, interval=400)
     animation.save(run_dir / "timelapse.gif", writer=PillowWriter(fps=2.5))
     plt.close(fig)
     print(f"Saved {run_dir / 'sharpness.png'} and {run_dir / 'timelapse.gif'}")
 
 
+def run_kind(run_dir):
+    for prefix, csv_name in RUN_TYPES.items():
+        if (run_dir / csv_name).is_file():
+            return prefix
+    sys.exit(f"{run_dir} has none of {', '.join(RUN_TYPES.values())}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("run_folder", nargs="?", help="z_stage_test_* folder (default: newest)")
+    parser.add_argument("run_folder", nargs="?",
+                        help="z_stage_test_*, pipette_z_drift_* or follow_stage_z_* folder (default: newest)")
     parser.add_argument("--save", action="store_true", help="write sharpness.png and timelapse.gif")
     args = parser.parse_args()
     run_dir = Path(args.run_folder) if args.run_folder else newest_run(DEFAULT_SEARCH)
-    cycles, data, info = load_run(run_dir)
-    print(f"{run_dir}: {len(cycles)} cycles")
-    if args.save:
-        save_outputs(run_dir, cycles, data, info)
+    kind = run_kind(run_dir)
+    if kind == "follow_stage_z_":
+        data = load_follow_run(run_dir)
+        print(f"{run_dir}: Follow Stage Z, {len(data['step'])} stops")
+        fig, show, n, click_axis, xvalues, label = build_follow_figure(run_dir, data)
     else:
-        interactive(run_dir, cycles, data, info)
+        run = load_cycle_run(run_dir, kind)
+        heading = "Z-stage drift" if kind == "z_stage_test_" else "Pipette Z drift"
+        print(f"{run_dir}: {heading}, {len(run['cycles'])} cycles")
+        fig, show, n, click_axis, xvalues, label = build_cycle_figure(run_dir, run, heading)
+    if args.save:
+        save_outputs(run_dir, fig, show, n)
+    else:
+        interactive(fig, show, n, click_axis, xvalues, label)
 
 
 if __name__ == "__main__":

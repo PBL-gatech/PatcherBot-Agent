@@ -54,6 +54,11 @@ class CalibrationConfig(Config):
                                 doc="Pipette um per stage um (scales the rotated stage move)",
                                 bounds=(-10.0, 10.0))
 
+    # Which way +Z on the pipette manipulator moves the tip: +1 up, -1 down
+    # (Sensapex here: -1). None = unknown; the Z follow/drift tests refuse to
+    # run until it is set. Per pipette in a `pipettes:` section; YAML only.
+    pipette_z_up_direction = Number(None, allow_None=True, bounds=(-1, 1),
+                                    doc="+1 if pipette +Z moves the tip up, -1 if down")
     microscope_units_per_um = Number(5.0,
                                      doc="Microscope controller units per micron",
                                      bounds=(0.001, 1000))

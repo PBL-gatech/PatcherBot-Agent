@@ -35,6 +35,8 @@ pipettes:
     pipette_k_scale: 1.0
     clean_move_order: [x, y, z]
     safe_position_delta_um: -6000
+    # pipette_z_up_direction: not checked on this manipulator yet (pipette_1 is -1).
+    # Jog +Z and set +1 if the tip goes up, -1 if down, before the Z tests.
   pipette_1:                      # second Sensapex manipulator
     # TODO: PLACEHOLDER copied from pipette_0 -- MUST be measured before use.
     # If this manipulator is mounted opposite pipette_0 it is likely mirrored
@@ -48,3 +50,6 @@ pipettes:
     pipette_k_scale: 1.0
     clean_move_order: [x, y, z]
     safe_position_delta_um: -6000
+    # Sensapex: +Z moves the tip DOWN (seen when Follow Stage Z drove it into the
+    # dish, 2026-12-07). Needed by Follow Stage Z / Test Pipette Z Drift.
+    pipette_z_up_direction: -1

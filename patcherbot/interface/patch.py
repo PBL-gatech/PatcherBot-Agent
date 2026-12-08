@@ -885,6 +885,22 @@ class AutoPatchInterface(TaskInterface):
         self.execute(self.current_autopatcher.test_z_stage_movement,
                      argument=dict(output_dir=self.pipette_controller.folder_path, lift_um=lift_um))
 
+    @blocking_command(category='Testing',
+                      description='Follow Stage Z',
+                      task_description='Random small microscope Z moves with the pipette following')
+    def test_follow_stage_z(self):
+        # Start 150-300 um (true) above the cell plane with the pipette tip in focus.
+        self.execute(self.current_autopatcher.test_follow_stage_z,
+                     argument=dict(output_dir=self.pipette_controller.folder_path))
+
+    @blocking_command(category='Testing',
+                      description='Test Pipette Z Drift',
+                      task_description='Cycling the pipette Z between focus and 250 um up')
+    def test_pipette_z_drift(self):
+        # Start 50-1000 um (true) above the cell plane with the pipette tip in focus; it only moves up.
+        self.execute(self.current_autopatcher.test_pipette_z_drift,
+                     argument=dict(output_dir=self.pipette_controller.folder_path))
+
     @blocking_command(category='Patch',
                         description='Move the group down',
                         task_description='Moving the group down')

@@ -696,8 +696,304 @@ class AutoPatcher(TaskController):
             except Exception:
                 logging.exception("Could not return microscope to the cell plane after Z test")
 
+    # ---- Z follow / drift tests -------------------------------------------------
+    # Units: the microscope moves in controller units (microscope_units_per_um per
+    # um), NEGATIVE = up (focal plane rising above the cell plane), the same
+    # convention as Move microscope and Test Z-Stage Movement. microscope.up_direction
+    # is not used: the rig loader sets it to +1 on every rig, which is wrong here.
+    # The pipette manipulator moves in um, with +Z up or down per
+    # pipettes.<key>.pipette_z_up_direction. Everything the tests plan and record is
+    # converted to TRUE um, "up" positive.
+    SCOPE_UP_DIRECTION = -1.0
 
-        
+    def _z_test_setup(self, start_min_um, start_max_um):
+        """Read and check everything a Z follow/drift test needs before it moves."""
+        microscope, unit = self.microscope, self.calibrated_unit
+        dev, axis = microscope.dev, microscope.axis
+        floor_z = microscope.floor_Z
+        if floor_z is None or not np.isfinite(float(floor_z)):
+            raise RuntimeError("Set the cell plane first (Calibrate Stage or Set floor)")
+        scale = float(unit.config.microscope_units_per_um)
+        if not np.isfinite(scale) or scale <= 0:
+            raise RuntimeError(f"Invalid microscope_units_per_um: {scale}")
+        scope_up = self.SCOPE_UP_DIRECTION
+        pipette_up = getattr(unit.config, "pipette_z_up_direction", None)
+        key = getattr(self, "pipette_key", "pipette_0")
+        if pipette_up is None or float(pipette_up) not in (-1.0, 1.0):
+            raise RuntimeError(
+                f"Set pipettes.{key}.pipette_z_up_direction in the calibration file (+1 if moving "
+                f"the pipette +Z raises the tip, -1 if it lowers it); got {pipette_up!r}")
+        scope0 = float(dev.position(axis))
+        pipette0 = float(unit.position(2))
+        if not np.isfinite([scope0, pipette0]).all():
+            raise RuntimeError("Microscope or pipette Z position is unavailable")
+        units_above = (scope0 - float(floor_z)) * scope_up
+        height0 = units_above / scale
+        if height0 <= 0:
+            raise RuntimeError(
+                f"Focal plane is at or below the cell plane (microscope {scope0:.1f}, cell plane "
+                f"{float(floor_z):.1f}); raise it so the pipette tip is in focus above the cells")
+        if not start_min_um <= height0 <= start_max_um:
+            raise RuntimeError(
+                f"Focal plane is {height0:.0f} um ({units_above:.0f} microscope units at "
+                f"{scale:g}/um) above the cell plane; this test needs {start_min_um:g}-{start_max_um:g} um, "
+                f"with the pipette tip in focus")
+        return dict(microscope=microscope, unit=unit, dev=dev, axis=axis, floor_z=float(floor_z),
+                    scale=scale, scope_up=scope_up, pipette_up=float(pipette_up), scope0=scope0,
+                    pipette0=pipette0, height0=height0, camera=unit.camera, key=key)
+
+    def _z_test_frame(self, camera, after, timeout_s=5.0):
+        """First camera frame retrieved after ``after`` (time.monotonic())."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            self.abort_if_requested()
+            data = camera.last_raw_frame_data(include_timing=True)
+            if data is not None:
+                frame_no, _, image, timing = data
+                retrieved = timing.get("retrieval_started_at")
+                if image is not None and retrieved is not None and retrieved >= after:
+                    return frame_no, np.asarray(image).copy()
+            time.sleep(0.01)
+        raise RuntimeError(f"No new camera frame within {timeout_s:g} s")
+
+    @staticmethod
+    def _z_test_sharpness(image):
+        import cv2
+        gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        return float(cv2.Laplacian(gray.astype(np.float64), cv2.CV_64F).var())
+
+    def _z_test_check(self, name, readback, target, tolerance):
+        """Warn (never stop) when a device ends away from its target; the CSV keeps the values."""
+        if not np.isfinite(readback) or abs(readback - target) > tolerance:
+            self.warning(f"{name} at {readback:.2f}, expected {target:.2f} "
+                         f"(off by {readback - target:+.2f}); continuing")
+
+    def _z_test_wait_pipette(self, unit, target, speed, timeout_extra_s=5.0):
+        """Wait until the pipette Z has really arrived, or has stopped moving.
+
+        The Sensapex wrapper's wait_until_still can return while a slow move is
+        still under way, so this polls the position itself: done when within
+        0.5 um of the target, or when it has not changed by more than 0.2 um for
+        0.5 s, or after the expected travel time (distance / speed) plus a margin.
+        """
+        unit.wait_until_still(2)
+        position = float(unit.position(2))
+        deadline = time.monotonic() + abs(target - position) / max(speed, 1.0) + timeout_extra_s
+        still_since, last = time.monotonic(), position
+        while time.monotonic() < deadline:
+            self.abort_if_requested()
+            position = float(unit.position(2))
+            if abs(position - target) <= 0.5:
+                return position
+            if abs(position - last) > 0.2:
+                still_since, last = time.monotonic(), position
+            elif time.monotonic() - still_since >= 0.5:
+                return position
+            time.sleep(0.05)
+        return position
+
+    def test_follow_stage_z(self, options=None):
+        """Z version of Follow Stage, with small moves around the start.
+
+        ``moves`` times: pick a random focal-plane offset within +-range_um (TRUE um,
+        always measured from the start, so it never wanders), move the microscope
+        there, then move the pipette by the same distance, wait, and save one image.
+        Then return to the start (also imaged). If the pipette follows the focal
+        plane, the tip stays in focus.
+
+        options: dict with output_dir, moves (20), range_um (100), settle_s (1.0), pipette_speed_um_s (200),
+        start_min_um / start_max_um (150 / 300: focal plane above the cell plane at
+        the start, tip in focus), min_tip_um (50: lowest the tip may be planned to go
+        above the cell plane), max_focal_um (400: highest the focal plane may go; on
+        an inverted scope the objective approaches the coverslip), seed.
+        """
+        import csv
+        import cv2
+
+        options = dict(options or {})
+        output_dir = options.get("output_dir") or "experiments/Data/calibration_data"
+        moves = int(options.get("moves", 20))
+        range_um = float(options.get("range_um", 100.0))
+        settle_s = float(options.get("settle_s", 1.0))
+        min_tip_um = float(options.get("min_tip_um", 50.0))
+        max_focal_um = float(options.get("max_focal_um", 400.0))
+        pipette_speed = float(options.get("pipette_speed_um_s", 200.0))
+        seed = int(options.get("seed", np.random.SeedSequence().entropy % (2 ** 32)))
+        if moves < 1 or not 0 < range_um <= 200:
+            raise ValueError(f"Invalid Follow Stage Z options: moves={moves}, range_um={range_um}")
+        z = self._z_test_setup(float(options.get("start_min_um", 150.0)),
+                               float(options.get("start_max_um", 300.0)))
+        dev, axis, unit, microscope = z["dev"], z["axis"], z["unit"], z["microscope"]
+        scale, scope_up, pipette_up = z["scale"], z["scope_up"], z["pipette_up"]
+        scope0, pipette0, height0 = z["scope0"], z["pipette0"], z["height0"]
+        if height0 - range_um < min_tip_um:
+            raise RuntimeError(f"Start {height0:.0f} um - {range_um:g} um would take the tip below "
+                               f"{min_tip_um:g} um above the cell plane")
+        if height0 + range_um > max_focal_um:
+            raise RuntimeError(f"Start {height0:.0f} um + {range_um:g} um would take the focal plane above "
+                               f"{max_focal_um:g} um (objective toward the coverslip)")
+
+        rng = np.random.default_rng(seed)
+        # (label, focal-plane offset up from the start in um)
+        schedule = ([("start", 0.0)] + [("random", float(v)) for v in rng.uniform(-range_um, range_um, moves)]
+                    + [("return", 0.0)])
+        # Safety limits, not accuracy limits: the actual errors are recorded in the CSV.
+        # Sensapex moves can end a few um off after a long or fast move.
+        scope_tol = 5.0 * scale   # 5 um, in microscope units
+        pipette_tol = 10.0        # um
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = Path(output_dir) / f"follow_stage_z_{stamp}"
+        image_dir = run_dir / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "run_info.json").write_text(json.dumps(dict(
+            test="follow_stage_z", version=2, started=datetime.now().astimezone().isoformat(),
+            pipette=z["key"], floor_z=z["floor_z"], scope_units_per_um=scale, scope_up_direction=scope_up,
+            pipette_z_up_direction=pipette_up, scope_start=scope0, pipette_start_z=pipette0,
+            start_height_um=height0, moves=moves, range_um=range_um, settle_s=settle_s, seed=seed,
+            pipette_speed_um_s=pipette_speed,
+            schedule=[dict(label=label, offset_um=offset) for label, offset in schedule]),
+            indent=2), encoding="utf-8")
+
+        self.info(f"Follow Stage Z: {moves} random moves within +-{range_um:g} um of the start "
+                  f"({height0:.0f} um above the cell plane); microscope {scale:g} units/um; saving to {run_dir}")
+        fields = ["step", "label", "offset_target_um", "focal_height_um", "scope_target", "scope_encoder",
+                  "scope_up_um", "pipette_target_z", "pipette_encoder_z", "pipette_up_um", "sharpness",
+                  "frame_no", "elapsed_s", "time", "image"]
+        start = time.monotonic()
+        try:
+            with open(run_dir / "follow_stage_z.csv", "w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                for step, (label, offset) in enumerate(schedule):
+                    self.abort_if_requested()
+                    scope_target = scope0 + offset * scale * scope_up
+                    pipette_target = pipette0 + offset * pipette_up
+                    # Microscope first, then the pipette by the same distance (as XY Follow Stage).
+                    dev.absolute_move(scope_target, axis)
+                    microscope.wait_until_still()
+                    self._z_test_check("Microscope", float(dev.position(axis)), scope_target, scope_tol)
+                    self.abort_if_requested()
+                    unit.absolute_move(pipette_target, axis=2, speed=pipette_speed)
+                    self._z_test_wait_pipette(unit, pipette_target, pipette_speed)
+                    self.sleep(settle_s)
+                    self._z_test_check("Pipette Z", float(unit.position(2)), pipette_target, pipette_tol)
+                    scope_enc = float(dev.position(axis))
+                    pipette_enc = float(unit.position(2))
+                    frame_no, image = self._z_test_frame(z["camera"], time.monotonic())
+                    name = f"step{step:03d}_{label}_{offset:+.0f}um.png"
+                    if not cv2.imwrite(str(image_dir / name), image):
+                        raise RuntimeError(f"Could not save {name}")
+                    score = self._z_test_sharpness(image)
+                    scope_up_um = (scope_enc - scope0) * scope_up / scale
+                    pipette_up_um = (pipette_enc - pipette0) * pipette_up
+                    writer.writerow(dict(step=step, label=label, offset_target_um=offset,
+                        focal_height_um=height0 + scope_up_um, scope_target=scope_target,
+                        scope_encoder=scope_enc, scope_up_um=scope_up_um, pipette_target_z=pipette_target,
+                        pipette_encoder_z=pipette_enc, pipette_up_um=pipette_up_um, sharpness=score,
+                        frame_no=frame_no, elapsed_s=round(time.monotonic() - start, 3),
+                        time=datetime.now().isoformat(timespec="milliseconds"), image=f"images/{name}"))
+                    handle.flush()
+                    self.info(f"Follow Stage Z {step + 1}/{len(schedule)} ({label}): offset {offset:+.1f} um; "
+                              f"microscope {scope_up_um:+.1f} um, pipette {pipette_up_um:+.1f} um; "
+                              f"sharpness={score:.1f}")
+            self.info(f"Follow Stage Z finished: {run_dir}")
+        finally:
+            try:
+                dev.absolute_move(scope0, axis)
+                microscope.wait_until_still()
+                unit.absolute_move(pipette0, axis=2, speed=pipette_speed)
+                unit.wait_until_still(2)
+            except Exception:
+                logging.exception("Could not return microscope and pipette to the start after Follow Stage Z")
+
+    def test_pipette_z_drift(self, options=None):
+        """Pipette counterpart of Test Z-Stage Movement: the microscope stays put.
+
+        Start with the focal plane start_min_um-start_max_um above the cell plane and
+        the pipette tip in focus. The pipette cycles between that start and lift_um
+        (TRUE um) higher, by encoder only, and one image is saved at each stop, so
+        pipette Z drift shows up as the tip's focus changing at the start position.
+
+        options: dict with output_dir, cycles (10), pipette_speed_um_s (200), lift_um (250, up = away from
+        the dish), settle_s (1.0), start_min_um / start_max_um (50 / 1000; the microscope does not move).
+        """
+        import csv
+        import cv2
+
+        options = dict(options or {})
+        output_dir = options.get("output_dir") or "experiments/Data/calibration_data"
+        cycles = int(options.get("cycles", 10))
+        lift_um = float(options.get("lift_um", 250.0))
+        pipette_speed = float(options.get("pipette_speed_um_s", 200.0))
+        settle_s = float(options.get("settle_s", 1.0))
+        if cycles < 1 or not 0 < lift_um <= 3000:
+            raise ValueError(f"Invalid pipette Z drift options: cycles={cycles}, lift_um={lift_um}")
+        z = self._z_test_setup(float(options.get("start_min_um", 50.0)),
+                               float(options.get("start_max_um", 1000.0)))
+        dev, axis, unit = z["dev"], z["axis"], z["unit"]
+        scale, pipette_up = z["scale"], z["pipette_up"]
+        scope0, pipette0, height0 = z["scope0"], z["pipette0"], z["height0"]
+        # Lifting is always away from the dish: pipette_up gives the sign.
+        targets = (("pipette_focus", pipette0), ("pipette_lifted", pipette0 + lift_um * pipette_up))
+        # Safety limits, not accuracy limits: the actual errors are recorded in the CSV.
+        pipette_tol = 10.0        # um
+        scope_tol = 5.0 * scale   # 5 um, in microscope units
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = Path(output_dir) / f"pipette_z_drift_{stamp}"
+        image_dir = run_dir / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "run_info.json").write_text(json.dumps(dict(
+            test="pipette_z_drift", started=datetime.now().astimezone().isoformat(), pipette=z["key"],
+            floor_z=z["floor_z"], scope_units_per_um=scale, scope_up_direction=z["scope_up"],
+            pipette_z_up_direction=pipette_up, scope_start=scope0, pipette_start_z=pipette0, start_height_um=height0, lift_um=lift_um,
+            cycles=cycles, settle_s=settle_s, pipette_speed_um_s=pipette_speed, targets={label: target for label, target in targets}),
+            indent=2), encoding="utf-8")
+
+        self.info(f"Test Pipette Z Drift: {cycles} cycles, pipette start <-> {lift_um:g} um up; focal plane "
+                  f"fixed {height0:.0f} um above the cell plane; saving to {run_dir}")
+        fields = ["cycle", "plane", "target", "encoder_before", "encoder_after", "encoder_error",
+                  "pipette_up_um", "scope_encoder", "sharpness", "frame_no", "elapsed_s", "time", "image"]
+        start = time.monotonic()
+        try:
+            with open(run_dir / "pipette_z_drift.csv", "w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                for cycle in range(cycles):
+                    for label, target in targets:
+                        self.abort_if_requested()
+                        unit.absolute_move(target, axis=2, speed=pipette_speed)
+                        self._z_test_wait_pipette(unit, target, pipette_speed)
+                        self.sleep(settle_s)
+                        self._z_test_check("Pipette Z", float(unit.position(2)), target, pipette_tol)
+                        scope_enc = float(dev.position(axis))
+                        self._z_test_check("Microscope (should not move)", scope_enc, scope0, scope_tol)
+                        encoder_before = float(unit.position(2))
+                        frame_no, image = self._z_test_frame(z["camera"], time.monotonic())
+                        encoder_after = float(unit.position(2))
+                        name = f"cycle{cycle:03d}_{label}.png"
+                        if not cv2.imwrite(str(image_dir / name), image):
+                            raise RuntimeError(f"Could not save {name}")
+                        score = self._z_test_sharpness(image)
+                        writer.writerow(dict(cycle=cycle, plane=label, target=target,
+                            encoder_before=encoder_before, encoder_after=encoder_after,
+                            encoder_error=encoder_after - target,
+                            pipette_up_um=(encoder_after - pipette0) * pipette_up, scope_encoder=scope_enc,
+                            sharpness=score, frame_no=frame_no, elapsed_s=round(time.monotonic() - start, 3),
+                            time=datetime.now().isoformat(timespec="milliseconds"), image=f"images/{name}"))
+                        handle.flush()
+                        self.info(f"Pipette Z drift cycle {cycle + 1}/{cycles} {label}: target={target:.2f}, "
+                                  f"encoder={encoder_after:.2f}, sharpness={score:.1f}")
+            self.info(f"Test Pipette Z Drift finished: {run_dir}")
+        finally:
+            try:
+                unit.absolute_move(pipette0, axis=2, speed=pipette_speed)
+                unit.wait_until_still(2)
+            except Exception:
+                logging.exception("Could not return the pipette to the start after the pipette Z drift test")
+
+
    
 
     # endregion

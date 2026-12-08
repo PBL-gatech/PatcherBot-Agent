@@ -31,7 +31,8 @@ __all__ = [
     "MultiPipetteDevice",
     "PipetteChannels", "build_channel_map", "enumerated_channels",
     "multi_pipette_protocol", "takes_pipettes", "per_pipette", "PipetteDAQView",
-    "PIPETTE_GEOMETRY_FIELDS", "PIPETTE_POSITION_FIELDS", "PER_PIPETTE_CALIBRATION_FIELDS",
+    "PIPETTE_GEOMETRY_FIELDS", "PIPETTE_POSITION_FIELDS", "PIPETTE_OPTIONAL_FIELDS",
+    "PER_PIPETTE_CALIBRATION_FIELDS",
     "keyed_pipette_entries", "validate_pipette_geometry", "PipetteConfigView",
     "PIPETTE_COLORS", "pipette_color", "tint",
 ]
@@ -424,7 +425,11 @@ PIPETTE_POSITION_FIELDS = (
     "safe_position_stage",
     "bath_position",
 )
-PER_PIPETTE_CALIBRATION_FIELDS = PIPETTE_GEOMETRY_FIELDS + PIPETTE_POSITION_FIELDS
+# Optional per-pipette values: may be left out (read as None); set in the YAML only.
+PIPETTE_OPTIONAL_FIELDS = (
+    "pipette_z_up_direction",  # +1 if +Z moves the tip up, -1 if down; used by the Z tests
+)
+PER_PIPETTE_CALIBRATION_FIELDS = PIPETTE_GEOMETRY_FIELDS + PIPETTE_POSITION_FIELDS + PIPETTE_OPTIONAL_FIELDS
 _UNSET_POSITION = (0.0, 0.0, 0.0)
 _CALIBRATION_FORMAT_HELP = "see the `pipettes:` section in docs/multipipette_changes.md section 12.2"
 
@@ -541,6 +546,8 @@ class PipetteConfigView:
                 if value is None:
                     if name in PIPETTE_POSITION_FIELDS:
                         return _UNSET_POSITION
+                    if name in PIPETTE_OPTIONAL_FIELDS:
+                        return None
                     raise AttributeError(
                         f"pipettes.{self.pipette_key} has no {name} in the calibration file")
                 default = getattr(self.base, name, None)

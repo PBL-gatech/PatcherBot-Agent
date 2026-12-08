@@ -1112,15 +1112,21 @@ class ClassicPatchButtons(ButtonTabWidget):
         buttonList = [['Find Pipette','Test Pipette Movement'],
                       ['Detect Pipette','Detect Cells'],
                       ['Test Pipette Planar Drift', 'Follow Stage'],
-                      ['Test Z-Stage Movement']]
+                      ['Test Z-Stage Movement', 'Follow Stage Z'],
+                      ['Test Pipette Z Drift']]
         cmds = [[self.pipette_location,self.pipette_interface.move_pipette_random_velocity],
                 [self.pipette_interface.detect_pipette, self.patch_interface.detect_cells],
                 # Follow Stage: random stage step, then the active pipette moves by the
                 # step rotated by its pipette_z_rotation; the tip should end where it was.
                 [self.patch_interface.test_pipette_planar_drift, self.pipette_interface.follow_stage],
                 # Z drift: microscope cycles cell plane <-> calibration height by encoder only.
-                [self.patch_interface.test_z_stage_movement]]
+                # Follow Stage Z: random focal-plane moves within +-100 um of the start, the
+                # pipette following each by the same distance; one image per move.
+                [self.patch_interface.test_z_stage_movement, self.patch_interface.test_follow_stage_z],
+                # Pipette Z drift: microscope fixed, pipette cycles focus <-> 250 um up by encoder.
+                [self.patch_interface.test_pipette_z_drift]]
         freq = [[1, 3],
+                [1, 1],
                 [1, 1],
                 [1, 1],
                 [1]]
