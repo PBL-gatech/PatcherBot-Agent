@@ -8,6 +8,12 @@ between focus and a lifted position. The two positions' images are shown side
 by side as a timelapse, with image sharpness over the cycles as a proxy for Z
 drift (the encoder returns to the same value every cycle, so a change in
 sharpness means the real position moved), and the device positions over time.
+Newer runs (version 2) add a second phase that reaches focus alternately from
+above and from below (microscope: cell plane, +1000 units below it, cell plane,
+calibration height; pipette: focus, 100 um down, focus, lifted). Then the two
+focus stops are shown side by side instead, both normalized to the first
+from-above image, and the both-directions cycles are shaded: a gap between the
+two sharpness traces at the same encoder reading is backlash.
 
 Follow Stage Z (follow_stage_z_* folders): random focal-plane moves around the
 start with the pipette following by the same distance. Shows the image at each
@@ -43,7 +49,7 @@ DEFAULT_SEARCH = REPO_ROOT / "experiments" / "Data" / "calibration_data"
 # Run folder prefix -> CSV it contains.
 RUN_TYPES = {"z_stage_test_": "z_stage_test.csv", "pipette_z_drift_": "pipette_z_drift.csv",
              "follow_stage_z_": "follow_stage_z.csv"}
-PLANE_COLORS = ["tab:blue", "tab:orange"]
+PLANE_COLORS = ["tab:blue", "tab:orange", "tab:green", "tab:purple"]
 
 
 def newest_run(search_root):
@@ -131,8 +137,12 @@ def load_cycle_run(run_dir, kind):
                        * float(info.get("scope_up_direction", -1)) / scale, "tab:blue"))
         ylabel = "Position (um)"
         lift = info.get("lift_um")
+        dip = info.get("dip_um")
         titles = {"pipette_focus": "Pipette at focus",
-                  "pipette_lifted": f"Pipette lifted ({lift:g} um)" if lift is not None else "Pipette lifted"}
+                  "pipette_focus_from_above": "Pipette at focus (from above)",
+                  "pipette_focus_from_below": "Pipette at focus (from below)",
+                  "pipette_lifted": f"Pipette lifted ({lift:g} um)" if lift is not None else "Pipette lifted",
+                  "pipette_lowered": f"Pipette lowered ({dip:g} um)" if dip is not None else "Pipette lowered"}
     else:
         # Old runs record the microscope in controller units only.
         floor = float(info.get("floor_z", float(rows[0]["target"])))
@@ -140,11 +150,32 @@ def load_cycle_run(run_dir, kind):
                    np.array([floor - float(r["encoder_after"]) for r in rows]), "tab:blue")]
         ylabel = "Microscope (controller units)"
         lift = info.get("lift_um")
+        drop = info.get("drop_um")
         titles = {"cell_plane": "Cell plane",
-                  "calibration_height": "Calibration height" + (f" ({lift:+g} units)" if lift is not None else "")}
+                  "cell_plane_from_above": "Cell plane (from above)",
+                  "cell_plane_from_below": "Cell plane (from below)",
+                  "calibration_height": "Calibration height" + (f" ({lift:+g} units)" if lift is not None else ""),
+                  "below_cell_plane": "Below cell plane" + (f" ({drop:+g} units)" if drop is not None else "")}
     positions = dict(time=time, series=series, ylabel=ylabel)
-    return dict(cycles=cycles, planes=planes, data=data, positions=positions,
-                titles={p: titles.get(p, p) for p in planes})
+
+    # Both-directions runs: show the two focus stops, normalized to the same
+    # reference (the first from-above image) so the directions compare directly.
+    below = [p for p in planes if p.endswith("_from_below")]
+    above = [p for p in planes if p.endswith("_from_above")]
+    if below and above:
+        panels = [above[0], below[0]]
+        ref = data[above[0]]["sharpness"]
+        ref = ref[np.isfinite(ref)]
+        if ref.size and ref[0]:
+            for plane in panels:
+                data[plane]["norm"] = data[plane]["sharpness"] / ref[0]
+        norm_label = "Sharpness / first from-above"
+    else:
+        panels = planes[:2]
+        norm_label = "Sharpness / cycle 0"
+    phase2 = sorted({int(r["cycle"]) for r in rows if str(r.get("phase", "")).strip() == "2"})
+    return dict(cycles=cycles, planes=planes, data=data, positions=positions, panels=panels,
+                norm_label=norm_label, phase2=phase2, titles={p: titles.get(p, p) for p in planes})
 
 
 def build_cycle_figure(run_dir, run, heading):
@@ -153,9 +184,10 @@ def build_cycle_figure(run_dir, run, heading):
     fig.suptitle(f"{heading}: {run_dir.name}")
     grid = fig.add_gridspec(3, 2, height_ratios=(3, 1.6, 1.6), left=0.07, right=0.95, top=0.9,
                             bottom=0.12, hspace=0.45, wspace=0.08)
+    panels = run["panels"]
     blank = blank_for([p for plane in planes for p in data[plane]["images"]])
     image_axes, image_artists = {}, {}
-    for col, plane in enumerate(planes[:2]):
+    for col, plane in enumerate(panels):
         ax = fig.add_subplot(grid[0, col])
         ax.set_axis_off()
         image_axes[plane] = ax
@@ -165,8 +197,11 @@ def build_cycle_figure(run_dir, run, heading):
     for color, plane in zip(PLANE_COLORS, planes):
         ax_s.plot(cycles, data[plane]["norm"], "o-", ms=3, color=color, label=f"{titles[plane]} sharpness")
     ax_s.axhline(1.0, color="0.6", lw=0.8, ls=":")
+    if run["phase2"]:
+        ax_s.axvspan(run["phase2"][0] - 0.5, run["phase2"][-1] + 0.5, color="0.9", zorder=0,
+                     label="both directions")
     ax_s.set_xlabel("Cycle")
-    ax_s.set_ylabel("Sharpness / cycle 0")
+    ax_s.set_ylabel(run["norm_label"])
     ax_s.legend(loc="best", fontsize=8)
     marker = ax_s.axvline(cycles[0], color="k", lw=1)
 
@@ -182,14 +217,14 @@ def build_cycle_figure(run_dir, run, heading):
 
     def show(index):
         cycle = cycles[index]
-        for plane in planes[:2]:
+        for plane in panels:
             img = load_image(data[plane]["images"][index])
             image_artists[plane].set_data(img if img is not None else blank)
             s = data[plane]["norm"][index]
             text = "missing" if not np.isfinite(s) else f"sharpness {s:.3f}x"
             image_axes[plane].set_title(f"{titles[plane]}  cycle {cycle}\n{text}", fontsize=10)
         marker.set_xdata([cycle, cycle])
-        t = data[planes[0]]["time"][index]
+        t = data[panels[0]]["time"][index]
         if np.isfinite(t):
             time_marker.set_xdata([t, t])
 

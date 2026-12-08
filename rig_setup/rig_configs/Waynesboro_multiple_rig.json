@@ -105,6 +105,10 @@
         },
         "pressure": [
             {
+                "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
+                "params": {}
+            },
+            {
                 "class": "patcherbot.devices.pressurecontroller.WaynesboroPressureController.WaynesBoroPressureController",
                 "params": {
                     "channel": 1,
@@ -127,10 +131,6 @@
                     ],
                     "serialCmdTimeout": 1.0
                 }
-            },
-            {
-                "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
-                "params": {}
             }
         ],
         "lamp": {

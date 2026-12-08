@@ -596,105 +596,141 @@ class AutoPatcher(TaskController):
                     logging.exception("Could not restore device speed after planar drift test")
 
     def test_z_stage_movement(self, options=None):
-        """Cycle the microscope Z between the cell plane and the calibration height.
+        """Cycle the microscope Z between the cell plane and the calibration height, then
+        reach the cell plane from both directions to show backlash.
 
         Moves only by encoder (absolute targets, no autofocus) and saves a frame
         plus the encoder readback at every stop, so Z drift shows up as focus
         change in the images while the encoder still reads the same position.
 
-        options: dict with output_dir, lift_um (signed relative move from the
-        cell plane, same sign as move_microscope: negative = up), cycles, settle_s.
+        Phase 1 (``cycles``): cell plane <-> calibration height (lift_um), so the cell
+        plane is always reached from above.
+        Phase 2 (``bidirectional_cycles``): cell plane (from above) -> below the cell
+        plane (drop_um) -> cell plane (from below) -> calibration height. A sharpness
+        difference between the two cell-plane stops at the same encoder reading is
+        backlash/hysteresis.
+
+        options: dict with output_dir, lift_um (-1000) and drop_um (+1000): signed moves
+        from the cell plane in microscope controller units, same sign as move_microscope
+        (negative = up), cycles (10), bidirectional_cycles (10), settle_s (1.0).
         """
-        import csv
         import cv2
 
         options = dict(options or {})
         output_dir = options.get("output_dir") or "experiments/Data/calibration_data"
         lift_um = float(options.get("lift_um", -1000.0))
-        cycles = int(options.get("cycles", 20))
+        drop_um = float(options.get("drop_um", 1000.0))
+        cycles = int(options.get("cycles", 10))
+        bidirectional_cycles = int(options.get("bidirectional_cycles", 10))
         settle_s = float(options.get("settle_s", 1.0))
-        frame_timeout_s = 5.0
 
         microscope = self.microscope
         dev, axis = microscope.dev, microscope.axis
         floor_z = microscope.floor_Z
         if floor_z is None or not np.isfinite(float(floor_z)):
             raise RuntimeError("Set the cell plane first (Calibrate Stage or Set floor)")
-        if not np.isfinite(lift_um) or lift_um == 0:
-            raise ValueError(f"Invalid calibration-height lift: {lift_um}")
+        floor_z = float(floor_z)
+        scope_up = self.SCOPE_UP_DIRECTION
+        # lift goes up (focal plane above the cells), drop goes down (into the glass;
+        # on the inverted scope that moves the objective away from the coverslip).
+        if not (np.isfinite(lift_um) and lift_um * scope_up > 0):
+            raise ValueError(f"Invalid calibration-height lift: {lift_um} (must be up, i.e. negative)")
+        if not (np.isfinite(drop_um) and drop_um * scope_up < 0):
+            raise ValueError(f"Invalid drop below the cell plane: {drop_um} (must be down, i.e. positive)")
+        if cycles < 0 or bidirectional_cycles < 0 or cycles + bidirectional_cycles < 1:
+            raise ValueError(f"Invalid cycles: {cycles} + {bidirectional_cycles}")
         camera = self.calibrated_unit.camera
         # Same frame as Microscope.move_to_floor: floor_Z and these targets are
         # device positions on the microscope axis.
-        targets = (("cell_plane", float(floor_z)), ("calibration_height", float(floor_z) + lift_um))
+        schedule = self._z_test_schedule(cycles, bidirectional_cycles, dict(
+            focus_from_above=("cell_plane_from_above", floor_z),
+            focus_from_below=("cell_plane_from_below", floor_z),
+            away=("calibration_height", floor_z + lift_um),
+            past=("below_cell_plane", floor_z + drop_um)))
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         run_dir = Path(output_dir) / f"z_stage_test_{stamp}"
         image_dir = run_dir / "images"
         image_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "run_info.json").write_text(json.dumps(dict(
-            started=datetime.now().astimezone().isoformat(), floor_z=float(floor_z),
-            lift_um=lift_um, cycles=cycles, settle_s=settle_s,
-            targets={label: target for label, target in targets}), indent=2), encoding="utf-8")
+            test="z_stage_test", version=2, started=datetime.now().astimezone().isoformat(),
+            floor_z=floor_z, lift_um=lift_um, drop_um=drop_um, cycles=cycles,
+            bidirectional_cycles=bidirectional_cycles, settle_s=settle_s, scope_up_direction=scope_up,
+            targets={plane: target for _, _, plane, target in schedule},
+            schedule=[dict(phase=p, cycle=c, plane=pl, target=t) for p, c, pl, t in schedule]),
+            indent=2), encoding="utf-8")
 
-        def read_encoder():
-            return float(dev.position(axis))
-
-        def fresh_frame(after):
-            deadline = time.monotonic() + frame_timeout_s
-            while time.monotonic() < deadline:
-                self.abort_if_requested()
-                data = camera.last_raw_frame_data(include_timing=True)
-                if data is not None:
-                    frame_no, _, image, timing = data
-                    retrieved = timing.get("retrieval_started_at")
-                    if image is not None and retrieved is not None and retrieved >= after:
-                        return frame_no, np.asarray(image).copy()
-                time.sleep(0.01)
-            raise RuntimeError(f"No new camera frame within {frame_timeout_s:g} s")
-
-        def sharpness(image):
-            gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            return float(cv2.Laplacian(gray.astype(np.float64), cv2.CV_64F).var())
-
-        self.info(f"Test Z-Stage Movement: {cycles} cycles between cell plane {floor_z:.2f} and "
-                  f"calibration height {targets[1][1]:.2f} (lift {lift_um:g} um); saving to {run_dir}")
+        self.info(f"Test Z-Stage Movement: {cycles} cycles cell plane {floor_z:.2f} <-> calibration height "
+                  f"{floor_z + lift_um:.2f} (lift {lift_um:g}), then {bidirectional_cycles} cycles reaching the "
+                  f"cell plane from both directions (down to {floor_z + drop_um:.2f}, drop {drop_um:+g}); "
+                  f"saving to {run_dir}")
         fields = ["cycle", "plane", "target", "encoder_before", "encoder_after", "encoder_error",
-                  "sharpness", "frame_no", "elapsed_s", "time", "image"]
+                  "sharpness", "frame_no", "elapsed_s", "time", "image", "phase", "approach"]
         start = time.monotonic()
         try:
             with open(run_dir / "z_stage_test.csv", "w", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, fieldnames=fields)
                 writer.writeheader()
-                for cycle in range(cycles):
-                    for label, target in targets:
-                        self.abort_if_requested()
-                        dev.absolute_move(target, axis)
-                        microscope.wait_until_still()
-                        self.sleep(settle_s)
-                        encoder_before = read_encoder()
-                        frame_no, image = fresh_frame(time.monotonic())
-                        encoder_after = read_encoder()
-                        name = f"cycle{cycle:03d}_{label}.png"
-                        if not cv2.imwrite(str(image_dir / name), image):
-                            raise RuntimeError(f"Could not save {name}")
-                        score = sharpness(image)
-                        writer.writerow(dict(cycle=cycle, plane=label, target=target,
-                            encoder_before=encoder_before, encoder_after=encoder_after,
-                            encoder_error=encoder_after - target, sharpness=score,
-                            frame_no=frame_no, elapsed_s=round(time.monotonic() - start, 3),
-                            time=datetime.now().isoformat(timespec="milliseconds"),
-                            image=f"images/{name}"))
-                        handle.flush()
-                        self.info(f"Z test cycle {cycle + 1}/{cycles} {label}: target={target:.2f}, "
-                                  f"encoder={encoder_after:.2f} (err {encoder_after - target:+.2f}), "
-                                  f"sharpness={score:.1f}")
+                for stop, (phase, cycle, label, target) in enumerate(schedule):
+                    self.abort_if_requested()
+                    approach = self._z_test_approach(float(dev.position(axis)), target, scope_up, 1.0)
+                    dev.absolute_move(target, axis)
+                    microscope.wait_until_still()
+                    self.sleep(settle_s)
+                    encoder_before = float(dev.position(axis))
+                    frame_no, image = self._z_test_frame(camera, time.monotonic())
+                    encoder_after = float(dev.position(axis))
+                    name = f"cycle{cycle:03d}_{label}.png"
+                    if not cv2.imwrite(str(image_dir / name), image):
+                        raise RuntimeError(f"Could not save {name}")
+                    score = self._z_test_sharpness(image)
+                    writer.writerow(dict(cycle=cycle, plane=label, target=target,
+                        encoder_before=encoder_before, encoder_after=encoder_after,
+                        encoder_error=encoder_after - target, sharpness=score,
+                        frame_no=frame_no, elapsed_s=round(time.monotonic() - start, 3),
+                        time=datetime.now().isoformat(timespec="milliseconds"),
+                        image=f"images/{name}", phase=phase, approach=approach))
+                    handle.flush()
+                    self.info(f"Z test {stop + 1}/{len(schedule)} (phase {phase}, cycle {cycle + 1}) {label}: "
+                              f"target={target:.2f}, encoder={encoder_after:.2f} "
+                              f"(err {encoder_after - target:+.2f}), {approach}, sharpness={score:.1f}")
             self.info(f"Test Z-Stage Movement finished: {run_dir}")
         finally:
             try:
-                dev.absolute_move(float(floor_z), axis)
+                dev.absolute_move(floor_z, axis)
                 dev.wait_until_still([axis])
             except Exception:
                 logging.exception("Could not return microscope to the cell plane after Z test")
+
+    @staticmethod
+    def _z_test_schedule(cycles, bidirectional_cycles, planes):
+        """Stops for a two-phase drift/backlash test, as (phase, cycle, plane, target).
+
+        planes maps focus_from_above / focus_from_below / away / past to (label, target):
+        "away" is on the far side of focus from the cells (up), "past" is on the near side.
+        Phase 1: focus (from above) <-> away. Phase 2: focus (from above) -> past ->
+        focus (from below) -> away. Phase 1 ends at "away", so the first phase-2 focus
+        stop is really reached from above.
+        """
+        p = planes
+        one_way = (p["focus_from_above"], p["away"])
+        both_ways = (p["focus_from_above"], p["past"], p["focus_from_below"], p["away"])
+        stops = []
+        for cycle in range(cycles + bidirectional_cycles):
+            phase = 1 if cycle < cycles else 2
+            for label, target in (one_way if phase == 1 else both_ways):
+                stops.append((phase, cycle, label, float(target)))
+        return stops
+
+    @staticmethod
+    def _z_test_approach(before, target, up_direction, tolerance):
+        """Which side a move comes from: 'from_above', 'from_below' or 'none' (did not move)."""
+        up_from_target = (before - target) * up_direction
+        if up_from_target > tolerance:
+            return "from_above"
+        if up_from_target < -tolerance:
+            return "from_below"
+        return "none"
 
     # ---- Z follow / drift tests -------------------------------------------------
     # Units: the microscope moves in controller units (microscope_units_per_um per
@@ -910,33 +946,49 @@ class AutoPatcher(TaskController):
     def test_pipette_z_drift(self, options=None):
         """Pipette counterpart of Test Z-Stage Movement: the microscope stays put.
 
-        Start with the focal plane start_min_um-start_max_um above the cell plane and
-        the pipette tip in focus. The pipette cycles between that start and lift_um
-        (TRUE um) higher, by encoder only, and one image is saved at each stop, so
-        pipette Z drift shows up as the tip's focus changing at the start position.
+        Start with the focal plane above the cell plane and the pipette tip in focus.
+        By encoder only, one image per stop:
+        Phase 1 (``cycles``): focus <-> lift_um (TRUE um) up, so focus is always reached
+        from above. Phase 2 (``bidirectional_cycles``): focus (from above) -> dip_um down
+        toward the dish -> focus (from below) -> lifted. Drift shows up as the tip's
+        focus changing at the focus position; a difference between the from-above and
+        from-below focus stops is backlash.
 
-        options: dict with output_dir, cycles (10), pipette_speed_um_s (200), lift_um (250, up = away from
-        the dish), settle_s (1.0), start_min_um / start_max_um (50 / 1000; the microscope does not move).
+        options: dict with output_dir, cycles (10), bidirectional_cycles (10),
+        pipette_speed_um_s (200), lift_um (250, up = away from the dish), dip_um (100,
+        toward the dish), settle_s (1.0), min_tip_um (50: the dip may not plan the tip
+        closer than this to the cell plane), start_max_um (1000). The microscope does
+        not move.
         """
-        import csv
         import cv2
 
         options = dict(options or {})
         output_dir = options.get("output_dir") or "experiments/Data/calibration_data"
         cycles = int(options.get("cycles", 10))
+        bidirectional_cycles = int(options.get("bidirectional_cycles", 10))
         lift_um = float(options.get("lift_um", 250.0))
+        dip_um = float(options.get("dip_um", 100.0))
+        min_tip_um = float(options.get("min_tip_um", 50.0))
         pipette_speed = float(options.get("pipette_speed_um_s", 200.0))
         settle_s = float(options.get("settle_s", 1.0))
-        if cycles < 1 or not 0 < lift_um <= 3000:
-            raise ValueError(f"Invalid pipette Z drift options: cycles={cycles}, lift_um={lift_um}")
-        z = self._z_test_setup(float(options.get("start_min_um", 50.0)),
-                               float(options.get("start_max_um", 1000.0)))
+        if (cycles < 0 or bidirectional_cycles < 0 or cycles + bidirectional_cycles < 1
+                or not 0 < lift_um <= 3000 or not 0 < dip_um <= 500):
+            raise ValueError(f"Invalid pipette Z drift options: cycles={cycles}+{bidirectional_cycles}, "
+                             f"lift_um={lift_um}, dip_um={dip_um}")
+        # The tip starts in focus, so it starts at the focal height; the phase-2 dip is
+        # the only stop below that. Only enforced when phase 2 runs.
+        start_min_um = (dip_um if bidirectional_cycles else 0.0) + min_tip_um
+        z = self._z_test_setup(start_min_um, float(options.get("start_max_um", 1000.0)))
         dev, axis, unit = z["dev"], z["axis"], z["unit"]
         scale, pipette_up = z["scale"], z["pipette_up"]
         scope0, pipette0, height0 = z["scope0"], z["pipette0"], z["height0"]
-        # Lifting is always away from the dish: pipette_up gives the sign.
-        targets = (("pipette_focus", pipette0), ("pipette_lifted", pipette0 + lift_um * pipette_up))
-        # Safety limits, not accuracy limits: the actual errors are recorded in the CSV.
+        # Up/down are by pipette_up: lifted is always away from the dish.
+        schedule = self._z_test_schedule(cycles, bidirectional_cycles, dict(
+            focus_from_above=("pipette_focus_from_above", pipette0),
+            focus_from_below=("pipette_focus_from_below", pipette0),
+            away=("pipette_lifted", pipette0 + lift_um * pipette_up),
+            past=("pipette_lowered", pipette0 - dip_um * pipette_up)))
+        # Warning thresholds only: the actual errors are recorded in the CSV.
         pipette_tol = 10.0        # um
         scope_tol = 5.0 * scale   # 5 um, in microscope units
 
@@ -945,46 +997,54 @@ class AutoPatcher(TaskController):
         image_dir = run_dir / "images"
         image_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "run_info.json").write_text(json.dumps(dict(
-            test="pipette_z_drift", started=datetime.now().astimezone().isoformat(), pipette=z["key"],
-            floor_z=z["floor_z"], scope_units_per_um=scale, scope_up_direction=z["scope_up"],
-            pipette_z_up_direction=pipette_up, scope_start=scope0, pipette_start_z=pipette0, start_height_um=height0, lift_um=lift_um,
-            cycles=cycles, settle_s=settle_s, pipette_speed_um_s=pipette_speed, targets={label: target for label, target in targets}),
+            test="pipette_z_drift", version=2, started=datetime.now().astimezone().isoformat(),
+            pipette=z["key"], floor_z=z["floor_z"], scope_units_per_um=scale, scope_up_direction=z["scope_up"],
+            pipette_z_up_direction=pipette_up, scope_start=scope0, pipette_start_z=pipette0,
+            start_height_um=height0, lift_um=lift_um, dip_um=dip_um, min_tip_um=min_tip_um,
+            cycles=cycles, bidirectional_cycles=bidirectional_cycles, settle_s=settle_s,
+            pipette_speed_um_s=pipette_speed,
+            targets={plane: target for _, _, plane, target in schedule},
+            schedule=[dict(phase=p, cycle=c, plane=pl, target=t) for p, c, pl, t in schedule]),
             indent=2), encoding="utf-8")
 
-        self.info(f"Test Pipette Z Drift: {cycles} cycles, pipette start <-> {lift_um:g} um up; focal plane "
-                  f"fixed {height0:.0f} um above the cell plane; saving to {run_dir}")
+        self.info(f"Test Pipette Z Drift: {cycles} cycles focus <-> {lift_um:g} um up, then "
+                  f"{bidirectional_cycles} cycles reaching focus from both directions ({dip_um:g} um down); "
+                  f"focal plane fixed {height0:.0f} um above the cell plane; saving to {run_dir}")
         fields = ["cycle", "plane", "target", "encoder_before", "encoder_after", "encoder_error",
-                  "pipette_up_um", "scope_encoder", "sharpness", "frame_no", "elapsed_s", "time", "image"]
+                  "pipette_up_um", "scope_encoder", "sharpness", "frame_no", "elapsed_s", "time", "image",
+                  "phase", "approach"]
         start = time.monotonic()
         try:
             with open(run_dir / "pipette_z_drift.csv", "w", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, fieldnames=fields)
                 writer.writeheader()
-                for cycle in range(cycles):
-                    for label, target in targets:
-                        self.abort_if_requested()
-                        unit.absolute_move(target, axis=2, speed=pipette_speed)
-                        self._z_test_wait_pipette(unit, target, pipette_speed)
-                        self.sleep(settle_s)
-                        self._z_test_check("Pipette Z", float(unit.position(2)), target, pipette_tol)
-                        scope_enc = float(dev.position(axis))
-                        self._z_test_check("Microscope (should not move)", scope_enc, scope0, scope_tol)
-                        encoder_before = float(unit.position(2))
-                        frame_no, image = self._z_test_frame(z["camera"], time.monotonic())
-                        encoder_after = float(unit.position(2))
-                        name = f"cycle{cycle:03d}_{label}.png"
-                        if not cv2.imwrite(str(image_dir / name), image):
-                            raise RuntimeError(f"Could not save {name}")
-                        score = self._z_test_sharpness(image)
-                        writer.writerow(dict(cycle=cycle, plane=label, target=target,
-                            encoder_before=encoder_before, encoder_after=encoder_after,
-                            encoder_error=encoder_after - target,
-                            pipette_up_um=(encoder_after - pipette0) * pipette_up, scope_encoder=scope_enc,
-                            sharpness=score, frame_no=frame_no, elapsed_s=round(time.monotonic() - start, 3),
-                            time=datetime.now().isoformat(timespec="milliseconds"), image=f"images/{name}"))
-                        handle.flush()
-                        self.info(f"Pipette Z drift cycle {cycle + 1}/{cycles} {label}: target={target:.2f}, "
-                                  f"encoder={encoder_after:.2f}, sharpness={score:.1f}")
+                for stop, (phase, cycle, label, target) in enumerate(schedule):
+                    self.abort_if_requested()
+                    approach = self._z_test_approach(float(unit.position(2)), target, pipette_up, 0.5)
+                    unit.absolute_move(target, axis=2, speed=pipette_speed)
+                    self._z_test_wait_pipette(unit, target, pipette_speed)
+                    self.sleep(settle_s)
+                    self._z_test_check("Pipette Z", float(unit.position(2)), target, pipette_tol)
+                    scope_enc = float(dev.position(axis))
+                    self._z_test_check("Microscope (should not move)", scope_enc, scope0, scope_tol)
+                    encoder_before = float(unit.position(2))
+                    frame_no, image = self._z_test_frame(z["camera"], time.monotonic())
+                    encoder_after = float(unit.position(2))
+                    name = f"cycle{cycle:03d}_{label}.png"
+                    if not cv2.imwrite(str(image_dir / name), image):
+                        raise RuntimeError(f"Could not save {name}")
+                    score = self._z_test_sharpness(image)
+                    writer.writerow(dict(cycle=cycle, plane=label, target=target,
+                        encoder_before=encoder_before, encoder_after=encoder_after,
+                        encoder_error=encoder_after - target,
+                        pipette_up_um=(encoder_after - pipette0) * pipette_up, scope_encoder=scope_enc,
+                        sharpness=score, frame_no=frame_no, elapsed_s=round(time.monotonic() - start, 3),
+                        time=datetime.now().isoformat(timespec="milliseconds"), image=f"images/{name}",
+                        phase=phase, approach=approach))
+                    handle.flush()
+                    self.info(f"Pipette Z drift {stop + 1}/{len(schedule)} (phase {phase}, cycle {cycle + 1}) "
+                              f"{label}: target={target:.2f}, encoder={encoder_after:.2f}, {approach}, "
+                              f"sharpness={score:.1f}")
             self.info(f"Test Pipette Z Drift finished: {run_dir}")
         finally:
             try:

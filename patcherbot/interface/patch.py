@@ -878,7 +878,7 @@ class AutoPatchInterface(TaskInterface):
 
     @blocking_command(category='Testing',
                       description='Test Z-Stage Movement',
-                      task_description='Cycling microscope Z between cell plane and calibration height')
+                      task_description='Cycling microscope Z: cell plane <-> calibration height, then reaching the cell plane from both directions')
     def test_z_stage_movement(self):
         # Same lift Calibrate Stage does after calibrating (move_microscope's default).
         lift_um = self.pipette_controller.move_microscope.default_arg
@@ -895,7 +895,7 @@ class AutoPatchInterface(TaskInterface):
 
     @blocking_command(category='Testing',
                       description='Test Pipette Z Drift',
-                      task_description='Cycling the pipette Z between focus and 250 um up')
+                      task_description='Cycling the pipette Z: focus <-> 250 um up, then reaching focus from both directions (100 um down)')
     def test_pipette_z_drift(self):
         # Start 50-1000 um (true) above the cell plane with the pipette tip in focus; it only moves up.
         self.execute(self.current_autopatcher.test_pipette_z_drift,
