@@ -219,7 +219,10 @@ class MultiClampAmplifierTests(unittest.TestCase):
         manager = RigConfigManager()
         config = manager.load_config(CONFIG_DIR / "Norwich_multiple_rig.json", load_overlays=False)
         with patch.object(multiclamp, "MultiClampChannel", FakeChannel):
-            amplifier = manager._instantiate_slot("amplifier", config["devices"]["amplifier"], {})
+            amplifier = manager._instantiate_slot(
+                "amplifier", config["devices"]["amplifier"],
+                {"_rig_resources": {"devices": [], "serial": {}}},
+            )
         self.assertEqual(amplifier.channels, [1, 2])
         self.assertEqual(amplifier.for_pipette("pipette_0").channel, 1)
         self.assertEqual(amplifier.for_pipette("pipette_1").channel, 2)

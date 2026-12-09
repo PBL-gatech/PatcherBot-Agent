@@ -29,8 +29,16 @@ from patcherbot.devices.camera.FakeCalCamera import FakeCalCamera
 setup_logging()  # Log to the standard console as well
 
 def main():
-    app = QApplication(sys.argv)
     manager = RigConfigManager()
+    try:
+        _run_gui(manager)
+    finally:
+        manager.close_devices()
+
+
+def _run_gui(manager):
+    app = QApplication(sys.argv)
+    app.aboutToQuit.connect(manager.close_devices)
     manager.ensure_default_config()
 
     selector = RigSelectorDialog(manager)

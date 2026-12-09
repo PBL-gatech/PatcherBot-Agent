@@ -1,118 +1,74 @@
-'''
-Pressure Controller classes to communicate with the Pressure Controller Box made by the IBB
-'''
-from logging import exception
-import logging
-from .BasePressureController import PressureController
-import serial.tools.list_ports
-import serial
-import time
+"""IBB output calibration and legacy API on the shared serial transport."""
 import threading
-import collections
-logging.basicConfig(level=logging.INFO)
+import time
 
-all = ['IBBPressureController']
+from .SerialPressureController import SerialPressureController
 
-class IBBPressureController(PressureController):
-    '''A PressureController child class that handles serial communication between the PC and
-       the Arduino controlling the IBB Pressure box
-    '''
-
-                    
-    nativePerMbar = 0.75 # The number of native pressure transucer units from the DAC (0 to 4095) in a millibar of pressure (-700 to 700)
-    nativeZero = 2048 # The native units at a 0 pressure (y-intercept)
+__all__ = ['IBBPressureController']
 
 
-    def __init__(self, channel, arduinoSerial=None):
-        super().__init__()
+class IBBPressureController(SerialPressureController):
+    """Control one IBB output, optionally measured by a separate sensor board.
 
+    ``arduinoSerial`` remains the output connection and ``get_pressure`` remains
+    the commanded setpoint. Without ``readerSerial``, no acquisition starts and
+    ``measure`` raises instead of presenting a setpoint as a measured pressure.
+    The caller opens connections and closes them after stopping acquisition on
+    all controllers that share them. The historical two-second output-board
+    boot wait runs once, accounting for a wait already completed by the loader.
+    """
+
+    DEFAULT_NATIVE_ZERO = 2048
+    DEFAULT_NATIVE_PER_MBAR = 0.75
+    DEFAULT_STARTUP_PRESSURE = 20
+    nativeZero = DEFAULT_NATIVE_ZERO
+    nativePerMbar = DEFAULT_NATIVE_PER_MBAR
+
+    def __init__(self, channel, arduinoSerial=None,
+                 native_zero=None, native_per_mbar=None,
+                 serial_cmd_timeout=None, startup_pressure=None,
+                 readerSerial=None, sensor_channel=0,
+                 sensor_offset=None, sensor_scale=None, sensor_pin=None,
+                 startup_atm=False, initialize_output=True):
         self.serial = arduinoSerial
-
-        self.channel = channel
         self.isATM = None
-        self.setpoint_raw = None
+        self.startup_pressure = (
+            self.DEFAULT_STARTUP_PRESSURE if startup_pressure is None else startup_pressure
+        )
+        self._wait_for_output_boot(arduinoSerial)
+        super().__init__(
+            channel, controllerSerial=arduinoSerial, readerSerial=readerSerial,
+            native_zero=native_zero, native_per_mbar=native_per_mbar,
+            serial_cmd_timeout=serial_cmd_timeout,
+            startup_pressure=self.startup_pressure, startup_atm=startup_atm,
+            initialize_output=initialize_output, native_max=4095,
+            sensor_channel=sensor_channel, sensor_offset=sensor_offset,
+            sensor_scale=sensor_scale, sensor_pin=sensor_pin,
+        )
 
-        self.serialCmdTimeout = 1 # (in sec) max time allowed between sending a serial command and expecting a response
-        time.sleep(2) #wait for arduino to boot up
-
-        #set initial configuration of pressure controller
-        self.set_ATM(False)
-        self.set_pressure(20)
-
-    def set_pressure(self, pressure):
-        '''Tell pressure controller to go to a given setpoint pressure in mbar
-        '''
-        nativeUnits = self.mbarToNative(pressure)
-        self.set_pressure_raw(nativeUnits)
-    
-    def mbarToNative(self, pressure):
-        '''Comvert from a pressure in mBar to native units
-        '''
-        raw_pressure = int(pressure * IBBPressureController.nativePerMbar + IBBPressureController.nativeZero)
-        return min(max(raw_pressure, 0), 4095) #clamp native units to 0-4095
-
-    def nativeToMbar(self, raw_pressure):
-        '''Comvert from native units to a pressure in mBar
-        '''
-        pressure = (raw_pressure - IBBPressureController.nativeZero) / IBBPressureController.nativePerMbar
-        return pressure
-
-    def set_pressure_raw(self, raw_pressure):
-        '''Tell pressure controller to go to a given setpoint pressure in native DAC units
-        '''
-        self.setpoint_raw = raw_pressure
-        logging.info(f"Setting pressure to {self.nativeToMbar(raw_pressure)} mbar (raw: {raw_pressure})")
-
-        cmd = f"set {self.channel} {raw_pressure}\n"
-        logging.info(f"Sending command: {cmd}")
-        
-        logging.info(type(cmd))
-        logging.info(cmd)
-        logging.info(bytes(cmd, 'ascii'))
-        self.serial.write(bytes(cmd, 'ascii'))
-        self.serial.flush()
+    @staticmethod
+    def _wait_for_output_boot(connection):
+        """Preserve direct callers' boot wait without repeating shared waits."""
+        if connection is None or not connection.is_open:
+            return  # The common constructor reports invalid output connections.
+        with SerialPressureController._sensor_binding_lock:
+            lock = getattr(connection, '_patcherbot_boot_lock', None)
+            if lock is None:
+                lock = threading.Lock()
+                connection._patcherbot_boot_lock = lock
+        with lock:
+            completed = getattr(connection, '_patcherbot_boot_delay', 0.0)
+            remaining = max(0.0, 2.0 - completed)
+            if remaining:
+                time.sleep(remaining)
+            connection._patcherbot_boot_delay = max(2.0, completed)
 
     def get_setpoint(self):
-        '''Gets the current setpoint in millibar
-        '''
-        return self.nativeToMbar(self.setpoint_raw)
+        return self.get_pressure()
 
     def get_setpoint_raw(self):
-        '''Gets the current setpoint in native DAC units
-        '''
-        logging.info(f"Current setpoint: {self.nativeToMbar(self.setpoint_raw)} mbar (raw: {self.setpoint_raw})")
         return self.setpoint_raw
-    
-    def get_pressure(self):
-        return self.get_setpoint() #maybe add a pressure sensor down the line?
-    
-    
-    def measure(self):
-        return self.get_pressure()
-    
-
-    def pulse(self, delayMs):
-        '''Tell the onboard arduino to pulse pressure for a certain period of time
-        '''
-        cmd = f"pulse {self.channel} {delayMs}\n"
-        logging.info(f"Pulsing pressure for {delayMs} ms")
-        self.serial.write(bytes(cmd, 'ascii')) #do serial writing in main thread for timing?
-        self.serial.flush()
-    
-
 
     def set_ATM(self, atm):
-        '''Send a serial command activating or deactivating the atmosphere solenoid valve
-           atm = True -> pressure output is at atmospheric pressure 
-           atm = False -> pressure output comes from pressure regulator
-        '''
-        if atm:
-            cmd = f"switchAtm {self.channel}\n" #switch to ATM command
-            logging.info("Switching to ATM")
-        else:
-            cmd = f"switchP {self.channel}\n" #switch to Pressure command
-            logging.info("Switching to Pressure")
-        self.serial.write(bytes(cmd, 'ascii'))
-        self.serial.flush()
-
+        super().set_ATM(atm)
         self.isATM = atm

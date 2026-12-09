@@ -107,13 +107,20 @@
                     "controllerSerial": {
                         "port": "COM4",
                         "baudrate": 9600,
-                        "timeout": 0
+                        "timeout": 0.0,
+                        "boot_delay": 2.0
                     },
                     "readerSerial": {
-                        "port": "COM3",
+                        "port": "COM13",
                         "baudrate": 9600,
-                        "timeout": 0
+                        "timeout": 0.0,
+                        "boot_delay": 2.0
                     },
+                    "sensor_channel": 0,
+                    "sensor_offset": 515.975015533536,
+                    "sensor_scale": 0.327021812354884,
+                    "native_zero": 2033.0,
+                    "native_per_mbar": 2.9263,
                     "validProducts": [
                         "USB Serial"
                     ],
@@ -121,12 +128,41 @@
                         6790,
                         1027
                     ],
-                    "serialCmdTimeout": 1.0
+                    "serialCmdTimeout": 1.0,
+                    "sensor_pin": "A0"
                 }
             },
             {
-                "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
-                "params": {}
+                "class": "patcherbot.devices.pressurecontroller.SerialPressureController.SerialPressureController",
+                "params": {
+                    "channel": 2,
+                    "controllerSerial": {
+                        "port": "COM4",
+                        "baudrate": 9600,
+                        "timeout": 0.0,
+                        "boot_delay": 2.0
+                    },
+                    "readerSerial": {
+                        "port": "COM13",
+                        "baudrate": 9600,
+                        "timeout": 0.0,
+                        "boot_delay": 2.0
+                    },
+                    "sensor_channel": 1,
+                    "sensor_offset": 515.975015533536,
+                    "sensor_scale": 0.327021812354884,
+                    "native_zero": 2033.0,
+                    "native_per_mbar": 2.9263,
+                    "validProducts": [
+                        "USB Serial"
+                    ],
+                    "validVIDs": [
+                        6790,
+                        1027
+                    ],
+                    "serialCmdTimeout": 1.0,
+                    "sensor_pin": "A1"
+                }
             }
         ],
         "lamp": {

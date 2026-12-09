@@ -75,6 +75,15 @@ def _pipette_shades(position, fractions):
     return [to_hex(cmap(float(fraction))) for fraction in fractions]
 
 
+def _finite_pressure(value):
+    """Keep unavailable or invalid pressure readings out of plots and readouts."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) else None
+
+
 class _PipetteTraces:
     """One pipette's data source, logger and plotted items in a protocol window."""
 
@@ -999,12 +1008,10 @@ class PipetteEphysPanel(QWidget):
             self.setStyleSheet(frame)
 
     def refresh(self):
-        """Update the displayed traces from the latest measurements."""
-        pressure = self.graph_interface.get_last_pressure()
-        # No measurement yet (e.g. right after start-up): show 0 mbar.
-        pressure = int(pressure) if pressure is not None else 0
+        """Fetch this pipette's latest pressure and DAQ packet, plot and record them."""
+        pressure = _finite_pressure(self.graph_interface.get_last_pressure())
         self.last_pressure = pressure
-        self.pressureData.append(pressure)
+        self.pressureData.append(np.nan if pressure is None else pressure)
         pressureX = [i * self.update_dt_ms / 1000 for i in range(len(self.pressureData))]
         self.pressure_curve.setData(pressureX, list(self.pressureData))
 
@@ -1111,8 +1118,9 @@ class EPhysGraph(QWidget):
         self.pressureCommandBox = QLineEdit()
         self.pressureCommandBox.setMaxLength(5)
         self.pressureCommandBox.setFixedWidth(100)
-        initial_pressure = self.graph_interface.get_last_pressure() or 0
-        self.pressureCommandBox.setPlaceholderText(f"{initial_pressure} mbar")
+        initial_pressure = _finite_pressure(self.graph_interface.get_last_pressure())
+        initial_text = "N/A" if initial_pressure is None else f"{initial_pressure:.2f} mbar"
+        self.pressureCommandBox.setPlaceholderText(initial_text)
         self.pressureCommandBox.setValidator(QtGui.QIntValidator(self.pressureLowerBound, self.pressureUpperBound))
         self.pressureCommandBox.returnPressed.connect(self.pressureCommandBoxReturnPressed)
         bottomBarLayout.addWidget(self.pressureCommandBox)
@@ -1121,7 +1129,7 @@ class EPhysGraph(QWidget):
         self.pressureCommandSlider = QSlider(QtCore.Qt.Horizontal)
         self.pressureCommandSlider.setMinimum(self.pressureLowerBound)
         self.pressureCommandSlider.setMaximum(self.pressureUpperBound)
-        self.pressureCommandSlider.setValue(initial_pressure)
+        self.pressureCommandSlider.setValue(0 if initial_pressure is None else int(initial_pressure))
         self.pressureCommandSlider.setTickInterval(100)
         self.pressureCommandSlider.setTickPosition(QSlider.TicksBelow)
         self.pressureCommandSlider.sliderReleased.connect(self.pressureCommandSliderChanged)
@@ -1280,15 +1288,18 @@ class EPhysGraph(QWidget):
         """Show the controlled pipette's latest pressure and DAQ readouts in the bar."""
         panel = self.selected_panel
         pressure = panel.last_pressure
+        pressure_set = _finite_pressure(self.graph_interface.get_pressure())
+        setpoint_text = "Set to: N/A" if pressure_set is None else f"Set to: {int(pressure_set)} mbar"
+        self.pressureCommandBox.setPlaceholderText(setpoint_text)
+        simulated = " (simulated)" if self.graph_interface.pressure_is_simulated() else ""
         if pressure is not None:
-            pressure_set = int(self.graph_interface.get_pressure())
             # Update the slider only if the user is not interacting with it.
             if not self.pressureCommandSlider.isSliderDown():
-                self.pressureCommandSlider.setValue(pressure)
-            self.pressureCommandBox.setPlaceholderText(f"Set to: {pressure_set} mbar")
-            simulated = " (simulated)" if self.graph_interface.pressure_is_simulated() else ""
+                self.pressureCommandSlider.setValue(int(pressure))
             self.pressureLabel.setText(f"Pressure{simulated}: {pressure:.2f} mbar")
-            self.updatePressureATM()
+        else:
+            self.pressureLabel.setText(f"Pressure{simulated}: N/A")
+        self.updatePressureATM()
 
         daq_data = panel.last_packet
         if daq_data is None:
