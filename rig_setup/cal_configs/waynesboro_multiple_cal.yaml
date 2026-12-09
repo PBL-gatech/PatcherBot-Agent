@@ -3,7 +3,7 @@ autofocus_dist: 15
 stage_diag_move: 500
 frame_lag: 4
 pipette_diag_move: 200
-microscope_units_per_um: 5.0
+microscope_units_per_um: 4.0
 home_position_delta_um: -250
 native_zero: 1997.0
 native_per_mbar: 4.9208
