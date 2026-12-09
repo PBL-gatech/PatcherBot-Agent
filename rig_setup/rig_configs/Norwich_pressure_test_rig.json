@@ -119,7 +119,7 @@
             "boot_delay": 2.0
           },
           "readerSerial": {
-            "port": "COM13",
+            "port": "COM14",
             "baudrate": 9600,
             "timeout": 0.0,
             "boot_delay": 2.0
@@ -137,7 +137,7 @@
             1027
           ],
           "serialCmdTimeout": 1.0,
-          "sensor_pin": "A0"
+          "sensor_pin": "A10"
         }
       },
       {
@@ -151,7 +151,7 @@
             "boot_delay": 2.0
           },
           "readerSerial": {
-            "port": "COM13",
+            "port": "COM14",
             "baudrate": 9600,
             "timeout": 0.0,
             "boot_delay": 2.0
@@ -169,7 +169,7 @@
             1027
           ],
           "serialCmdTimeout": 1.0,
-          "sensor_pin": "A1"
+          "sensor_pin": "A9"
         }
       }
     ],
