@@ -1,5 +1,5 @@
-"""Viewer for the Z drift tests: Test Z-Stage Movement, Test Pipette Z Drift and
-Follow Stage Z.
+"""Viewer for the Z drift tests: Test Z-Stage Movement, Test Pipette Z Drift,
+Follow Stage Z and Test Z-Backlash.
 
 Test Z-Stage Movement (z_stage_test_* folders) and Test Pipette Z Drift
 (pipette_z_drift_* folders) cycle one device between two positions by encoder:
@@ -20,6 +20,14 @@ start with the pipette following by the same distance. Shows the image at each
 stop, sharpness per step (the tip should stay in focus), and the microscope and
 pipette positions over time in true um, up positive: if the pipette follows,
 the two traces lie on top of each other.
+
+Test Z-Backlash (z_backlash_* folders): the microscope steps up from the cell
+plane to -range um (negative = up), then down to +range um, imaging each stop.
+The "Up-scan stop" slider picks an up-scan image; the "Offset (um)" slider (or
+the up/down arrow keys) picks the down-scan image at that position + offset,
+with the down/up relative sharpness. The sharpness plot shows the down scan
+shifted by -offset, and the bottom plot the mismatch per offset: the offset
+with the lowest mismatch is the backlash estimate.
 
 Usage:
     python experiments/Analysis/ZDrift/ZStageDriftViewer.py [run_folder] [--save]
@@ -48,7 +56,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SEARCH = REPO_ROOT / "experiments" / "Data" / "calibration_data"
 # Run folder prefix -> CSV it contains.
 RUN_TYPES = {"z_stage_test_": "z_stage_test.csv", "pipette_z_drift_": "pipette_z_drift.csv",
-             "follow_stage_z_": "follow_stage_z.csv"}
+             "follow_stage_z_": "follow_stage_z.csv", "z_backlash_": "z_backlash.csv"}
 PLANE_COLORS = ["tab:blue", "tab:orange", "tab:green", "tab:purple"]
 
 
@@ -294,6 +302,126 @@ def build_follow_figure(run_dir, data, heading="Follow Stage Z"):
     return fig, show, len(steps), ax_s, steps, "Step"
 
 
+# ---- Test Z-Backlash runs ---------------------------------------------------------
+
+def load_backlash_run(run_dir):
+    rows, info = read_rows(run_dir, "z_backlash.csv")
+    scans = {"up": [], "down": []}
+    for row in rows:
+        scans[row["scan"]].append((float(row["position_um"]), float(row["sharpness"]),
+                                   run_dir / row["image"]))
+    up, down = scans["up"], scans["down"]
+    if not up:
+        sys.exit(f"{run_dir} has no up-scan rows")
+    positions = sorted({p for p, _, _ in up + down})
+    step = float(info.get("step_um") or (np.min(np.diff(positions)) if len(positions) > 1 else 1.0))
+    # Normalize everything to the up scan's cell-plane (0 um) image, or its first image.
+    ref = next((s for p, s, _ in up if abs(p) < 1e-6), up[0][1]) or 1.0
+    pack = lambda scan: dict(pos=np.array([p for p, _, _ in scan]),
+                             norm=np.array([s / ref for _, s, _ in scan]),
+                             images=[img for _, _, img in scan])
+    return dict(up=pack(up), down=pack(down), step=step,
+                range=float(info.get("range_um") or max(abs(p) for p in positions)))
+
+
+def _lookup(scan, position, step):
+    """Index of the scan stop at position (within a quarter step), or None."""
+    if not len(scan["pos"]):
+        return None
+    i = int(np.argmin(np.abs(scan["pos"] - position)))
+    return i if abs(scan["pos"][i] - position) < step / 4 else None
+
+
+def build_backlash_figure(run_dir, run, heading="Z backlash"):
+    up, down, step = run["up"], run["down"], run["step"]
+    fig = plt.figure(figsize=(12, 11))
+    fig.suptitle(f"{heading}: {run_dir.name}")
+    grid = fig.add_gridspec(3, 2, height_ratios=(3, 1.6, 1.4), left=0.07, right=0.95, top=0.9,
+                            bottom=0.17, hspace=0.5, wspace=0.08)
+    blank = blank_for(up["images"] + down["images"])
+    ax_up, ax_down = fig.add_subplot(grid[0, 0]), fig.add_subplot(grid[0, 1])
+    for ax in (ax_up, ax_down):
+        ax.set_axis_off()
+    art_up = ax_up.imshow(blank, cmap="gray", vmin=0, vmax=1)
+    art_down = ax_down.imshow(blank, cmap="gray", vmin=0, vmax=1)
+
+    # Sharpness vs position: up scan, down scan as recorded, and down scan shifted by -offset.
+    ax_s = fig.add_subplot(grid[1, :])
+    ax_s.plot(up["pos"], up["norm"], "o-", ms=4, color="tab:blue", label="Up scan")
+    ax_s.plot(down["pos"], down["norm"], "o-", ms=3, color="tab:orange", alpha=0.3,
+              label="Down scan (as recorded)")
+    shifted, = ax_s.plot(down["pos"], down["norm"], "s--", ms=4, color="tab:orange",
+                         label="Down scan shifted by -offset")
+    ax_s.axhline(1.0, color="0.6", lw=0.8, ls=":")
+    ax_s.set_xlabel("Position from cell plane (um, negative = up)")
+    ax_s.set_ylabel("Sharpness / up scan at 0 um")
+    ax_s.legend(loc="best", fontsize=8)
+    marker_up = ax_s.axvline(up["pos"][0], color="tab:blue", lw=1)
+    marker_down = ax_s.axvline(up["pos"][0], color="tab:orange", lw=1, ls="--")
+
+    # Alignment score per offset: mean |log(down/up)| over positions both scans imaged.
+    n_off = int(round(run["range"] / step))
+    offsets = np.arange(-n_off, n_off + 1) * step
+    scores = []
+    for offset in offsets:
+        ratios = [down["norm"][j] / u for p, u in zip(up["pos"], up["norm"])
+                  if (j := _lookup(down, p + offset, step)) is not None and u > 0 and down["norm"][j] > 0]
+        scores.append(np.mean(np.abs(np.log(ratios))) if len(ratios) >= 3 else np.nan)
+    scores = np.array(scores)
+    ax_a = fig.add_subplot(grid[2, :])
+    ax_a.plot(offsets, scores, "o-", ms=3, color="tab:green")
+    ax_a.set_xlabel("Offset: down-scan position - up-scan position (um)")
+    ax_a.set_ylabel("Mismatch\nmean |log(down/up)|")
+    if np.isfinite(scores).any():
+        best = offsets[np.nanargmin(scores)]
+        ax_a.axvline(best, color="tab:green", lw=0.8, ls=":")
+        ax_a.set_title(f"best offset ~ {best:+g} um (lowest mismatch)", fontsize=9)
+    marker_off = ax_a.axvline(0, color="k", lw=1)
+
+    state = dict(index=0, offset=0.0)
+    offset_slider = Slider(fig.add_axes((0.15, 0.08, 0.6, 0.03)), "Offset (um)", offsets[0], offsets[-1],
+                           valinit=0.0, valstep=step)
+
+    def show(index):
+        state["index"] = index
+        offset = state["offset"]
+        p, u = up["pos"][index], up["norm"][index]
+        img = load_image(up["images"][index])
+        art_up.set_data(img if img is not None else blank)
+        ax_up.set_title(f"Up scan at {p:+g} um\nsharpness {u:.3f}x", fontsize=10)
+        q = p + offset
+        j = _lookup(down, q, step)
+        if j is None:
+            art_down.set_data(blank)
+            ax_down.set_title(f"Down scan at {q:+g} um\nno image", fontsize=10)
+        else:
+            img = load_image(down["images"][j])
+            art_down.set_data(img if img is not None else blank)
+            d = down["norm"][j]
+            ax_down.set_title(f"Down scan at {q:+g} um (offset {offset:+g})\n"
+                              f"sharpness {d:.3f}x, down/up {d / u if u else np.nan:.3f}", fontsize=10)
+        shifted.set_xdata(down["pos"] - offset)
+        marker_up.set_xdata([p, p])
+        marker_down.set_xdata([q, q])
+        marker_off.set_xdata([offset, offset])
+
+    def on_offset(value):
+        state["offset"] = float(value)
+        show(state["index"])
+        fig.canvas.draw_idle()
+
+    def on_key(event):
+        if event.key == "up":
+            offset_slider.set_val(min(offsets[-1], state["offset"] + step))
+        elif event.key == "down":
+            offset_slider.set_val(max(offsets[0], state["offset"] - step))
+
+    offset_slider.on_changed(on_offset)
+    fig.canvas.mpl_connect("key_press_event", on_key)
+    fig._offset_slider = offset_slider  # keep the widget alive
+    return fig, show, len(up["pos"]), ax_s, up["pos"], "Up-scan stop"
+
+
 # ---- shared display ---------------------------------------------------------------
 
 def interactive(fig, show, n, click_axis, xvalues, slider_label):
@@ -356,7 +484,7 @@ def run_kind(run_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run_folder", nargs="?",
-                        help="z_stage_test_*, pipette_z_drift_* or follow_stage_z_* folder (default: newest)")
+                        help="z_stage_test_*, pipette_z_drift_*, follow_stage_z_* or z_backlash_* folder (default: newest)")
     parser.add_argument("--save", action="store_true", help="write sharpness.png and timelapse.gif")
     args = parser.parse_args()
     run_dir = Path(args.run_folder) if args.run_folder else newest_run(DEFAULT_SEARCH)
@@ -365,6 +493,10 @@ def main():
         data = load_follow_run(run_dir)
         print(f"{run_dir}: Follow Stage Z, {len(data['step'])} stops")
         fig, show, n, click_axis, xvalues, label = build_follow_figure(run_dir, data)
+    elif kind == "z_backlash_":
+        run = load_backlash_run(run_dir)
+        print(f"{run_dir}: Z backlash, {len(run['up']['pos'])} up + {len(run['down']['pos'])} down stops")
+        fig, show, n, click_axis, xvalues, label = build_backlash_figure(run_dir, run)
     else:
         run = load_cycle_run(run_dir, kind)
         heading = "Z-stage drift" if kind == "z_stage_test_" else "Pipette Z drift"

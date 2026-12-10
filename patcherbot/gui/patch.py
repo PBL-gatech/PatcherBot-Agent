@@ -1113,7 +1113,7 @@ class ClassicPatchButtons(ButtonTabWidget):
                       ['Detect Pipette','Detect Cells'],
                       ['Test Pipette Planar Drift', 'Follow Stage'],
                       ['Test Z-Stage Movement', 'Follow Stage Z'],
-                      ['Test Pipette Z Drift']]
+                      ['Test Pipette Z Drift', 'Test Z-Backlash']]
         cmds = [[self.pipette_location,self.pipette_interface.move_pipette_random_velocity],
                 [self.pipette_interface.detect_pipette, self.patch_interface.detect_cells],
                 # Follow Stage: random stage step, then the active pipette moves by the
@@ -1124,12 +1124,13 @@ class ClassicPatchButtons(ButtonTabWidget):
                 # pipette following each by the same distance; one image per move.
                 [self.patch_interface.test_z_stage_movement, self.patch_interface.test_follow_stage_z],
                 # Pipette Z drift: microscope fixed, pipette cycles focus <-> 250 um up, then focus from both sides (100 um down).
-                [self.patch_interface.test_pipette_z_drift]]
+                # Z backlash: microscope 0 -> -100 um (up) -> +100 um in 10 um steps, imaging each.
+                [self.patch_interface.test_pipette_z_drift, self.patch_interface.test_z_backlash]]
         freq = [[1, 3],
                 [1, 1],
                 [1, 1],
                 [1, 1],
-                [1]]
+                [1, 1]]
         self.addButtonList('testing', layout, buttonList, cmds, freq=freq, sequential=True)
 
         # # Add a box for lamp commands

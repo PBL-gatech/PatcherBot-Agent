@@ -732,6 +732,109 @@ class AutoPatcher(TaskController):
             return "from_below"
         return "none"
 
+    def test_z_backlash(self, options=None):
+        """Sweep the microscope Z up from the cell plane, then down through it, imaging
+        every step, to measure backlash as the shift between the two scans.
+
+        Positions are TRUE um from the cell plane, negative = up (same sign as Move
+        microscope). Pre-approach (not imaged): +step_um, then 0, so the first image
+        is reached moving up. Up scan: 0, -step, ..., -range. Down scan: -range+step,
+        ..., 0, ..., +range. If the stage has backlash, the down scan's sharpness
+        curve is shifted from the up scan's; ZStageDriftViewer lets you align them.
+
+        options: dict with output_dir, step_um (10), range_um (100), settle_s (1.0).
+        Only the microscope moves; it returns to the cell plane at the end.
+        """
+        import cv2
+
+        options = dict(options or {})
+        output_dir = options.get("output_dir") or "experiments/Data/calibration_data"
+        step_um = float(options.get("step_um", 10.0))
+        range_um = float(options.get("range_um", 100.0))
+        settle_s = float(options.get("settle_s", 1.0))
+        if not (np.isfinite([step_um, range_um]).all() and 0 < step_um <= range_um <= 400):
+            raise ValueError(f"Invalid Z backlash options: step_um={step_um}, range_um={range_um} "
+                             f"(need 0 < step <= range <= 400 um)")
+
+        microscope = self.microscope
+        dev, axis = microscope.dev, microscope.axis
+        floor_z = microscope.floor_Z
+        if floor_z is None or not np.isfinite(float(floor_z)):
+            raise RuntimeError("Set the cell plane first (Calibrate Stage or Set floor)")
+        floor_z = float(floor_z)
+        scale = float(self.calibrated_unit.config.microscope_units_per_um)
+        if not np.isfinite(scale) or scale <= 0:
+            raise RuntimeError(f"Invalid microscope_units_per_um: {scale}")
+        scope_up = self.SCOPE_UP_DIRECTION
+        camera = self.calibrated_unit.camera
+
+        def target_for(position_um):
+            # position_um is negative = up; scope_up converts "up" to controller units.
+            return floor_z + (-position_um) * scale * scope_up
+
+        n = int(round(range_um / step_um))
+        up_positions = [-i * step_um for i in range(n + 1)]
+        down_positions = [-range_um + i * step_um for i in range(1, 2 * n + 1)]
+        schedule = [("up", p) for p in up_positions] + [("down", p) for p in down_positions]
+        scope_tol = 5.0 * scale  # 5 um, in microscope units
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = Path(output_dir) / f"z_backlash_{stamp}"
+        image_dir = run_dir / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "run_info.json").write_text(json.dumps(dict(
+            test="z_backlash", version=1, started=datetime.now().astimezone().isoformat(),
+            floor_z=floor_z, scope_units_per_um=scale, scope_up_direction=scope_up,
+            step_um=step_um, range_um=range_um, settle_s=settle_s,
+            schedule=[dict(scan=s, position_um=p, target=target_for(p)) for s, p in schedule]),
+            indent=2), encoding="utf-8")
+
+        self.info(f"Test Z-Backlash: cell plane up to {-range_um:g} um, then down to {range_um:+g} um in "
+                  f"{step_um:g} um steps ({len(schedule)} images, {scale:g} units/um); saving to {run_dir}")
+        fields = ["index", "scan", "position_um", "target", "encoder_before", "encoder_after",
+                  "encoder_error_um", "sharpness", "frame_no", "elapsed_s", "time", "image"]
+        start = time.monotonic()
+        try:
+            # Pre-approach so the 0 um image is also reached moving up.
+            for position in (step_um, 0.0):
+                self.abort_if_requested()
+                dev.absolute_move(target_for(position), axis)
+                microscope.wait_until_still()
+            with open(run_dir / "z_backlash.csv", "w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fields)
+                writer.writeheader()
+                for index, (scan, position) in enumerate(schedule):
+                    self.abort_if_requested()
+                    target = target_for(position)
+                    dev.absolute_move(target, axis)
+                    microscope.wait_until_still()
+                    self.sleep(settle_s)
+                    encoder_before = float(dev.position(axis))
+                    self._z_test_check("Microscope", encoder_before, target, scope_tol)
+                    frame_no, image = self._z_test_frame(camera, time.monotonic())
+                    encoder_after = float(dev.position(axis))
+                    name = f"{index:03d}_{scan}_{position:+.0f}um.png"
+                    if not cv2.imwrite(str(image_dir / name), image):
+                        raise RuntimeError(f"Could not save {name}")
+                    score = self._z_test_sharpness(image)
+                    error_um = (encoder_after - target) / scale
+                    writer.writerow(dict(index=index, scan=scan, position_um=position, target=target,
+                        encoder_before=encoder_before, encoder_after=encoder_after,
+                        encoder_error_um=error_um, sharpness=score, frame_no=frame_no,
+                        elapsed_s=round(time.monotonic() - start, 3),
+                        time=datetime.now().isoformat(timespec="milliseconds"), image=f"images/{name}"))
+                    handle.flush()
+                    self.info(f"Z backlash {index + 1}/{len(schedule)} ({scan}) {position:+.0f} um: "
+                              f"target={target:.2f}, encoder={encoder_after:.2f} (err {error_um:+.2f} um), "
+                              f"sharpness={score:.1f}")
+            self.info(f"Test Z-Backlash finished: {run_dir}")
+        finally:
+            try:
+                dev.absolute_move(floor_z, axis)
+                dev.wait_until_still([axis])
+            except Exception:
+                logging.exception("Could not return microscope to the cell plane after Z backlash test")
+
     # ---- Z follow / drift tests -------------------------------------------------
     # Units: the microscope moves in controller units (microscope_units_per_um per
     # um), NEGATIVE = up (focal plane rising above the cell plane), the same

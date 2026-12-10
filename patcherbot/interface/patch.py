@@ -903,6 +903,14 @@ class AutoPatchInterface(TaskInterface):
         self.execute(self.current_autopatcher.test_pipette_z_drift,
                      argument=dict(output_dir=self.pipette_controller.folder_path))
 
+    @blocking_command(category='Testing',
+                      description='Test Z-Backlash',
+                      task_description='Microscope Z: cell plane up to -100 um then down to +100 um in 10 um steps')
+    def test_z_backlash(self):
+        # True um, negative = up; only the microscope moves.
+        self.execute(self.current_autopatcher.test_z_backlash,
+                     argument=dict(output_dir=self.pipette_controller.folder_path))
+
     @blocking_command(category='Patch',
                         description='Move the group down',
                         task_description='Moving the group down')
