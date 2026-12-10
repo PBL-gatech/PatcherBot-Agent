@@ -62,6 +62,11 @@ class CalibrationConfig(Config):
     microscope_units_per_um = Number(5.0,
                                      doc="Microscope controller units per micron",
                                      bounds=(0.001, 1000))
+    # How far Calibrate Stage lifts the microscope above the cell plane before
+    # pipette calibration, in TRUE um (positive = up). None (unset) keeps the
+    # original lift of 1000 microscope controller units. YAML only.
+    calibration_lift_um = Number(None, allow_None=True, bounds=(0, 5000),
+                                 doc="Microscope lift above the cell plane for pipette calibration (true um)")
     objective_lift_um = NumberWithUnit(10000, unit="um",
                                      doc="Distance to lift the microscope objective during objective switches",
                                         bounds=(0, 20000))

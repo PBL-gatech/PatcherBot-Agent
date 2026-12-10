@@ -2106,7 +2106,8 @@ class AutoPatcher(TaskController):
         self.info('MOVING GROUP DOWN')
 
         try:
-            self.microscope.relative_move(dist)
+            # dist is TRUE um for both: the microscope converts to controller units.
+            self.microscope.relative_move_um(dist)
             self.microscope.wait_until_still()
             self.calibrated_unit.relative_move(dist, axis=2)
             self.calibrated_unit.wait_until_still(2)
@@ -2120,7 +2121,8 @@ class AutoPatcher(TaskController):
         self.info('MOVING GROUP UP')
     
         try:
-            self.microscope.relative_move(-dist)
+            # dist is TRUE um for both: the microscope converts to controller units.
+            self.microscope.relative_move_um(-dist)
             self.microscope.wait_until_still()
             self.calibrated_unit.relative_move(-dist, axis=2)
             self.calibrated_unit.wait_until_still(2)

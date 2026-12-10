@@ -4,6 +4,9 @@ stage_diag_move: 500
 frame_lag: 4
 pipette_diag_move: 200
 microscope_units_per_um: 4.0
+# Calibrate Stage lifts the microscope this far (true um) above the cell plane
+# for pipette calibration (unset = 1000 controller units, the old default).
+calibration_lift_um: 300
 home_position_delta_um: -250
 native_zero: 1997.0
 native_per_mbar: 4.9208

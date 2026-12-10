@@ -1043,7 +1043,7 @@ class ClassicPatchButtons(ButtonTabWidget):
             tare_func=self.tare_pipette
         )
 
-        self.stage_calibration = [self.pipette_interface.set_floor, self.pipette_interface.calibrate_stage, self.pipette_interface.move_microscope]
+        self.stage_calibration = [self.pipette_interface.set_floor, self.pipette_interface.calibrate_stage, self.pipette_interface.move_to_calibration_height]
         self.pipette_calibration = [
             self.pipette_interface.calibrate_manipulator,
             self.patch_interface.store_calibration_positions,
@@ -1458,7 +1458,9 @@ class ClassicPatchButtons(ButtonTabWidget):
             if i < 2:
                 label.setText(f'{label.text().split(":")[0]}: {xyPos[i]:.2f}')
             else:
+                # microscope.position() is controller units * scale, so one division
+                # gives controller units and a second gives TRUE um.
                 z_scale = self.pipette_interface.calibrated_unit.config.microscope_units_per_um
-                label.setText(f'{label.text().split(":")[0]}: {zPos / z_scale:.2f}')
+                label.setText(f'{label.text().split(":")[0]}: {zPos / z_scale / z_scale:.2f}')
 
 

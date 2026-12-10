@@ -119,6 +119,20 @@ class Microscope(Manipulator):
         self.dev.relative_move(x, self.axis)
         self.sleep(.05)
 
+    def units_per_um_scale(self):
+        '''Microscope controller units per true micron (config microscope_units_per_um).'''
+        if self.config is not None:
+            return float(self.config.microscope_units_per_um)
+        return float(self.units_per_um)
+
+    def relative_move_um(self, distance_um):
+        '''
+        Moves the device axis by distance_um TRUE microns (negative = up), converted
+        to controller units with microscope_units_per_um. relative_move moves raw
+        controller units.
+        '''
+        self.relative_move(float(distance_um) * self.units_per_um_scale())
+
     def step_move(self, distance):
         '''
         Moves the device axis by a fixed step distance in um.

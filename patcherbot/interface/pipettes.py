@@ -537,10 +537,31 @@ class PipetteInterface(TaskInterface):
         
     @command(category='Microscope',
              description='Move microscope by {:.0f}μm',
-             default_arg=-1000)
+             default_arg=-100)
     def move_microscope(self, distance):
-        # self.info(f'Moving microscope by {distance}μm')
-        self.microscope.relative_move(distance)
+        # TRUE microns (negative = up), converted with microscope_units_per_um.
+        self.microscope.relative_move_um(distance)
+
+    def calibration_lift_units(self):
+        """How far Calibrate Stage lifts the microscope above the cell plane for
+        pipette calibration, in microscope controller units (always positive).
+
+        calibration_lift_um in the calibration YAML gives it in true um; unset keeps
+        the original 1000 controller units (1000 / microscope_units_per_um true um).
+        """
+        lift_um = self.calibration_config.calibration_lift_um
+        if lift_um is None:
+            return 1000.0
+        return float(lift_um) * float(self.calibration_config.microscope_units_per_um)
+
+    @command(category='Microscope',
+             description='Lift the microscope to the pipette calibration height')
+    def move_to_calibration_height(self):
+        units = self.calibration_lift_units()
+        scale = float(self.calibration_config.microscope_units_per_um)
+        self.info(f'Lifting the microscope {units / scale:.0f} um ({units:.0f} controller units) '
+                  f'for pipette calibration')
+        self.microscope.relative_move(-units)  # negative = up
 
     @command(category='Microscope',
              description='Set the position of the floor (cover slip)',
