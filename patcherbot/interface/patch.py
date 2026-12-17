@@ -96,8 +96,11 @@ class AutoPatchInterface(TaskInterface):
 
         self.is_selecting_cells = False
         self.is_selecting_corners = False
-        # One queue of cells per pipette; ``cells_to_patch`` is the active one.
-        self.cell_queues = {pipette_key: [] for pipette_key in self.autopatchers}
+        # One cell list shared by every pipette. A pipette claims the cell it
+        # starts on (locate/approach/hunt/patch/whole-cell); its later phases
+        # keep that cell and other pipettes take the first unclaimed one.
+        self.cell_queue = []
+        self.cell_claims = {pipette_key: None for pipette_key in self.autopatchers}
         self.origins = {"x": None, "y": None}
         self.movement_file_path = ''
 
@@ -119,12 +122,86 @@ class AutoPatchInterface(TaskInterface):
 
     @property
     def cells_to_patch(self):
-        """The active pipette's cell queue."""
-        return self.cell_queues[self.active_pipette]
+        """The cell list shared by every pipette."""
+        return self.cell_queue
 
     @cells_to_patch.setter
     def cells_to_patch(self, cells):
-        self.cell_queues[self.active_pipette] = list(cells)
+        self.cell_queue = list(cells)
+        for key in self.cell_claims:
+            self._claim_of(key)
+
+    def _in_queue(self, entry):
+        return any(cell is entry for cell in self.cell_queue)
+
+    def _claim_of(self, key):
+        """The cell ``key`` claims, or None (a claim on a removed cell is dropped)."""
+        entry = self.cell_claims.get(key)
+        if entry is not None and not self._in_queue(entry):
+            self.cell_claims[key] = entry = None
+        return entry
+
+    def _claimed_by_other(self, entry, key):
+        return any(other is not None and other is entry
+                   for other_key, other in self.cell_claims.items() if other_key != key)
+
+    def cell_owner(self, entry):
+        """The pipette key that claims ``entry``, or None."""
+        for key in self.cell_claims:
+            if self._claim_of(key) is entry:
+                return key
+        return None
+
+    def next_cell(self, key=None):
+        """The cell pipette ``key`` (default: active) works on: its claim,
+        else the first cell no other pipette claims. None if there is none."""
+        key = self.active_pipette if key is None else key
+        claimed = self._claim_of(key)
+        if claimed is not None:
+            return claimed
+        for entry in self.cell_queue:
+            if not self._claimed_by_other(entry, key):
+                return entry
+        return None
+
+    def _current_cell(self, claim=False):
+        """The active pipette's cell; with ``claim``, record it as the active
+        pipette's. Warns and returns None if no cell is available."""
+        entry = self.next_cell()
+        if entry is None:
+            if self.cell_queue:
+                self.warning(f"Every queued cell is claimed by another pipette; "
+                             f"select a new cell for {self.active_pipette}")
+            else:
+                self.warning("No cells queued; select a cell first")
+            return None
+        if claim:
+            self.cell_claims[self.active_pipette] = entry
+        return entry
+
+    def _require_cell(self, claim=False):
+        """`_current_cell` for a blocking command: with no cell, end the task
+        (so the GUI stops showing it as running) and return None."""
+        entry = self._current_cell(claim=claim)
+        if entry is None:
+            self.task_finished.emit(1, None)
+        return entry
+
+    def _find_cell(self, cell_id):
+        for entry in self.cell_queue:
+            if id(entry) == cell_id:
+                return entry
+        return None
+
+    def _remove_entry(self, entry):
+        """Remove ``entry`` from the list, drop any claim on it and invalidate
+        it in every pipette's phases."""
+        self._invalidate_cell_reference(entry[0])
+        self.cell_queue = [cell for cell in self.cell_queue if cell is not entry]
+        for key, claimed in self.cell_claims.items():
+            if claimed is entry:
+                self.cell_claims[key] = None
+        self.update_camera_cell_list()
 
     def set_protocol_selection(self, pipette_key, protocol_name, selected):
         self.protocol_selections[pipette_key][protocol_name] = bool(selected)
@@ -274,41 +351,63 @@ class AutoPatchInterface(TaskInterface):
         self.execute(self.pipette_controller.move_stage, argument=position)
 
     def _invalidate_cell_reference(self, cell):
-        for phase in (self.current_autopatcher.approach_cell_phase,
-                      self.current_autopatcher.hunt_cell_phase):
-            phase.invalidate_cell_reference(cell)
+        # The list is shared, so any pipette's phases may hold this cell.
+        for autopatcher in self.autopatchers.values():
+            for phase in (autopatcher.approach_cell_phase, autopatcher.hunt_cell_phase):
+                phase.invalidate_cell_reference(cell)
 
     def remove_last_cell(self):
         if self.cells_to_patch:
             last_cell = self.cells_to_patch[-1]
-            self._invalidate_cell_reference(last_cell[0])
-            self.info(
-                f"removing last cell {last_cell}... {self.is_selecting_cells}, at {self.cells_to_patch}"
-            )
-            self.cells_to_patch = self.cells_to_patch[:-1]
-            self.update_camera_cell_list()
+            self.info(f"Removing last cell (stage px {last_cell[0]})")
+            self._remove_entry(last_cell)
         else:
             self.info("remove_last_cell called but there are no cells to remove")
 
-
-    def _remove_first_cell(self) -> None:
-        """Remove the first queued cell after escape or automatic cleanup."""
-        if self.cells_to_patch:
-            first_cell = self.cells_to_patch[0]
-            self._invalidate_cell_reference(first_cell[0])
-            self.info(f"Removing first queued cell {first_cell}")
-            self.cells_to_patch = self.cells_to_patch[1:]
-            self.update_camera_cell_list()
+    def _remove_current_cell(self) -> None:
+        """Remove the active pipette's cell after escape or automatic cleanup."""
+        entry = self.next_cell()
+        if entry is not None:
+            self.info(f"Removing {self.active_pipette}'s cell (stage px {entry[0]})")
+            self._remove_entry(entry)
         else:
-            self.info("_remove_first_cell called but there are no cells to remove")
+            self.info("No cell to remove for the active pipette")
+
+    @command(category='Patch', description='Remove a cell from the selected-cell list')
+    def remove_cell(self, cell_id):
+        entry = self._find_cell(cell_id)
+        if entry is None:
+            self.warning("That cell is no longer in the list")
+            return
+        owner = self.cell_owner(entry)
+        self.info(f"Removing cell (stage px {entry[0]})"
+                  + (f", claimed by {owner}" if owner else ""))
+        self._remove_entry(entry)
+
+    @command(category='Patch', description='Move a cell up or down in the selected-cell list')
+    def move_cell(self, request):
+        cell_id, delta = request
+        entry = self._find_cell(cell_id)
+        if entry is None:
+            self.warning("That cell is no longer in the list")
+            return
+        queue = list(self.cell_queue)
+        index = next(i for i, cell in enumerate(queue) if cell is entry)
+        target = index + int(delta)
+        if not 0 <= target < len(queue):
+            return
+        queue[index], queue[target] = queue[target], queue[index]
+        self.cell_queue = queue
 
     @blocking_command(category='Cell Sorter',
             description='Move the cell sorter to a cell',
             task_description='Move the cell sorter to a cell')
     def move_cellsorter_to_cell(self):
-        #grab cell from list
-        cellx = self.cells_to_patch[0][0][0]
-        celly = self.cells_to_patch[0][0][1]
+        entry = self._require_cell()
+        if entry is None:
+            return
+        cellx = entry[0][0]
+        celly = entry[0][1]
         cellz = self.pipette_controller.calibrated_unit.microscope.floor_Z
 
         #move cell sorter to cell
@@ -330,8 +429,9 @@ class AutoPatchInterface(TaskInterface):
     def run_protocols(self):
         self.recording_state_manager.increment_sample_number()
         index = self.recording_state_manager.sample_number
-        if self.cells_to_patch:
-            stage_coords, img, stage_coords_um, img_fluo = self.cells_to_patch[0]
+        entry = self.next_cell()
+        if entry is not None:
+            stage_coords, img, stage_coords_um, img_fluo = entry
             voltage_hold, current_hold = self._protocol_holding_parameters()
             self.ephys_logger.save_cell_metadata(
                 index,
@@ -372,13 +472,22 @@ class AutoPatchInterface(TaskInterface):
             # add the z_pos to the stage position as a third dimension in the np array
 
             stage_pos_pixels = np.array([stage_pos_pixels[0], stage_pos_pixels[1], z_pos])
-            # A pipette may not take a cell inside another pipette's workspace.
-            try:
-                self.current_autopatcher.check_cell_allowed(stage_pos_pixels)
-            except CollisionError as error:
+            # The list is shared: queue the cell if any pipette may take it
+            # (each phase checks again when it starts).
+            blocked = {}
+            for key, autopatcher in self.autopatchers.items():
+                try:
+                    autopatcher.check_cell_allowed(stage_pos_pixels)
+                except CollisionError as error:
+                    blocked[key] = error
+            if len(blocked) == len(self.autopatchers):
                 self.is_selecting_cells = False
-                self.error(f'Cell not queued for {self.active_pipette}: {error}')
+                self.error(f'Cell not queued, no pipette may take it: '
+                           f'{blocked.get(self.active_pipette, next(iter(blocked.values())))}')
                 return
+            if self.active_pipette in blocked:
+                self.warning(f'Cell queued, but {self.active_pipette} may not take it right now: '
+                             f'{blocked[self.active_pipette]}')
             # get raw currnent stage position in pixels
             stage_pos_plane = self.current_autopatcher.calibrated_stage.position()
             stage_pos_um = np.array([stage_pos_plane[0], stage_pos_plane[1], z_pos])
@@ -567,11 +676,11 @@ class AutoPatchInterface(TaskInterface):
                       task_description='Moving to cell and patching it')
     def patch(self) -> None:
         self._record_state_press("patch")
-        if not self.cells_to_patch:
-            self.warning("No cells queued for patching; skipping patch command")
+        entry = self._require_cell(claim=True)
+        if entry is None:
             return
 
-        stage_coords, img, stage_coords_um, img_fluo = self.cells_to_patch[0]
+        stage_coords, img, stage_coords_um, img_fluo = entry
 
         # Allocate a fresh sample index and persist metadata before protocols run
         self.recording_state_manager.increment_sample_number()
@@ -596,12 +705,12 @@ class AutoPatchInterface(TaskInterface):
             self.info("Patch command completed successfully, but auto escape not enabled; leaving cell in of queue for manual follow-up.")
         elif not success and self.current_autopatcher.config.auto_clean_pipette:
             self.error("Patch command did not complete successfully; cleaning pipette and escaping cell")
-            self._remove_first_cell()
+            self._remove_current_cell()
         elif not success and not self.current_autopatcher.config.auto_clean_pipette:
              self.error("Patch command did not complete and auto escape not enabled; leaving cell in queue for manual follow-up.")
         else:
             self.info("Patch command completed successfully; escaping cell and cleaning pipette")
-            self._remove_first_cell()
+            self._remove_current_cell()
 
     @blocking_command(
         category='Patch',
@@ -609,11 +718,11 @@ class AutoPatchInterface(TaskInterface):
         task_description='Attempting gigaseal, breaking in, running protocols, and optional escape'
     )
     def whole_cell(self) -> None:
-        if not self.cells_to_patch:
-            self.warning("No cells queued for patching; skipping whole-cell command")
+        entry = self._require_cell(claim=True)
+        if entry is None:
             return
 
-        stage_coords, img, stage_coords_um, img_fluo = self.cells_to_patch[0]
+        stage_coords, img, stage_coords_um, img_fluo = entry
 
         # Allocate a fresh sample index and persist metadata before protocols run
         self.recording_state_manager.increment_sample_number()
@@ -637,19 +746,34 @@ class AutoPatchInterface(TaskInterface):
             self.info("Whole-cell command completed successfully, but auto escape not enabled; leaving cell in queue for manual follow-up.")
         elif not success and self.current_autopatcher.config.auto_clean_pipette:
             self.error("Whole-cell command did not complete successfully; cleaning pipette and escaping cell")
-            self._remove_first_cell()
+            self._remove_current_cell()
         elif not success and not self.current_autopatcher.config.auto_clean_pipette:
             self.error("Whole-cell command did not complete and auto escape not enabled; leaving cell in queue for manual follow-up.")
         else:
             self.info("Whole-cell command completed successfully; escaping cell and cleaning pipette")
-            self._remove_first_cell()
+            self._remove_current_cell()
 
     @blocking_command(category='Patch',
                         description='Locate the cell',
                         task_description='Moving to the cell')
-    def locate_cell(self):
+    def locate_cell(self, cell_id=None):
+        """Locate the active pipette's cell, or with ``cell_id`` (from the
+        Selected Cells window) that cell, which the active pipette then claims."""
         self._record_state_press("locate_cell")
-        cell, img, pos, img_fluo = self.cells_to_patch[0]
+        if cell_id is None:
+            entry = self._require_cell(claim=True)
+            if entry is None:
+                return
+        else:
+            entry = self._find_cell(cell_id)
+            owner = None if entry is None else self.cell_owner(entry)
+            if entry is None or owner not in (None, self.active_pipette):
+                self.warning("That cell is no longer in the list" if entry is None
+                             else f"That cell is claimed by {owner}; remove it or use {owner}")
+                self.task_finished.emit(1, None)
+                return
+            self.cell_claims[self.active_pipette] = entry
+        cell, img, pos, img_fluo = entry
         self.recording_state_manager.increment_sample_number()
         self.execute(self.current_autopatcher.locate_cell,
                       argument = (cell, img,pos))
@@ -660,7 +784,10 @@ class AutoPatchInterface(TaskInterface):
                       task_description='Approaching the cell')
     def approach_cell(self):
         self._record_state_press("approach_cell")
-        cell, img, pos, img_fluo = self.cells_to_patch[0]
+        entry = self._require_cell(claim=True)
+        if entry is None:
+            return
+        cell, img, pos, img_fluo = entry
         self.recording_state_manager.increment_sample_number()
         self.execute(self.current_autopatcher.approach_cell,
                      argument=(cell, img, pos))
@@ -670,7 +797,10 @@ class AutoPatchInterface(TaskInterface):
                      description = 'Center the stage on cell',
                       task_description='Centering the stage on cell')
     def center_on_cell(self):
-        cell, img, pos, img_fluo = self.cells_to_patch[0]
+        entry = self._require_cell()
+        if entry is None:
+            return
+        cell, img, pos, img_fluo = entry
         # print( f"patch.py: centering on cell {cell} with image {img.shape}")
         self.execute(self.current_autopatcher.calibrated_stage.center_on_cell,
                       argument = (cell, img,pos))
@@ -679,10 +809,10 @@ class AutoPatchInterface(TaskInterface):
                      description='Move stage to cell',
                       task_description='Moving stage to cell')
     def move_stage_to_cell(self):
-        if not self.cells_to_patch:
-            self.warning("No cells queued for stage move; skipping command")
+        entry = self._require_cell()
+        if entry is None:
             return
-        cell, img, pos, img_fluo = self.cells_to_patch[0]
+        cell, img, pos, img_fluo = entry
         self.execute(self.current_autopatcher.move_stage_to_cell, argument=cell)
 
     @blocking_command(category='Patch',
@@ -690,12 +820,14 @@ class AutoPatchInterface(TaskInterface):
                         task_description='Moving to the cell and detecting it ')
     def hunt_cell(self):
         self._record_state_press("hunt_cell")
-        cell, img, pos, img_fluo = self.cells_to_patch[0]
+        entry = self._require_cell(claim=True)
+        if entry is None:
+            return
+        cell, img, pos, img_fluo = entry
         self.recording_state_manager.increment_sample_number()
         self.execute(self.current_autopatcher.hunt_cell,
                       argument = (cell, img,pos))
         time.sleep(2)
-        # self.cells_to_patch = self.cells_to_patch[1:]
 
     @blocking_command(category='Patch',
                         description='escape the cell',
@@ -704,7 +836,7 @@ class AutoPatchInterface(TaskInterface):
         self._record_state_press("escape")
         self.execute(self.current_autopatcher.escape)
         time.sleep(2)
-        self._remove_first_cell()
+        self._remove_current_cell()
 
     @blocking_command(category='Patch',
                         description='find the pipette',

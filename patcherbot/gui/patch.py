@@ -46,6 +46,14 @@ class PatchGui(ManipulatorGui):
         self._cell_list_signature = None
         self.cell_list_window = CellListWindow(self)
         self.cell_list_window.closed.connect(self._cells_window_closed)
+        self.cell_list_window.locate_requested.connect(self._locate_selected_cell)
+        self.cell_list_window.remove_requested.connect(
+            lambda cell_id: self._send_cell_command(self.patch_interface.remove_cell, cell_id))
+        self.cell_list_window.move_requested.connect(
+            lambda cell_id, delta: self._send_cell_command(
+                self.patch_interface.move_cell, (cell_id, delta)))
+        self.pipette_interface.active_pipette_changed.connect(
+            lambda _key: self._refresh_cell_list_window(force=True))
         self.show_cells_button = QtWidgets.QPushButton("Show Cells")
         self.show_cells_button.setCheckable(True)
         self.show_cells_button.clicked.connect(self.toggle_cell_list_window)
@@ -576,10 +584,32 @@ class PatchGui(ManipulatorGui):
             stage_reference = self.patch_interface.current_autopatcher.calibrated_stage.reference_position()
         except Exception:
             stage_reference = None
+        owners = {id(cell): self.patch_interface.cell_owner(cell) for cell in cells}
+        owners = {cell_id: key for cell_id, key in owners.items() if key is not None}
+        next_cell = self.patch_interface.next_cell()
+        next_id = None if next_cell is None else id(next_cell)
         signature = tuple(id(cell) for cell in cells)
         full_refresh = force or (signature != self._cell_list_signature)
-        self.cell_list_window.update_cells(cells, stage_reference, full_refresh=full_refresh)
+        self.cell_list_window.update_cells(cells, stage_reference, full_refresh=full_refresh,
+                                           owners=owners, next_id=next_id)
         self._cell_list_signature = signature
+
+    def _patch_task_running(self):
+        return (self.patch_interface._current_controller is not None
+                or self.pipette_interface._current_controller is not None)
+
+    def _locate_selected_cell(self, cell_id):
+        if self._patch_task_running():
+            self.status_bar.showMessage("Wait for the current task to finish.", 5000)
+            return
+        command = self.patch_interface.locate_cell
+        self.start_task(command.task_description, self.patch_interface)
+        self.patch_command_signal.emit(command, cell_id)
+
+    def _send_cell_command(self, command, argument):
+        # Plain (non-blocking) commands, run on the interface's thread.
+        self.patch_command_signal.emit(command, argument)
+        QtCore.QTimer.singleShot(100, lambda: self._refresh_cell_list_window(force=True))
 
 class CollapsibleGroupBox(QtWidgets.QGroupBox):
     def __init__(self, title="", parent=None):

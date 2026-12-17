@@ -765,7 +765,8 @@ Ordered roughly by when you will hit them.
   - `active_pipette_changed(str)` signal.
 - [`AutoPatchInterface`](../patcherbot/interface/patch.py):
   - `current_autopatcher` is the active pipette's AutoPatcher.
-  - `cells_to_patch` is the active pipette's queue (`cell_queues[key]`).
+  - `cells_to_patch` is one cell list shared by every pipette (`cell_queue`). A pipette claims the cell it starts on (Locate, Approach, Hunt, Patch, Whole-cell; `cell_claims[key]`). Its later phases use that cell. Another pipette's `next_cell()` is the first cell nobody claims. Escape and auto-cleanup remove the claimed cell. `add_cell` queues a cell if any pipette may take it.
+  - Selected Cells window: a Pipette column (the owner, or "next" for the active pipette), plus **Locate selected** (`locate_cell(cell_id)`), **Remove selected** (`remove_cell`) and **Move up/down** (`move_cell`). The window sends cells by id, not by row.
   - The store-position and clear commands write the active pipette's entries.
   - `read_calibration` fills every pipette found in the file.
 - GUI:

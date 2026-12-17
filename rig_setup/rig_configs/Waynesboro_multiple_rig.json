@@ -133,7 +133,7 @@
             1027
           ],
           "serialCmdTimeout": 1.0,
-          "sensor_pin": "A10"
+          "sensor_pin": "A9"
         }
       },
       {
@@ -165,7 +165,7 @@
             1027
           ],
           "serialCmdTimeout": 1.0,
-          "sensor_pin": "A9"
+          "sensor_pin": "A10"
         }
       }
     ],

@@ -723,12 +723,81 @@ class AutoPatchRoutingTests(unittest.TestCase):
         interface = AutoPatchInterface.__new__(AutoPatchInterface)
         interface.pipette_controller = pipettes
         interface.autopatchers = {"pipette_0": "ap0", "pipette_1": "ap1"}
-        interface.cell_queues = {"pipette_0": [], "pipette_1": []}
+        interface.cell_queue = []
+        interface.cell_claims = {"pipette_0": None, "pipette_1": None}
         interface.cells_to_patch.append("cell A")
         pipettes.active_pipette = "pipette_1"
         self.assertEqual(interface.current_autopatcher, "ap1")
         self.assertEqual(interface.rig_autopatcher, "ap0")
-        self.assertEqual(interface.cells_to_patch, [])
+        # The cell list is shared by every pipette.
+        self.assertEqual(interface.cells_to_patch, ["cell A"])
+
+
+class SharedCellListTests(unittest.TestCase):
+    """One cell list for all pipettes; a pipette claims the cell it starts on."""
+
+    def setUp(self):
+        self.pipettes = SimpleNamespace(active_pipette="pipette_0", primary_pipette="pipette_0")
+        interface = AutoPatchInterface.__new__(AutoPatchInterface)
+        interface.pipette_controller = self.pipettes
+        self.invalidated = []
+        phase = SimpleNamespace(invalidate_cell_reference=self.invalidated.append)
+        autopatcher = SimpleNamespace(approach_cell_phase=phase, hunt_cell_phase=phase)
+        interface.autopatchers = {"pipette_0": autopatcher, "pipette_1": autopatcher}
+        interface.cell_queue = []
+        interface.cell_claims = {"pipette_0": None, "pipette_1": None}
+        interface.update_camera_cell_list = lambda: None
+        interface.warning = interface.info = lambda *args, **kwargs: None
+        self.finished = []
+        interface.task_finished = SimpleNamespace(emit=lambda *args: self.finished.append(args))
+        self.cells = [(np.array([i, i, 0.0]), None, None, None) for i in range(3)]
+        interface.cell_queue = list(self.cells)
+        self.interface = interface
+
+    def use(self, key):
+        self.pipettes.active_pipette = key
+
+    def test_claims_keep_pipettes_on_separate_cells(self):
+        a, b, c = self.cells
+        self.assertIs(self.interface._current_cell(claim=True), a)
+        self.use("pipette_1")
+        self.assertIs(self.interface.next_cell(), b)
+        self.assertIs(self.interface._current_cell(claim=True), b)
+        self.use("pipette_0")
+        self.assertIs(self.interface.next_cell(), a)
+        self.assertEqual(self.interface.cell_owner(b), "pipette_1")
+
+    def test_remove_current_cell_removes_only_the_claim(self):
+        a, b, c = self.cells
+        self.interface._current_cell(claim=True)
+        self.use("pipette_1")
+        self.interface._current_cell(claim=True)
+        self.use("pipette_0")
+        self.interface._remove_current_cell()
+        self.assertEqual([id(x) for x in self.interface.cell_queue], [id(b), id(c)])
+        self.assertIsNone(self.interface.cell_claims["pipette_0"])
+        self.assertIs(self.interface.cell_claims["pipette_1"], b)
+        self.assertIs(self.invalidated[0], a[0])
+        # pipette_0 now takes the first unclaimed cell.
+        self.assertIs(self.interface.next_cell(), c)
+
+    def test_no_cell_ends_the_task(self):
+        self.interface._current_cell(claim=True)
+        self.use("pipette_1")
+        self.interface.cell_queue = self.interface.cell_queue[:1]
+        self.assertIsNone(self.interface._require_cell(claim=True))
+        self.assertEqual(self.finished, [(1, None)])
+
+    def test_remove_and_move_by_id(self):
+        a, b, c = self.cells
+        self.interface._current_cell(claim=True)
+        self.interface.move_cell((id(c), -1))
+        self.assertEqual([id(x) for x in self.interface.cell_queue], [id(a), id(c), id(b)])
+        self.interface.move_cell((id(a), -1))  # already first: no change
+        self.assertEqual([id(x) for x in self.interface.cell_queue], [id(a), id(c), id(b)])
+        self.interface.remove_cell(id(a))
+        self.assertEqual([id(x) for x in self.interface.cell_queue], [id(c), id(b)])
+        self.assertIsNone(self.interface.cell_claims["pipette_0"])
 
 
 # ------------------------------------------------------------------
