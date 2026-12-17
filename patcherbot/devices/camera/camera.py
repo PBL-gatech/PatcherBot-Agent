@@ -140,15 +140,8 @@ class Camera(object):
     def show_circle(self, point, color=(255, 255, 255), radius=10, duration=1.5, show_center=False):
         self.show_circles([point], color, radius, duration, show_center)
 
-    def show_circles(self, points, color=(255, 255, 255), radius=10, duration=1.5, show_center=False,
-                     thickness=-1):
-        """Points are (x, y) or (x, y, r); r overrides ``radius`` per circle.
-        ``thickness=-1`` draws filled circles, a positive value draws outlines."""
-        circles = tuple(
-            (tuple(map(int, (round(p[0]), round(p[1])))),
-             int(round(p[2])) if len(p) > 2 else int(radius),
-             color, bool(show_center), int(thickness))
-            for p in points)
+    def show_circles(self, points, color=(255, 255, 255), radius=10, duration=1.5, show_center=False):
+        circles = tuple((tuple(map(int, p)), int(radius), color, bool(show_center)) for p in points)
         stop_show_time = time.time() + duration if circles else 0.0
         self._transient_circles = (circles, stop_show_time)
         self.point_to_show = list(circles[0]) if len(circles) == 1 else None
@@ -214,8 +207,8 @@ class Camera(object):
 
         circles, stop_show_time = self._transient_circles
         if circles and time.time() < stop_show_time:
-            for point, radius, color, show_center, thickness in circles:
-                img = cv2.circle(img, point, radius, color, thickness)
+            for point, radius, color, show_center in circles:
+                img = cv2.circle(img, point, radius, color, -1)
                 if show_center:
                     img = cv2.circle(img, point, 2, color, 3)
         elif circles:

@@ -139,15 +139,6 @@ class CalibrationConfig(Config):
                                          doc="Whether to crop the image around the pipette tip for the focus model")
     use_ai_features = Boolean(False,
                               doc="Enable AI-based vision features (SAM/LightGlue/robomimic)")
-    cell_detector_type = param.Selector(default="pidnet", objects=["pidnet", "segformer", "yolo1", "fake"],
-                                        doc="Cell detector type; 'fake' returns synthetic cells for debugging (restart required)")
-    cell_roi_radius_px = Number(15, bounds=(1, 500),
-                                doc="Cell ROI disk radius in raw-frame pixels (fake cells, centroid-only detectors)")
-    # Number (not param.Integer): the settings editor uses a float spin box.
-    fake_cell_count = Number(12, bounds=(0, 1000),
-                             doc="Number of synthetic cells from the fake cell detector")
-    fake_cell_seed = Number(0, bounds=(0, 2 ** 31 - 1),
-                            doc="Random seed for the fake cell detector layout")
 
     home_position =  Tuple((0, 0, 0), doc="Home position of the pipette in um")
     home_position_stage =  Tuple((0, 0, 0), doc="Home position of the stage in um")
@@ -182,10 +173,6 @@ class CalibrationConfig(Config):
             "pipette_focuser_model",
             "pipette_focus_crop_feature",
             "use_ai_features",
-            "cell_detector_type",
-            "cell_roi_radius_px",
-            "fake_cell_count",
-            "fake_cell_seed",
         ]),
         ("Display", ["position_update", "record_overlays"]),
         ("Pressure", ["native_zero", "native_per_mbar", "reader_offset", "reader_scale"]),

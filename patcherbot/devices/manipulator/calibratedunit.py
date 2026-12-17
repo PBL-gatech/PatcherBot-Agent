@@ -944,7 +944,7 @@ class CalibratedStage(CalibratedUnit):
         self.focusHelper = FocusHelper(microscope, camera)
         self.stageCalHelper = StageCalHelper(unit, camera, self.config.frame_lag)
         self.stageScanHelper = StageScanHelper(camera, config=self.config)
-        self.cellDetectHelper = CellDetectHelper(camera, self.config)
+        self.cellDetectHelper = CellDetectHelper(camera)
         self.cellTrackHelper = None
         if self.config.use_ai_features:
             from .helpers.CellTrackHelper import CellTrackHelper
