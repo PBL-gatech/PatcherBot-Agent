@@ -22,10 +22,32 @@ class CellDetector(ABC):
     def __init__(self) -> None:
         super().__init__()
 
+    # Disk radius used by detect_rois for centroid-only detectors.
+    roi_radius_px: float = 15.0
+
     @abstractmethod
     def detect_cell(self, img: np.ndarray) -> Optional[Tuple[int, int]]:
         """Locate the cell tip in the provided image."""
         raise NotImplementedError
+
+    def detect_rois(self, img: np.ndarray):
+        """Return a suite2p-style ROI table (see patcherbot.fluorescence.rois).
+
+        ``img`` is the detection image: a single raw frame today. Later this may
+        be a time-averaged / long-exposure image, or a (T, H, W) movie for
+        correlation-based detectors such as suite2p.
+
+        Default for centroid-only detectors: a disk of ``roi_radius_px`` around
+        each ``detect_cells`` centroid.
+        """
+        from patcherbot.fluorescence.rois import roi_table, rois_from_detections
+
+        if img is None:
+            return roi_table([])
+        detect = getattr(self, "detect_cells", None)
+        detections = detect(img) if callable(detect) else [(*xy, 1.0) for xy in [self.detect_cell(img)] if xy]
+        return rois_from_detections(detections, np.shape(img)[:2], self.roi_radius_px,
+                                    source=getattr(self, "model_type", type(self).__name__))
 
     @staticmethod
     def _ensure_color(img: np.ndarray) -> np.ndarray:
@@ -301,7 +323,37 @@ class CellDetector2(CellDetector):
         except Exception as exc:
             logger.warning("%s inference failed: %s", self.model_type, exc)
             return []
-    
+
+
+CELL_DETECTOR_TYPES = ("pidnet", "segformer", "yolo1", "fake")
+
+
+def make_cell_detector(config=None) -> CellDetector:
+    """Build the cell detector named by ``config.cell_detector_type``.
+
+    ``config`` is a CalibrationConfig (or anything with the same attributes);
+    missing attributes fall back to the PIDNet default.
+    """
+    detector_type = str(getattr(config, "cell_detector_type", "pidnet") or "pidnet").strip().lower()
+    radius_px = float(getattr(config, "cell_roi_radius_px", CellDetector.roi_radius_px))
+    if detector_type == "fake":
+        from patcherbot.deepLearning.FakeCellDetector import FakeCellDetector
+
+        detector = FakeCellDetector(n_cells=int(getattr(config, "fake_cell_count", 12)),
+                                    radius_px=radius_px,
+                                    seed=int(getattr(config, "fake_cell_seed", 0)))
+    elif detector_type in ("pidnet", "segformer"):
+        detector = CellDetector2(model_type=detector_type)
+    elif detector_type == "yolo1":
+        detector = CellDetectorYOLO1()
+        detector.model_type = "yolo1"
+    else:
+        raise ValueError(f"Unsupported cell_detector_type {detector_type!r}; "
+                         f"expected one of: {', '.join(CELL_DETECTOR_TYPES)}")
+    detector.roi_radius_px = radius_px
+    return detector
+
+
 if __name__ == '__main__':
     # detector = CellDetectorYOLO1()
     # detector = CellDetector2(device="cuda:0")
