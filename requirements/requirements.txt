@@ -14,6 +14,7 @@ pandas>=2.2.0
 scipy>=1.11.0
 h5py>=3.10.0
 imageio>=2.31.0
+tifffile>=2023.7.10
 requests>=2.31.0
 beautifulsoup4>=4.12.0
 PyYAML>=6.0.0
