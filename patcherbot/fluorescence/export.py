@@ -6,6 +6,9 @@ Files written by ``save_results`` into ``out_dir``:
     F0.csv       time_s, baseline used for dF/F
     rois.json    settings plus every ROI with its pixel lists, so the exact
                  ROIs (disks or masks) can be reloaded with ``load_rois_json``
+
+With a holding protocol loaded, ``save_correlation`` adds holding_binned.csv,
+correlation.csv and xcorr.csv.
 """
 import json
 from pathlib import Path
@@ -43,6 +46,26 @@ def save_results(out_dir, t: np.ndarray, F_raw: np.ndarray, result: dict, rois: 
     _trace_frame(t, result["F0"], rois).to_csv(out_dir / "F0.csv", index=False, float_format="%.6g")
     payload = {"settings": settings or {}, "rois": rois_to_records(rois)}
     (out_dir / "rois.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    return out_dir
+
+
+def save_correlation(out_dir, t: np.ndarray, binned_pA: np.ndarray, xc: dict, rois: pd.DataFrame) -> Path:
+    """Holding-protocol files (see patcherbot.fluorescence.ephys):
+        holding_binned.csv  time_s, current_pA (mean over each frame, as recorded)
+        correlation.csv     roi_id, r0, n, peak_r, peak_lag_s (lag > 0: fluorescence follows)
+        xcorr.csv           lag_s, then r per ROI (roi_<id>)
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"time_s": t, "current_pA": binned_pA}).to_csv(
+        out_dir / "holding_binned.csv", index=False, float_format="%.6g")
+    pd.DataFrame({"roi_id": rois["roi_id"].astype(int).to_numpy(), "r0": xc["r0"], "n": xc["n0"],
+                  "peak_r": xc["peak_r"], "peak_lag_s": xc["peak_lag_s"]}).to_csv(
+        out_dir / "correlation.csv", index=False, float_format="%.6g")
+    lag_table = {"lag_s": xc["lags_s"]}
+    for roi_id, row in zip(rois["roi_id"], xc["r_lag"]):
+        lag_table[f"roi_{int(roi_id)}"] = row
+    pd.DataFrame(lag_table).to_csv(out_dir / "xcorr.csv", index=False, float_format="%.6g")
     return out_dir
 
 

@@ -30,7 +30,22 @@ dF/F = (F - F0) / F0 after subtracting the camera dark offset and, optionally,
 r * neuropil (an annulus around each ROI excluding all ROIs). See
 patcherbot/fluorescence/dff.py for the baseline (F0) methods.
 
-Export writes dff.csv, F_raw.csv, F0.csv, rois.json and traces.png into
+Holding protocol (patcherbot/fluorescence/ephys.py)
+  * Load a HoldingProtocol CSV (old HoldingProtocol/HoldingProtocol_18_k.csv
+    or new HoldingProtocol_<pipette>/... layout; --holding / the Holding
+    protocol box). The current is plotted under the dF/F traces on the same,
+    linked time axis, raw (grey) and averaged per frame (orange).
+  * Movie and recording are assumed to start together; Offset shifts the
+    recording, "Stretch to movie length" also forces the ends together.
+  * Per ROI: r at zero lag and the cross-correlation peak (largest |r| within
+    +-Max lag; positive lag = fluorescence follows the current), shown on the
+    trace labels and as r vs lag on the right (selected ROI, or all).
+  * For r only, the binned current is high-passed (Detrend, default 10 s) so
+    slow drift does not inflate r, and sign-flipped so inward PSCs count as
+    positive (untick "Inward current positive" to correlate as recorded).
+
+Export writes dff.csv, F_raw.csv, F0.csv, rois.json and traces.png (plus
+holding_binned.csv, correlation.csv and xcorr.csv with a recording) into
 <data>_roi_analysis next to the data (or --out). rois.json can be reloaded
 with --rois / "Load ROIs..." to reproduce an analysis exactly.
 
@@ -46,6 +61,8 @@ Usage:
         [--fps 20] [--dic dic.tif] [--rois rois.json] [--detector pidnet|segformer|none]
         [--detect-on mean|max|std|corr|dic] [--shape disk|sam] [--radius-px 10] [--offset 100]
         [--baseline percentile] [--window-s 30] [--pct 8] [--neuropil] [--out DIR] [--no-gui]
+        [--holding HoldingProtocol.csv] [--holding-offset 0] [--holding-stretch] [--no-invert]
+        [--holding-detrend 10] [--max-lag 2]
 
 --no-gui detects (or loads --rois), extracts, exports and exits.
 """
@@ -62,7 +79,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from patcherbot.fluorescence import dff as dff_mod  # noqa: E402
-from patcherbot.fluorescence.export import load_rois_json, save_results  # noqa: E402
+from patcherbot.fluorescence.ephys import (align_time, bin_to_frames, cross_correlate,  # noqa: E402
+                                           detrend, load_holding)
+from patcherbot.fluorescence.export import load_rois_json, save_correlation, save_results  # noqa: E402
 from patcherbot.fluorescence.roi_sources import (DETECTOR_TYPES, detect_points, load_detector,  # noqa: E402
                                                  load_segmentor, make_rois, remove_nearest)
 from patcherbot.fluorescence.rois import (empty_roi_table, equivalent_radius, neuropil_pixels,  # noqa: E402
@@ -76,10 +95,14 @@ logger = logging.getLogger("FluorescenceROIViewer")
 PROJECTION_LABELS = {"Mean": "mean", "Max": "max", "Std": "std", "Correlation": "corr", "DIC": "dic"}
 DETECT_ON = tuple(PROJECTION_LABELS.values())
 ROI_LINE, ROI_LINE_SELECTED = 3.0, 5.0  # outline widths in screen pixels
+AXIS_WIDTH = 70  # fixed left-axis width so the dF/F and current plots line up in time
 
 DEFAULTS = dict(offset=0.0, neuropil=False, neuropil_r=0.7, neuropil_inner=2.0, neuropil_outer=15.0,
                 method="percentile", window_s=30.0, pct=8.0, sigma_s=1.0, shape_mode="disk",
-                radius_px=10.0, detector="pidnet", detect_on="mean", min_conf=0.2)
+                radius_px=10.0, detector="pidnet", detect_on="mean", min_conf=0.2,
+                holding_offset_s=0.0, holding_stretch=False, holding_invert=True, max_lag_s=2.0,
+                holding_detrend_s=10.0)
+MISMATCH_WARN_PCT = 2.0  # holding vs movie duration mismatch shown in orange above this
 
 
 # ----------------------------------------------------------------------------
@@ -99,6 +122,8 @@ class Analysis:
         self._cache = {}  # roi_id -> raw trace; valid while neuropil is off (ids are never reused)
         self._next_id = 0
         self._detector = self._detector_name = self._segmentor = None
+        self.ephys = None  # holding recording (patcherbot.fluorescence.ephys dict)
+        self._binned = self._binned_key = None
 
     # --- images ---
     @property
@@ -216,15 +241,61 @@ class Analysis:
             neuropil_r=s["neuropil_r"], method=s["method"], window_s=s["window_s"], pct=s["pct"],
             sigma_s=s["sigma_s"])
 
+    # --- holding protocol ---
+    @property
+    def duration(self):
+        return len(self.frames) / self.fps
+
+    def set_holding(self, holding):
+        """``holding``: dict from ephys.load_holding / holding_from_array, or None."""
+        self.ephys = holding
+        self._binned = self._binned_key = None
+
+    def holding_times(self):
+        """(ephys sample times on the movie clock, alignment info)."""
+        s = self.settings
+        return align_time(self.ephys["t"], self.duration, s["holding_stretch"], s["holding_offset_s"])
+
+    def binned_current(self):
+        """Holding current (pA, as recorded) averaged over each frame; cached."""
+        s = self.settings
+        key = (s["holding_offset_s"], s["holding_stretch"], self.fps, len(self.frames), id(self.ephys))
+        if key != self._binned_key:
+            t_aligned, _ = self.holding_times()
+            self._binned = bin_to_frames(t_aligned, self.ephys["current_pA"], self.t, 1.0 / self.fps)
+            self._binned_key = key
+        return self._binned
+
+    def correlations(self):
+        """Cross-correlation of every ROI's dF/F with the binned current, or
+        None without a holding recording or traces. The current is first
+        high-passed (holding_detrend_s; slow drift would otherwise correlate
+        with slow dF/F trends) and sign-flipped if holding_invert, so inward
+        PSCs count as positive."""
+        if self.ephys is None or self.result is None:
+            return None
+        x = detrend(self.binned_current(), self.fps, self.settings["holding_detrend_s"])
+        if self.settings["holding_invert"]:
+            x = -x
+        return cross_correlate(self.result["dff"], x, self.fps, self.settings["max_lag_s"])
+
     # --- export ---
     def save(self, out_dir):
         if self.result is None:
             raise ValueError("Nothing to export: no ROIs / traces yet")
         settings = dict(self.settings, fps=self.fps, source=self.source, n_frames=len(self.frames),
                         frame_shape=list(self.shape))
+        if self.ephys is not None:
+            _, info = self.holding_times()
+            settings.update(holding_source=self.ephys["source"], holding_fs=self.ephys["fs"],
+                            holding_sweep=self.ephys["sweep"], holding_n_sweeps=self.ephys["n_sweeps"],
+                            **{f"holding_{k}": v for k, v in info.items()})
         out = save_results(out_dir, self.t, self.F_raw, self.result, self.rois, settings)
         save_trace_png(out / "traces.png", self.t, self.result["dff"], list(self.rois["roi_id"]),
                        title=Path(self.source).name)
+        xc = self.correlations()
+        if xc is not None:
+            save_correlation(out, self.t, self.binned_current(), xc, self.rois)
         return out
 
 
@@ -246,6 +317,14 @@ def save_trace_png(path, t, dff, roi_ids, title=""):
     ax.set_title(title)
     fig.tight_layout()
     fig.savefig(path, dpi=120)
+
+
+def correlation_text(xc, i):
+    """'r0 +0.12 | peak +0.38 @ +0.25 s' for ROI row i."""
+    fmt = lambda v: "  n/a" if not np.isfinite(v) else f"{v:+.2f}"  # noqa: E731
+    lag = xc["peak_lag_s"][i]
+    lag_text = "" if not np.isfinite(lag) else f" @ {lag:+.2f} s"
+    return f"r0 {fmt(xc['r0'][i])} | peak {fmt(xc['peak_r'][i])}{lag_text}"
 
 
 def trace_spacing(dff):
@@ -279,7 +358,7 @@ EMPTY_HINT = ("Open a movie: paste its path above and press Enter, use File... /
               "or drop a .tif or folder onto the window")
 
 
-def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=None):
+def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=None, holding=None):
     """``analysis`` may be None: the viewer then opens empty with only the movie
     bar active. ``fps`` / ``channel`` (from the command line) apply to every
     movie opened in the GUI."""
@@ -317,6 +396,7 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             self.label_image = None
             self.showing_static = False
             self.movie_levels = (0.0, 1.0)
+            self.pending_holding = holding  # (path, sweep) from the command line
             self.setAcceptDrops(True)
             self.timer = QtCore.QTimer(self)
             self.timer.timeout.connect(self.tick)
@@ -361,6 +441,8 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
                 carry = self.a.settings if self.a else self.settings
                 new, note = open_analysis(path, carry, fps=fps, fallback_fps=self.fps_spin.value(),
                                           channel=channel)
+                if self.a is not None and self.a.ephys is not None:
+                    new.set_holding(self.a.ephys)  # re-binned to the new movie's frames
             except Exception as exc:
                 QtWidgets.QApplication.restoreOverrideCursor()
                 self.error("Could not open movie", f"{exc}\n\n{traceback.format_exc()}")
@@ -407,6 +489,18 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             self.rois_changed()
             self.draw_traces()
             self.plot.enableAutoRange()
+            self.draw_holding()
+            self.iplot.enableAutoRange(axis="y")
+            if self.pending_holding and new.ephys is None:
+                path, sweep = self.pending_holding
+                self.pending_holding = None
+                self.sweep_spin.setValue(sweep)
+                self.load_holding_file(path)
+            elif new.ephys is not None:
+                self.hold_edit.setText(new.ephys["source"])
+                self.sweep_spin.blockSignals(True)
+                self.sweep_spin.setValue(new.ephys["sweep"])
+                self.sweep_spin.blockSignals(False)
             self.statusBar().showMessage(note or f"{Path(new.source).name}: {len(new.frames)} frames, "
                                          f"{new.shape[1]}x{new.shape[0]} px, {new.fps:g} fps")
 
@@ -517,11 +611,47 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             self.cursor = pg.InfiniteLine(angle=90, movable=True, pen=pg.mkPen("y", width=1))
             self.cursor.sigPositionChanged.connect(self.cursor_moved)
             self.plot.addItem(self.cursor)
+            self.plot.getAxis("left").setWidth(AXIS_WIDTH)
             self.curves = []
-            right.addWidget(self.plot)
+
+            # holding current under the dF/F plot, same width so the linked time
+            # axes line up over the full range; r vs lag to the right of both
+            time_col = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+            time_col.addWidget(self.plot)
+            self.iplot = pg.PlotWidget()
+            self.iplot.setXLink(self.plot)  # x follows the dF/F plot; y fits what is visible
+            self.iplot.getViewBox().enableAutoRange(x=False, y=True)
+            self.iplot.getViewBox().setAutoVisible(y=True)
+            self.iplot.setLabel("left", "holding current (pA)")
+            self.iplot.setLabel("bottom", "time", units="s")
+            self.iplot.getAxis("left").setWidth(AXIS_WIDTH)
+            self.raw_curve = self.iplot.plot(pen=pg.mkPen((170, 170, 170), width=1))
+            self.raw_curve.setDownsampling(auto=True, method="peak")  # 1.5 M points per 30 s
+            self.raw_curve.setClipToView(True)
+            self.bin_curve = self.iplot.plot(pen=pg.mkPen((255, 150, 0), width=2), connect="finite")
+            self.icursor = pg.InfiniteLine(angle=90, movable=True, pen=pg.mkPen("y", width=1))
+            self.icursor.sigPositionChanged.connect(self.cursor_moved)
+            self.iplot.addItem(self.icursor)
+            self.xplot = pg.PlotWidget()
+            self.xplot.setLabel("bottom", "lag (s), > 0: fluorescence follows")
+            self.xplot.setLabel("left", "r")
+            self.xplot.addItem(pg.InfiniteLine(angle=90, pos=0, pen=pg.mkPen((120, 120, 120), style=QtCore.Qt.DashLine)))
+            self.xplot.addItem(pg.InfiniteLine(angle=0, pos=0, pen=pg.mkPen((120, 120, 120), style=QtCore.Qt.DashLine)))
+            self.xcurves = []
+            time_col.addWidget(self.iplot)
+            time_col.setSizes([450, 220])
+            plots_row = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+            plots_row.addWidget(time_col)
+            plots_row.addWidget(self.xplot)
+            plots_row.setSizes([800, 260])
+            self.ephys_widgets = (self.iplot, self.xplot)
+            for w in self.ephys_widgets:
+                w.hide()
+            right.addWidget(plots_row)
+
             self.controls_panel = self._controls()
             right.addWidget(self.controls_panel)
-            right.setSizes([600, 300])
+            right.setSizes([650, 300])
             split.addWidget(right)
             split.setSizes([700, 700])
 
@@ -608,6 +738,49 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             f.addRow("Neuropil r", self.neu_r_spin)
             f.addRow(self.auto_chk)
             f.addRow(extract_btn, self.progress)
+            grid.addWidget(box)
+
+            box = QtWidgets.QGroupBox("Holding protocol")
+            f = QtWidgets.QFormLayout(box)
+            path_row = QtWidgets.QHBoxLayout()
+            self.hold_edit = QtWidgets.QLineEdit()
+            self.hold_edit.setPlaceholderText("Paste a HoldingProtocol ... .csv path, Enter")
+            self.hold_edit.returnPressed.connect(lambda: self.load_holding_file())
+            hold_btn = QtWidgets.QPushButton("File...")
+            hold_btn.clicked.connect(self.browse_holding)
+            hold_clear = QtWidgets.QPushButton("Clear")
+            hold_clear.clicked.connect(self.clear_holding)
+            for w in (self.hold_edit, hold_btn, hold_clear):
+                path_row.addWidget(w, 1 if w is self.hold_edit else 0)
+            self.hold_info = QtWidgets.QLabel("No recording loaded")
+            self.hold_info.setWordWrap(True)
+            self.sweep_spin = QtWidgets.QSpinBox()
+            self.sweep_spin.setRange(-1, 999)
+            self.sweep_spin.setValue(-1)
+            self.sweep_spin.setToolTip("Recordings appended to one file are split into sweeps; -1 = last")
+            self.sweep_spin.valueChanged.connect(lambda _: self.load_holding_file() if self.a and self.a.ephys else None)
+            self.stretch_chk = QtWidgets.QCheckBox("Stretch to movie length")
+            self.stretch_chk.setChecked(s["holding_stretch"])
+            self.stretch_chk.setToolTip("Rescale the recording so it starts and ends with the movie")
+            self.stretch_chk.toggled.connect(self.holding_params_changed)
+            self.hold_offset_spin = self._spin(s["holding_offset_s"], -1e4, 1e4, 0.05, 3, self.holding_params_changed)
+            self.invert_chk = QtWidgets.QCheckBox("Inward current positive (for r)")
+            self.invert_chk.setChecked(s["holding_invert"])
+            self.invert_chk.setToolTip("PSCs are inward (negative) in voltage clamp; flipping the sign makes "
+                                       "'fluorescence rises with synaptic input' a positive r. Plots stay as recorded.")
+            self.invert_chk.toggled.connect(self.holding_params_changed)
+            self.lag_spin = self._spin(s["max_lag_s"], 0, 60, 0.5, 2, self.holding_params_changed)
+            self.detrend_spin = self._spin(s["holding_detrend_s"], 0, 1e4, 1, 1, self.holding_params_changed)
+            self.detrend_spin.setToolTip("High-pass the binned current over this window before correlating, so "
+                                         "slow drift does not inflate r (0 = off). Plots stay as recorded.")
+            f.addRow(path_row)
+            f.addRow(self.hold_info)
+            f.addRow("Sweep", self.sweep_spin)
+            f.addRow(self.stretch_chk)
+            f.addRow("Offset (s)", self.hold_offset_spin)
+            f.addRow(self.invert_chk)
+            f.addRow("Max lag (s)", self.lag_spin)
+            f.addRow("Detrend current (s)", self.detrend_spin)
             grid.addWidget(box)
 
             box = QtWidgets.QGroupBox("Export")
@@ -818,6 +991,7 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             self.curves = []
             res = self.a.result
             if res is None:
+                self.draw_xcorr(None)
                 return
             t, d = self.a.t, res["dff"]
             blank = [int(rid) for rid, row in zip(self.a.rois["roi_id"], d) if not np.isfinite(row).any()]
@@ -825,6 +999,12 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
                 self.statusBar().showMessage(
                     f"No dF/F for ROI {', '.join(map(str, blank))}: baseline F0 <= 0 after subtracting "
                     f"the dark offset ({self.a.settings['offset']:g}). Is the offset too high for this movie?")
+            xc = self.a.correlations()
+            self.draw_xcorr(xc)
+            if xc is not None and not blank and np.isfinite(xc["peak_r"]).any():
+                best = int(np.nanargmax(np.abs(xc["peak_r"])))
+                self.statusBar().showMessage(
+                    f"Strongest coupling: ROI {int(self.a.rois['roi_id'].iloc[best])}  {correlation_text(xc, best)}")
             spacing = trace_spacing(d)
             self.plot.setLabel("left", f"dF/F (stacked, {spacing:.2g} per row)")
             for i, (rid, row) in enumerate(zip(self.a.rois["roi_id"], d)):
@@ -835,10 +1015,33 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
                 curve = self.plot.plot(t, row + i * spacing, pen=pen)
                 curve.curve.setClickable(True, width=6)
                 curve.sigClicked.connect(lambda *_, idx=i: self.select(idx))
-                label = pg.TextItem(f"{int(rid)}", color=self.colour(i), anchor=(1, 0.5))
+                text = f"{int(rid)}" if xc is None else f"{int(rid)}   {correlation_text(xc, i)}"
+                label = pg.TextItem(text, color=self.colour(i), anchor=(0, 1))  # just above the trace start
                 label.setPos(t[0], i * spacing)
                 self.plot.addItem(label)
                 self.curves += [curve, label]
+
+        def draw_xcorr(self, xc):
+            for item in self.xcurves:
+                self.xplot.removeItem(item)
+            self.xcurves = []
+            if xc is None:
+                return
+            for i in range(len(xc["r_lag"])):
+                if self.selected is not None and i != self.selected:
+                    continue
+                focus = self.selected is not None or len(xc["r_lag"]) == 1
+                colour = self.colour(i)
+                if not focus:
+                    colour = pg.mkColor(colour)
+                    colour.setAlpha(140)
+                curve = self.xplot.plot(xc["lags_s"], xc["r_lag"][i], pen=pg.mkPen(colour, width=2.5 if focus else 1))
+                self.xcurves.append(curve)
+                if np.isfinite(xc["peak_r"][i]):
+                    dot = pg.ScatterPlotItem([xc["peak_lag_s"][i]], [xc["peak_r"][i]], size=9 if focus else 6,
+                                             brush=pg.mkBrush(self.colour(i)), pen=pg.mkPen("w"))
+                    self.xplot.addItem(dot)
+                    self.xcurves.append(dot)
 
         def select(self, idx):
             self.selected = None if self.selected == idx else idx
@@ -893,14 +1096,91 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
                 self.img.setImage(np.asarray(self.a.frames[self.frame]), autoLevels=False, levels=levels)
             t = self.frame / self.a.fps
             self.frame_lbl.setText(f"frame {self.frame + 1}/{len(self.a.frames)}  {t:.2f} s")
-            self.cursor.blockSignals(True)
-            self.cursor.setValue(t)
-            self.cursor.blockSignals(False)
+            for line in (self.cursor, self.icursor):
+                line.blockSignals(True)
+                line.setValue(t)
+                line.blockSignals(False)
 
-        def cursor_moved(self):
+        def cursor_moved(self, line=None):
             if self.a is None:
                 return
-            self.show_frame(int(np.clip(round(self.cursor.value() * self.a.fps), 0, len(self.a.frames) - 1)))
+            value = (line if isinstance(line, pg.InfiniteLine) else self.cursor).value()
+            self.show_frame(int(np.clip(round(value * self.a.fps), 0, len(self.a.frames) - 1)))
+
+        # --- holding protocol ---
+        def browse_holding(self):
+            start = REPO_ROOT / "experiments" / "Data" / "patch_clamp_data"
+            if self.a is not None and self.a.ephys is not None:
+                start = Path(self.a.ephys["source"]).parent
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, "Holding protocol recording", str(start if start.exists() else Path.cwd()),
+                "Holding protocol (HoldingProtocol*.csv *.csv);;All files (*)")
+            if path:
+                self.hold_edit.setText(path)
+                self.load_holding_file(path)
+
+        def load_holding_file(self, path=None):
+            if self.a is None:
+                return
+            path = clean_path(self.hold_edit.text() if path is None else path)
+            if not str(path) or str(path) == ".":
+                return
+            if not path.is_file():
+                self.error("Recording not found", f"{path} is not a file")
+                return
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            QtWidgets.QApplication.processEvents()
+            try:
+                holding = load_holding(path, sweep=self.sweep_spin.value())
+            except Exception as exc:
+                QtWidgets.QApplication.restoreOverrideCursor()
+                self.error("Could not load recording", f"{exc}\n\n{traceback.format_exc()}")
+                return
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self.hold_edit.setText(str(path))
+            self.a.set_holding(holding)
+            self.draw_holding()
+            self.draw_traces()
+            self.iplot.enableAutoRange(axis="y")
+
+        def clear_holding(self):
+            if self.a is not None:
+                self.a.set_holding(None)
+            self.hold_edit.clear()
+            self.draw_holding()
+            self.draw_traces()
+
+        def holding_params_changed(self, *_):
+            if self.a is None:
+                return
+            self.a.settings.update(holding_stretch=self.stretch_chk.isChecked(),
+                                   holding_offset_s=self.hold_offset_spin.value(),
+                                   holding_invert=self.invert_chk.isChecked(),
+                                   max_lag_s=self.lag_spin.value(),
+                                   holding_detrend_s=self.detrend_spin.value())
+            self.draw_holding()
+            self.draw_traces()
+
+        def draw_holding(self):
+            if self.a is None or self.a.ephys is None:
+                for w in self.ephys_widgets:
+                    w.hide()
+                self.hold_info.setText("No recording loaded")
+                self.hold_info.setStyleSheet("")
+                return
+            h = self.a.ephys
+            t_aligned, info = self.a.holding_times()
+            self.raw_curve.setData(t_aligned, h["current_pA"])
+            self.bin_curve.setData(self.a.t + 0.5 / self.a.fps, self.a.binned_current())
+            sweeps = f", sweep {h['sweep']} of {h['n_sweeps']}" if h["n_sweeps"] > 1 else ""
+            self.hold_info.setText(
+                f"{Path(h['source']).name}: {h['fs'] / 1000:g} kHz, {info['ephys_duration']:.2f} s vs movie "
+                f"{info['movie_duration']:.2f} s ({info['mismatch_pct']:+.1f} %)"
+                f"{', stretched to fit' if self.a.settings['holding_stretch'] else ''}{sweeps}")
+            warn = abs(info["mismatch_pct"]) > MISMATCH_WARN_PCT
+            self.hold_info.setStyleSheet("color: rgb(230, 120, 0); font-weight: bold;" if warn else "")
+            for w in self.ephys_widgets:
+                w.show()
 
         def _speed(self):
             return float(self.speed.currentText().rstrip("x"))
@@ -977,6 +1257,15 @@ def parse_args(argv=None):
     p.add_argument("--pct", type=float, default=DEFAULTS["pct"])
     p.add_argument("--neuropil", action="store_true")
     p.add_argument("--neuropil-r", type=float, default=DEFAULTS["neuropil_r"])
+    p.add_argument("--holding", help="holding protocol CSV (time_s current_A command_V) to correlate with")
+    p.add_argument("--holding-sweep", type=int, default=-1, help="sweep of an appended file (default: last)")
+    p.add_argument("--holding-offset", type=float, default=0.0, help="shift the recording by this many s")
+    p.add_argument("--holding-stretch", action="store_true", help="rescale the recording to the movie length")
+    p.add_argument("--no-invert", action="store_true", help="correlate with the current as recorded "
+                                                           "(default: inward current counts as positive)")
+    p.add_argument("--holding-detrend", type=float, default=DEFAULTS["holding_detrend_s"],
+                   help="high-pass the current over this many s before correlating (0 = off)")
+    p.add_argument("--max-lag", type=float, default=DEFAULTS["max_lag_s"], help="cross-correlation window (s)")
     p.add_argument("--out", help="export folder (default: <data>_roi_analysis next to the data)")
     p.add_argument("--no-gui", action="store_true", help="detect/extract/export, then exit")
     return p.parse_args(argv)
@@ -1010,7 +1299,10 @@ def settings_from_args(args):
                 detector=args.detector if args.detector != "none" else DEFAULTS["detector"],
                 detect_on=args.detect_on or ("dic" if args.dic else "mean"), min_conf=args.min_conf,
                 shape_mode=args.shape, radius_px=args.radius_px, offset=args.offset, method=args.baseline,
-                window_s=args.window_s, pct=args.pct, neuropil=args.neuropil, neuropil_r=args.neuropil_r)
+                window_s=args.window_s, pct=args.pct, neuropil=args.neuropil, neuropil_r=args.neuropil_r,
+                holding_offset_s=args.holding_offset, holding_stretch=args.holding_stretch,
+                holding_invert=not args.no_invert, max_lag_s=args.max_lag,
+                holding_detrend_s=args.holding_detrend)
 
 
 def main(argv=None):
@@ -1020,10 +1312,13 @@ def main(argv=None):
     if args.movie is None:
         if args.no_gui:
             sys.exit("--no-gui needs a movie path")
-        return run_gui(None, settings, args.out, fps=args.fps, channel=args.channel)
+        return run_gui(None, settings, args.out, fps=args.fps, channel=args.channel,
+                       holding=(args.holding, args.holding_sweep) if args.holding else None)
 
     analysis, note = open_analysis(args.movie, settings, fps=args.fps, channel=args.channel, dic_path=args.dic)
     out_dir = Path(args.out) if args.out else default_out_dir(analysis.source)
+    if args.holding:
+        analysis.set_holding(load_holding(clean_path(args.holding), sweep=args.holding_sweep))
 
     if args.rois:
         analysis.set_rois(load_rois_json(args.rois, analysis.shape))
@@ -1042,8 +1337,16 @@ def main(argv=None):
         analysis.extract()
         out = analysis.save(out_dir)
         peaks = np.nanmax(analysis.result["dff"], axis=1)
-        for rid, peak in zip(analysis.rois["roi_id"], peaks):
-            print(f"ROI {int(rid):3d}  peak dF/F {peak:7.3f}")
+        xc = analysis.correlations()
+        if xc is not None:
+            _, info = analysis.holding_times()
+            print(f"Holding {Path(analysis.ephys['source']).name}: {info['ephys_duration']:.2f} s vs movie "
+                  f"{info['movie_duration']:.2f} s ({info['mismatch_pct']:+.1f} %)")
+        for i, (rid, peak) in enumerate(zip(analysis.rois["roi_id"], peaks)):
+            line = f"ROI {int(rid):3d}  peak dF/F {peak:7.3f}"
+            if xc is not None:
+                line += f"  {correlation_text(xc, i)}"
+            print(line)
         print(f"Exported {len(analysis.rois)} ROIs to {out}")
         return 0
     return run_gui(analysis, settings, out_dir, note, fps=args.fps, channel=args.channel)
