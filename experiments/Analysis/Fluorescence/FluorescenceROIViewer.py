@@ -81,7 +81,9 @@ if str(REPO_ROOT) not in sys.path:
 from patcherbot.fluorescence import dff as dff_mod  # noqa: E402
 from patcherbot.fluorescence.ephys import (align_time, bin_to_frames, cross_correlate,  # noqa: E402
                                            detrend, load_holding)
+from patcherbot.fluorescence.detect import detect_rois  # noqa: E402
 from patcherbot.fluorescence.export import load_rois_json, save_correlation, save_results  # noqa: E402
+from patcherbot.fluorescence.roi_quality import classify  # noqa: E402
 from patcherbot.fluorescence.roi_sources import (DETECTOR_TYPES, detect_points, load_detector,  # noqa: E402
                                                  load_segmentor, make_rois, remove_nearest)
 from patcherbot.fluorescence.rois import (empty_roi_table, equivalent_radius, neuropil_pixels,  # noqa: E402
@@ -101,7 +103,10 @@ DEFAULTS = dict(offset=0.0, neuropil=False, neuropil_r=0.7, neuropil_inner=2.0, 
                 method="percentile", window_s=30.0, pct=8.0, sigma_s=1.0, shape_mode="disk",
                 radius_px=10.0, detector="pidnet", detect_on="mean", min_conf=0.2,
                 holding_offset_s=0.0, holding_stretch=False, holding_invert=True, max_lag_s=2.0,
-                holding_detrend_s=10.0)
+                holding_detrend_s=10.0,
+                sp_diameter_px=10.0, sp_tau_s=1.0, sp_threshold=1.0, sp_max_rois=500, sp_spatial_hp_px=0.0)
+SPARSERY = "sparsery"  # detector name for the suite2p-style fluorescence detector
+ALL_DETECTORS = (*DETECTOR_TYPES, SPARSERY)
 MISMATCH_WARN_PCT = 2.0  # holding vs movie duration mismatch shown in orange above this
 
 
@@ -123,6 +128,7 @@ class Analysis:
         self._next_id = 0
         self._detector = self._detector_name = self._segmentor = None
         self.ephys = None  # holding recording (patcherbot.fluorescence.ephys dict)
+        self.last_detection = None  # info dict of the last sparsery run
         self._binned = self._binned_key = None
 
     # --- images ---
@@ -171,8 +177,39 @@ class Analysis:
         self._next_id += len(rois)
         return rois
 
-    def detect(self, replace=True):
+    def sparsery_params(self):
         s = self.settings
+        return dict(diameter_px=s["sp_diameter_px"], tau_s=s["sp_tau_s"], threshold_scaling=s["sp_threshold"],
+                    max_rois=int(s["sp_max_rois"]), spatial_hp_px=s["sp_spatial_hp_px"] or None)
+
+    def run_sparsery(self, progress=None):
+        """Pure (thread-safe): suite2p-style detection on the movie plus the
+        cell filter. Returns (rois, info); apply with ``apply_detection``."""
+        params = self.sparsery_params()
+        rois, info = detect_rois(self.frames, self.fps, params, progress, start_id=self._next_id)
+        return classify(rois, info["timecourses"], params["diameter_px"]), info
+
+    def apply_detection(self, new, replace=True):
+        self.set_rois(new if replace or len(self.rois) == 0 else self._concat(self.rois, new))
+
+    @property
+    def cells(self):
+        """ROIs that are cells (is_cell): the ones traces, dF/F and correlation use."""
+        if len(self.rois) == 0:
+            return self.rois
+        return self.rois[self.rois["is_cell"].astype(bool)].reset_index(drop=True)
+
+    def toggle_cell(self, row):
+        """Flip cell / not-cell for ROI table row ``row``."""
+        self.rois.loc[row, "is_cell"] = not bool(self.rois.loc[row, "is_cell"])
+
+    def detect(self, replace=True, progress=None):
+        s = self.settings
+        if s["detector"] == SPARSERY:
+            new, info = self.run_sparsery(progress)
+            self.apply_detection(new, replace)
+            self.last_detection = info
+            return len(new)
         image = self.ref(s["detect_on"])
         points = detect_points(image, self.detector(), min_conf=s["min_conf"])
         new = self._new_rois(image, points, source=s["detector"])
@@ -200,20 +237,24 @@ class Analysis:
         import pandas as pd
         return b if len(a) == 0 else pd.concat([a, b], ignore_index=True)
 
-    def neuropil_sets(self, rois):
+    def neuropil_sets(self, rois, exclude=None):
+        """Neuropil annuli for ``rois``, keeping clear of every ROI in
+        ``exclude`` (default: all ROIs, rejected ones included)."""
         s = self.settings
-        return [neuropil_pixels(r, rois, self.shape, s["neuropil_inner"], s["neuropil_outer"])
+        exclude = self.rois if exclude is None else exclude
+        return [neuropil_pixels(r, exclude, self.shape, s["neuropil_inner"], s["neuropil_outer"])
                 for r in rois.itertuples(index=False)]
 
     # --- traces ---
-    def compute_traces(self, rois, use_neuropil, cache, progress=None):
+    def compute_traces(self, rois, use_neuropil, cache, progress=None, exclude=None):
         """Pure: returns (F, Fneu, new_cache_entries). Safe to run in a thread
-        given a snapshot of ``rois`` and ``cache``."""
+        given snapshots of ``rois`` (the cells), ``cache`` and ``exclude`` (all ROIs)."""
         n_frames = len(self.frames)
         if len(rois) == 0:
             return np.zeros((0, n_frames), np.float32), None, {}
         if use_neuropil:
-            F, Fneu = extract_traces(self.frames, rois, neuropil=self.neuropil_sets(rois), progress=progress)
+            F, Fneu = extract_traces(self.frames, rois, neuropil=self.neuropil_sets(rois, exclude),
+                                     progress=progress)
             return F, Fneu, {}
         missing = rois[~rois["roi_id"].isin(list(cache))]
         new = {}
@@ -229,7 +270,7 @@ class Analysis:
         self.recompute_dff()
 
     def extract(self, progress=None):
-        self.apply_traces(*self.compute_traces(self.rois, self.settings["neuropil"], dict(self._cache), progress))
+        self.apply_traces(*self.compute_traces(self.cells, self.settings["neuropil"], dict(self._cache), progress))
 
     def recompute_dff(self):
         if self.F_raw is None or len(self.F_raw) == 0:
@@ -290,12 +331,13 @@ class Analysis:
             settings.update(holding_source=self.ephys["source"], holding_fs=self.ephys["fs"],
                             holding_sweep=self.ephys["sweep"], holding_n_sweeps=self.ephys["n_sweeps"],
                             **{f"holding_{k}": v for k, v in info.items()})
-        out = save_results(out_dir, self.t, self.F_raw, self.result, self.rois, settings)
-        save_trace_png(out / "traces.png", self.t, self.result["dff"], list(self.rois["roi_id"]),
+        cells = self.cells
+        out = save_results(out_dir, self.t, self.F_raw, self.result, cells, settings, all_rois=self.rois)
+        save_trace_png(out / "traces.png", self.t, self.result["dff"], list(cells["roi_id"]),
                        title=Path(self.source).name)
         xc = self.correlations()
         if xc is not None:
-            save_correlation(out, self.t, self.binned_current(), xc, self.rois)
+            save_correlation(out, self.t, self.binned_current(), xc, cells)
         return out
 
 
@@ -317,6 +359,20 @@ def save_trace_png(path, t, dff, roi_ids, title=""):
     ax.set_title(title)
     fig.tight_layout()
     fig.savefig(path, dpi=120)
+
+
+def detection_summary(analysis):
+    """'sparsery: 37 ROIs found, 29 pass the cell filter (12.4 s); cells are
+    ~9.8 px across' after a sparsery run."""
+    info, rois = analysis.last_detection, analysis.rois
+    found = rois[rois["source"] == SPARSERY]
+    cells = found[found["is_cell"].astype(bool)]
+    text = (f"{SPARSERY}: {len(found)} ROIs found, {len(cells)} pass the cell filter "
+            f"({info['elapsed_s']:.1f} s)")
+    if len(cells):
+        diameter = 2 * np.sqrt(np.median(cells["npix"].astype(float)) / np.pi)
+        text += f"; cells are ~{diameter:.1f} px across (Diameter is {analysis.settings['sp_diameter_px']:g})"
+    return text
 
 
 def correlation_text(xc, i):
@@ -596,7 +652,11 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
                 row.addWidget(w, 1 if w is self.slider else 0)
             pv.addLayout(row)
             display_row = QtWidgets.QHBoxLayout()
-            for w in (self.static_chk, self.proj_combo, self.show_rois_chk):
+            self.rejected_chk = QtWidgets.QCheckBox("Show rejected")
+            self.rejected_chk.setChecked(True)
+            self.rejected_chk.setToolTip("Show ROIs the cell filter rejected (grey, dashed)")
+            self.rejected_chk.toggled.connect(lambda _: self.draw_rois())
+            for w in (self.static_chk, self.proj_combo, self.show_rois_chk, self.rejected_chk):
                 display_row.addWidget(w)
             display_row.addStretch(1)
             pv.addLayout(display_row)
@@ -674,8 +734,11 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             box = QtWidgets.QGroupBox("ROIs")
             f = QtWidgets.QFormLayout(box)
             self.det_combo = QtWidgets.QComboBox()
-            self.det_combo.addItems(DETECTOR_TYPES)
+            self.det_combo.addItems(ALL_DETECTORS)
             self.det_combo.setCurrentText(s["detector"])
+            self.det_combo.setToolTip("pidnet / segformer: the DIC-trained patching detector, on a static image\n"
+                                      "sparsery: suite2p-style detection of active cells from the movie itself")
+            self.det_combo.currentTextChanged.connect(self.detector_changed)
             self.on_combo = QtWidgets.QComboBox()
             self.on_combo.addItems(DETECT_ON)
             self.on_combo.setCurrentText(s["detect_on"])
@@ -686,8 +749,31 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             self.radius_spin = self._spin(s["radius_px"], 1, 200, 1, 1)
             self.replace_chk = QtWidgets.QCheckBox("Replace existing ROIs")
             self.replace_chk.setChecked(True)
-            detect_btn = QtWidgets.QPushButton("Detect")
-            detect_btn.clicked.connect(self.detect)
+            self.detect_btn = QtWidgets.QPushButton("Detect")
+            self.detect_btn.clicked.connect(self.detect)
+            # sparsery (suite2p-style) parameters
+            self.sp_diam_spin = self._spin(s["sp_diameter_px"], 1, 500, 1, 1)
+            self.sp_diam_spin.setToolTip("Expected cell diameter in pixels: the one parameter that matters most")
+            self.sp_tau_spin = self._spin(s["sp_tau_s"], 0.01, 20, 0.1, 2)
+            self.sp_tau_spin.setToolTip("Indicator decay time (s): about 1.0 for GCaMP6s, 0.7 for GCaMP6f")
+            self.sp_thr_spin = self._spin(s["sp_threshold"], 0.1, 10, 0.1, 2)
+            self.sp_thr_spin.setToolTip("Above 1: fewer, stronger ROIs. Below 1: more, weaker ones")
+            self.sp_max_spin = QtWidgets.QSpinBox()
+            self.sp_max_spin.setRange(1, 100000)
+            self.sp_max_spin.setValue(int(s["sp_max_rois"]))
+            self.sp_hp_spin = self._spin(s["sp_spatial_hp_px"], 0, 1000, 1, 1)
+            self.sp_hp_spin.setToolTip("Spatial high-pass sigma (px) that removes 1-photon haze; 0 = 2 x diameter")
+            self.dl_box, self.sp_box = QtWidgets.QWidget(), QtWidgets.QWidget()
+            dl, sp = QtWidgets.QFormLayout(self.dl_box), QtWidgets.QFormLayout(self.sp_box)
+            for layout in (dl, sp):
+                layout.setContentsMargins(0, 0, 0, 0)
+            dl.addRow("Detect on", self.on_combo)
+            dl.addRow("Min conf", self.conf_spin)
+            sp.addRow("Diameter (px)", self.sp_diam_spin)
+            sp.addRow("Indicator tau (s)", self.sp_tau_spin)
+            sp.addRow("Threshold", self.sp_thr_spin)
+            sp.addRow("Max ROIs", self.sp_max_spin)
+            sp.addRow("Spatial high-pass (px)", self.sp_hp_spin)
             clear_btn = QtWidgets.QPushButton("Clear")
             clear_btn.clicked.connect(lambda: (self.a.set_rois(empty_roi_table()), self.rois_changed()))
             load_btn = QtWidgets.QPushButton("Load ROIs...")
@@ -696,14 +782,16 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             dic_btn.clicked.connect(self.load_dic)
             self.count_lbl = QtWidgets.QLabel()
             f.addRow("Detector", self.det_combo)
-            f.addRow("Detect on", self.on_combo)
-            f.addRow("Min conf", self.conf_spin)
-            f.addRow("Shape", self.shape_combo)
-            f.addRow("Radius (px)", self.radius_spin)
+            f.addRow(self.dl_box)
+            f.addRow(self.sp_box)
+            f.addRow("Click shape", self.shape_combo)
+            f.addRow("Click radius (px)", self.radius_spin)
             f.addRow(self.replace_chk)
-            f.addRow(detect_btn, clear_btn)
+            f.addRow(self.detect_btn, clear_btn)
             f.addRow(load_btn, dic_btn)
-            f.addRow(QtWidgets.QLabel("Image: L-click add/select, R-click remove"))
+            f.addRow(QtWidgets.QLabel("Image: L-click add/select, R-click remove,\n"
+                                      "Ctrl/middle-click: cell <-> not cell"))
+            self.detector_changed(s["detector"])
             f.addRow(self.count_lbl)
             grid.addWidget(box)
 
@@ -802,7 +890,13 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             s = self.a.settings
             s.update(detector=self.det_combo.currentText(), detect_on=self.on_combo.currentText(),
                      min_conf=self.conf_spin.value(), shape_mode=self.shape_combo.currentText(),
-                     radius_px=self.radius_spin.value())
+                     radius_px=self.radius_spin.value(), sp_diameter_px=self.sp_diam_spin.value(),
+                     sp_tau_s=self.sp_tau_spin.value(), sp_threshold=self.sp_thr_spin.value(),
+                     sp_max_rois=self.sp_max_spin.value(), sp_spatial_hp_px=self.sp_hp_spin.value())
+
+        def detector_changed(self, name):
+            self.sp_box.setVisible(name == SPARSERY)
+            self.dl_box.setVisible(name != SPARSERY)
 
         def params_changed(self, *_):
             if self.a is None:
@@ -831,6 +925,9 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
         # --- ROI actions ---
         def detect(self):
             self.read_roi_settings()
+            if self.a.settings["detector"] == SPARSERY:
+                self.detect_sparsery()
+                return
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
             try:
                 n = self.a.detect(replace=self.replace_chk.isChecked())
@@ -841,6 +938,39 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             finally:
                 QtWidgets.QApplication.restoreOverrideCursor()
             self.rois_changed()
+
+        def detect_sparsery(self):
+            """suite2p-style detection in a background thread (the window stays usable)."""
+            if getattr(self, "detect_worker", None) is not None and self.detect_worker.isRunning():
+                return
+            replace = self.replace_chk.isChecked()
+            self.detect_btn.setEnabled(False)
+            self.detect_btn.setText("Detecting...")
+            self.statusBar().showMessage(f"{SPARSERY}: detecting cells in {len(self.a.frames)} frames ...")
+            analysis = self.a
+            self.detect_worker = TraceWorker(lambda progress: (analysis, analysis.run_sparsery(progress)))
+            self.detect_worker.progress.connect(lambda d, n: self.progress.setValue(int(100 * d / max(n, 1))))
+            self.detect_worker.done.connect(lambda payload: self.sparsery_done(payload, replace))
+            self.detect_worker.failed.connect(lambda tb: self.error("Detection failed", tb))
+            self.detect_worker.finished.connect(lambda: (self.detect_btn.setEnabled(True),
+                                                         self.detect_btn.setText("Detect")))
+            self.progress.setValue(0)
+            self.detect_worker.start()
+
+        def sparsery_done(self, payload, replace):
+            analysis, (rois, info) = payload
+            if analysis is not self.a:  # another movie was opened meanwhile
+                return
+            self.a.apply_detection(rois, replace)
+            self.a.last_detection = info
+            self.selected = None
+            self.rois_changed()
+            self.statusBar().showMessage(detection_summary(self.a))
+
+        def cell_position(self, row):
+            """Index among the cells (trace / colour order) of ROI table row ``row``, or None."""
+            flags = self.a.rois["is_cell"].astype(bool).to_numpy()
+            return int(flags[:row].sum()) if flags[row] else None
 
         def on_image_click(self, ev):
             if self.a is None:
@@ -855,14 +985,30 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             ev.accept()
             self.read_roi_settings()
             try:
-                if ev.button() == QtCore.Qt.LeftButton:
-                    label = int(self.label_image[row, col])
+                label = int(self.label_image[row, col])
+                toggle = ev.button() == QtCore.Qt.MiddleButton or (
+                    ev.button() == QtCore.Qt.LeftButton and ev.modifiers() & QtCore.Qt.ControlModifier)
+                if toggle:
+                    if label == 0:
+                        return
+                    self.a.toggle_cell(label - 1)
+                    self.selected = None
+                elif ev.button() == QtCore.Qt.LeftButton:
                     if label > 0:
-                        self.select(label - 1)
+                        pos = self.cell_position(label - 1)
+                        if pos is None:
+                            self.statusBar().showMessage(
+                                f"ROI {int(self.a.rois['roi_id'].iloc[label - 1])} is rejected (not a cell); "
+                                f"Ctrl-click or middle-click to accept it")
+                        else:
+                            self.select(pos)
                         return
                     self.a.add_at(x, y)
                 elif ev.button() == QtCore.Qt.RightButton:
-                    self.a.remove_near(x, y, max(2.5 * self.a.settings["radius_px"], 10))
+                    candidates = self.a.rois if self.rejected_chk.isChecked() else self.a.cells
+                    kept = remove_nearest(candidates, x, y, max(2.5 * self.a.settings["radius_px"], 10))
+                    removed = set(candidates["roi_id"]) - set(kept["roi_id"])
+                    self.a.set_rois(self.a.rois[~self.a.rois["roi_id"].isin(removed)])
                 else:
                     return
             except Exception as exc:
@@ -898,9 +1044,10 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             self.rois_version += 1
             self.label_image = rois_to_label_image(self.a.rois.assign(roi_id=np.arange(len(self.a.rois))),
                                                    self.a.shape)
-            if self.selected is not None and self.selected >= len(self.a.rois):
+            if self.selected is not None and self.selected >= len(self.a.cells):
                 self.selected = None
-            self.count_lbl.setText(f"{len(self.a.rois)} ROIs")
+            n_cells = len(self.a.cells)
+            self.count_lbl.setText(f"{len(self.a.rois)} ROIs" + (f", {n_cells} cells" if n_cells != len(self.a.rois) else ""))
             self.draw_rois()
             if self.auto_chk.isChecked():
                 self.debounce.start()
@@ -914,9 +1061,10 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             if self.worker is not None and self.worker.isRunning():
                 self.rerun = True
                 return
-            rois, version = self.a.rois.copy(), self.rois_version
+            rois, exclude, version = self.a.cells.copy(), self.a.rois.copy(), self.rois_version
             neuropil, cache = self.a.settings["neuropil"], dict(self.a._cache)
-            self.worker = TraceWorker(lambda progress: (version, self.a.compute_traces(rois, neuropil, cache, progress)))
+            self.worker = TraceWorker(lambda progress: (version, self.a.compute_traces(rois, neuropil, cache, progress,
+                                                                                       exclude)))
             self.worker.progress.connect(lambda d, n: self.progress.setValue(int(100 * d / max(n, 1))))
             self.worker.done.connect(self.extract_done)
             self.worker.failed.connect(lambda tb: self.error("Extraction failed", tb))
@@ -941,7 +1089,7 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
 
         # --- drawing ---
         def colour(self, i):
-            return pg.intColor(i, hues=max(len(self.a.rois), 1), sat=200)
+            return pg.intColor(i, hues=max(len(self.a.cells), 1), sat=200)
 
         def draw_rois(self):
             if self.a is None:
@@ -955,9 +1103,18 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             font = QtGui.QFont()
             font.setPointSize(11)
             font.setBold(True)
-            for i, r in enumerate(self.a.rois.itertuples(index=False)):
-                width = ROI_LINE_SELECTED if i == self.selected else ROI_LINE
-                pen = pg.mkPen(self.colour(i), width=width)
+            show_rejected = self.rejected_chk.isChecked()
+            i = -1  # position among the cells: trace order and colour
+            for r in self.a.rois.itertuples(index=False):
+                is_cell = bool(r.is_cell)
+                if is_cell:
+                    i += 1
+                elif not show_rejected:
+                    continue
+                width = ROI_LINE_SELECTED if is_cell and i == self.selected else ROI_LINE
+                colour = self.colour(i) if is_cell else pg.mkColor(170, 170, 170)
+                pen = pg.mkPen(colour, width=width if is_cell else 1.5,
+                               style=QtCore.Qt.SolidLine if is_cell else QtCore.Qt.DashLine)
                 halo = pg.mkPen((0, 0, 0, 200), width=width + 2)  # dark edge: readable on bright cells
                 ypix, xpix = np.asarray(r.ypix), np.asarray(r.xpix)
                 if ypix.size == 0:
@@ -976,7 +1133,7 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
                         self.roi_items.append(item)
                 # id label just outside the ROI's upper-right edge, so it does not cover the cell
                 offset = 0.75 * equivalent_radius(r.npix)
-                label = pg.TextItem(str(int(r.roi_id)), color=self.colour(i), anchor=(0, 1),
+                label = pg.TextItem(str(int(r.roi_id)), color=colour, anchor=(0, 1),
                                     fill=pg.mkBrush(0, 0, 0, 170))
                 label.setFont(font)
                 label.setPos(r.med_x + 0.5 + offset, r.med_y + 0.5 - offset)
@@ -994,7 +1151,8 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
                 self.draw_xcorr(None)
                 return
             t, d = self.a.t, res["dff"]
-            blank = [int(rid) for rid, row in zip(self.a.rois["roi_id"], d) if not np.isfinite(row).any()]
+            cells = self.a.cells
+            blank = [int(rid) for rid, row in zip(cells["roi_id"], d) if not np.isfinite(row).any()]
             if blank:  # dF/F is NaN wherever the baseline F0 <= 0
                 self.statusBar().showMessage(
                     f"No dF/F for ROI {', '.join(map(str, blank))}: baseline F0 <= 0 after subtracting "
@@ -1004,10 +1162,10 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             if xc is not None and not blank and np.isfinite(xc["peak_r"]).any():
                 best = int(np.nanargmax(np.abs(xc["peak_r"])))
                 self.statusBar().showMessage(
-                    f"Strongest coupling: ROI {int(self.a.rois['roi_id'].iloc[best])}  {correlation_text(xc, best)}")
+                    f"Strongest coupling: ROI {int(cells['roi_id'].iloc[best])}  {correlation_text(xc, best)}")
             spacing = trace_spacing(d)
             self.plot.setLabel("left", f"dF/F (stacked, {spacing:.2g} per row)")
-            for i, (rid, row) in enumerate(zip(self.a.rois["roi_id"], d)):
+            for i, (rid, row) in enumerate(zip(cells["roi_id"], d)):
                 sel = self.selected is None or i == self.selected
                 pen = pg.mkPen(self.colour(i), width=2.5 if i == self.selected else 1)
                 if not sel:
@@ -1048,7 +1206,7 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
             self.draw_rois()
             self.draw_traces()
             if self.selected is not None:
-                r = self.a.rois.iloc[idx]
+                r = self.a.cells.iloc[idx]
                 self.statusBar().showMessage(f"ROI {int(r.roi_id)}: {r.source}, {int(r.npix)} px, "
                                              f"conf {float(r.cell_prob):.2f}, centre ({r.med_x:.0f}, {r.med_y:.0f})")
 
@@ -1219,7 +1377,7 @@ def run_gui(analysis, settings, out_dir=None, status_note="", fps=None, channel=
                 return
             try:
                 out = self.a.save(self.out_dir)
-                self.statusBar().showMessage(f"Exported {len(self.a.rois)} ROIs to {out}")
+                self.statusBar().showMessage(f"Exported {len(self.a.cells)} cells ({len(self.a.rois)} ROIs) to {out}")
             except Exception as exc:
                 self.error("Export failed", f"{exc}\n\n{traceback.format_exc()}")
 
@@ -1245,7 +1403,14 @@ def parse_args(argv=None):
     p.add_argument("--channel", type=int, help="channel index for multi-channel TIFFs")
     p.add_argument("--dic", help="DIC / brightfield image of the same field, for detection")
     p.add_argument("--rois", help="rois.json from an earlier export")
-    p.add_argument("--detector", default="pidnet", choices=(*DETECTOR_TYPES, "none"))
+    p.add_argument("--detector", default="pidnet", choices=(*ALL_DETECTORS, "none"),
+                   help=f"{SPARSERY}: suite2p-style detection from the movie (set --diameter)")
+    p.add_argument("--diameter", type=float, default=DEFAULTS["sp_diameter_px"], help="sparsery: cell diameter (px)")
+    p.add_argument("--tau", type=float, default=DEFAULTS["sp_tau_s"], help="sparsery: indicator decay (s)")
+    p.add_argument("--threshold", type=float, default=DEFAULTS["sp_threshold"], help="sparsery: threshold scaling")
+    p.add_argument("--max-rois", type=int, default=DEFAULTS["sp_max_rois"], help="sparsery: maximum ROIs")
+    p.add_argument("--spatial-hp", type=float, default=DEFAULTS["sp_spatial_hp_px"],
+                   help="sparsery: spatial high-pass sigma (px); 0 = 2 x diameter")
     p.add_argument("--detect-on", default=None, choices=DETECT_ON,
                    help="image to detect on (default: dic if --dic given, else mean)")
     p.add_argument("--min-conf", type=float, default=DEFAULTS["min_conf"])
@@ -1302,7 +1467,8 @@ def settings_from_args(args):
                 window_s=args.window_s, pct=args.pct, neuropil=args.neuropil, neuropil_r=args.neuropil_r,
                 holding_offset_s=args.holding_offset, holding_stretch=args.holding_stretch,
                 holding_invert=not args.no_invert, max_lag_s=args.max_lag,
-                holding_detrend_s=args.holding_detrend)
+                holding_detrend_s=args.holding_detrend, sp_diameter_px=args.diameter, sp_tau_s=args.tau,
+                sp_threshold=args.threshold, sp_max_rois=args.max_rois, sp_spatial_hp_px=args.spatial_hp)
 
 
 def main(argv=None):
@@ -1332,8 +1498,10 @@ def main(argv=None):
             logger.warning(note)
 
     if args.no_gui:
-        if len(analysis.rois) == 0:
+        if len(analysis.cells) == 0:
             sys.exit("No ROIs: give --rois or a --detector that finds cells")
+        if analysis.last_detection is not None:
+            print(detection_summary(analysis))
         analysis.extract()
         out = analysis.save(out_dir)
         peaks = np.nanmax(analysis.result["dff"], axis=1)
@@ -1342,12 +1510,12 @@ def main(argv=None):
             _, info = analysis.holding_times()
             print(f"Holding {Path(analysis.ephys['source']).name}: {info['ephys_duration']:.2f} s vs movie "
                   f"{info['movie_duration']:.2f} s ({info['mismatch_pct']:+.1f} %)")
-        for i, (rid, peak) in enumerate(zip(analysis.rois["roi_id"], peaks)):
+        for i, (rid, peak) in enumerate(zip(analysis.cells["roi_id"], peaks)):
             line = f"ROI {int(rid):3d}  peak dF/F {peak:7.3f}"
             if xc is not None:
                 line += f"  {correlation_text(xc, i)}"
             print(line)
-        print(f"Exported {len(analysis.rois)} ROIs to {out}")
+        print(f"Exported {len(analysis.cells)} cells ({len(analysis.rois)} ROIs) to {out}")
         return 0
     return run_gui(analysis, settings, out_dir, note, fps=args.fps, channel=args.channel)
 

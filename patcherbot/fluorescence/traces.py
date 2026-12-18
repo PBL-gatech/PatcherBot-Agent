@@ -54,6 +54,24 @@ def reference_image(frames: np.ndarray, mode: str = "mean", n: Optional[int] = N
     return np.sqrt(np.maximum(acc_sq / total - mean ** 2, 0.0)).astype(np.float32)
 
 
+def bin_movie(frames: np.ndarray, bin_frames: int = 1, max_bytes: float = 4e8,
+              chunk: int = 256) -> Tuple[np.ndarray, int]:
+    """Average consecutive frames in bins of ``bin_frames`` (float32, read in
+    chunks so memory-mapped movies work). The bin is raised automatically so
+    the result stays under ``max_bytes``; trailing frames that do not fill a
+    bin are dropped. Returns (binned (n_bins, H, W), bin_frames used)."""
+    n_frames, height, width = len(frames), int(frames.shape[1]), int(frames.shape[2])
+    bin_frames = max(int(bin_frames), 1, int(np.ceil(n_frames * height * width * 4 / max_bytes)))
+    n_bins = n_frames // bin_frames
+    binned = np.empty((n_bins, height, width), dtype=np.float32)
+    step = max(1, chunk // bin_frames) * bin_frames
+    for t0 in range(0, n_bins * bin_frames, step):
+        t1 = min(t0 + step, n_bins * bin_frames)
+        block = np.asarray(frames[t0:t1], dtype=np.float32)
+        binned[t0 // bin_frames:t1 // bin_frames] = block.reshape(-1, bin_frames, height, width).mean(axis=1)
+    return binned, bin_frames
+
+
 # Neighbour offsets (dy, dx) covering the 8-neighbourhood once per pair.
 _NEIGHBOUR_PAIRS = ((0, 1), (1, 0), (1, 1), (1, -1))
 
@@ -83,18 +101,10 @@ def correlation_image(frames: np.ndarray, bin_frames: Optional[int] = None,
     n_frames, height, width = len(frames), int(frames.shape[1]), int(frames.shape[2])
     if n_frames < 3:
         raise ValueError("Correlation image needs at least 3 frames")
-    per_frame = height * width * 4
-    bin_frames = max(int(bin_frames or 1), int(np.ceil(n_frames * per_frame / max_bytes)))
-    n_bins = n_frames // bin_frames
+    binned, bin_frames = bin_movie(frames, bin_frames or 1, max_bytes, chunk)
+    n_bins = len(binned)
     if n_bins < 3:
         raise ValueError(f"Only {n_bins} binned frames (bin {bin_frames}); not enough for correlations")
-
-    binned = np.empty((n_bins, height, width), dtype=np.float32)
-    step = max(1, chunk // bin_frames) * bin_frames
-    for t0 in range(0, n_bins * bin_frames, step):
-        t1 = min(t0 + step, n_bins * bin_frames)
-        block = np.asarray(frames[t0:t1], dtype=np.float32)
-        binned[t0 // bin_frames:t1 // bin_frames] = block.reshape(-1, bin_frames, height, width).mean(axis=1)
 
     sigma = float(highpass_frames) if highpass_frames else max(n_bins / 10.0, 3.0)
     binned -= gaussian_filter1d(binned, sigma=sigma, axis=0, mode="nearest")

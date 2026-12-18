@@ -37,14 +37,16 @@ def rois_to_records(rois: pd.DataFrame) -> list:
 
 
 def save_results(out_dir, t: np.ndarray, F_raw: np.ndarray, result: dict, rois: pd.DataFrame,
-                 settings: Optional[dict] = None) -> Path:
-    """Write the files listed in the module docstring; returns ``out_dir``."""
+                 settings: Optional[dict] = None, all_rois: Optional[pd.DataFrame] = None) -> Path:
+    """Write the files listed in the module docstring; returns ``out_dir``.
+    ``rois`` are the rows of the traces; rois.json stores ``all_rois`` if given
+    (e.g. rejected not-cells too, with is_cell False), else ``rois``."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     _trace_frame(t, result["dff"], rois).to_csv(out_dir / "dff.csv", index=False, float_format="%.6g")
     _trace_frame(t, F_raw, rois).to_csv(out_dir / "F_raw.csv", index=False, float_format="%.6g")
     _trace_frame(t, result["F0"], rois).to_csv(out_dir / "F0.csv", index=False, float_format="%.6g")
-    payload = {"settings": settings or {}, "rois": rois_to_records(rois)}
+    payload = {"settings": settings or {}, "rois": rois_to_records(rois if all_rois is None else all_rois)}
     (out_dir / "rois.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
     return out_dir
 
