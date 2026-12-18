@@ -16,7 +16,6 @@ from patcherbot.devices.lamp import Lamp
 from patcherbot.configs.PatchConfig import PatchConfig
 from patcherbot.configs.ExperimentBookConfig import ExperimentBookConfig
 from patcherbot.configs.ProtocolConfig import ProtocolConfig
-from patcherbot.fluorescence.controller import FluorescenceController
 from PyQt5 import QtCore
 import time
 
@@ -104,14 +103,6 @@ class AutoPatchInterface(TaskInterface):
         self.cell_claims = {pipette_key: None for pipette_key in self.autopatchers}
         self.origins = {"x": None, "y": None}
         self.movement_file_path = ''
-        # Fluorescence cell detection (template), separate from the patching cell detector.
-        self.fluorescence = FluorescenceController(self.pipette_controller.calibrated_stage.camera)
-
-    @blocking_command(category='Fluorescence',
-                      description='Detect cells from fluorescence',
-                      task_description='Detecting fluorescent cells')
-    def detect_fluorescence(self):
-        self.execute(self.fluorescence.detect_fluorescence)
 
     @property
     def active_pipette(self):

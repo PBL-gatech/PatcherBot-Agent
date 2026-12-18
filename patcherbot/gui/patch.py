@@ -297,14 +297,6 @@ class PatchGui(ManipulatorGui):
                 self.protocol_checkboxes[(pipette_key, protocol_name)] = checkbox
 
         layout.addWidget(selection_group)
-        # Fluorescence detection, kept apart from the ephys protocols above.
-        fluorescence_group = QtWidgets.QGroupBox("Fluorescence", widget)
-        fluorescence_layout = QtWidgets.QVBoxLayout(fluorescence_group)
-        detect_button = QtWidgets.QPushButton("Detect Fluorescence")
-        detect_button.clicked.connect(
-            lambda: self.execute_command(self.patch_interface.detect_fluorescence))
-        fluorescence_layout.addWidget(detect_button)
-        layout.addWidget(fluorescence_group)
         layout.addWidget(ParamConfig(protocol_config))
         layout.addStretch(1)
         self.add_tab(widget, protocol_config.name)
