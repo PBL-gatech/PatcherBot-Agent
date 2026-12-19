@@ -23,6 +23,11 @@ from patcherbot.utils.multipipette_helper import (
 __all__ = ['NiDAQ', 'ArduinoDAQ', 'FakeDAQ']
 
 
+# Tag of the normal holding protocol: only its data goes to
+# ``holding_protocol_data`` (shown and saved by the Holding Protocol window).
+HOLDING_TAG = "holding_protocol"
+
+
 class DAQAcquisitionThread(threading.Thread):
     """
     A thread that continuously sends a square wave through the DAQ,
@@ -2188,7 +2193,7 @@ class NiDAQ(DAQ):
 
     @multi_pipette_protocol
     def getDataFromHoldingProtocol(self, keys, *, rate_hz: int = 50_000, duration_s: float = 60.0,
-                                   passive=()):
+                                   passive=(), should_stop=None, protocol_tag=HOLDING_TAG):
         """
         OLD-STYLE baseline read-out (no command output), every pipette in
         ``keys`` in the same finite AI task, plus the ``passive`` pipettes
@@ -2199,6 +2204,15 @@ class NiDAQ(DAQ):
           (same numbers as the legacy code).
         • Does *not* touch the AO task, avoiding the –200547 write error.
         • Restarts the continuous stream afterwards.
+
+        ``should_stop``: optional callable. When given, the samples are read in
+        1 s pieces and the read ends early (keeping what was recorded) as soon
+        as it returns True, so long recordings can be aborted.
+
+        ``protocol_tag``: another tag (e.g. "fluor_connection") keeps the data
+        out of ``holding_protocol_data``, so the Holding Protocol window does
+        not show or save it (the caller uses the return value), and tags the
+        passive pipettes' traces with it.
 
         Returns
         -------
@@ -2222,27 +2236,42 @@ class NiDAQ(DAQ):
                 sample_mode=c.AcquisitionType.FINITE,
                 samps_per_chan=num_samples)
 
+            # time.perf_counter() of the first sample, to align movies recorded
+            # alongside (patcherbot.fluorescence.recorder uses the same clock)
+            self.holding_started_at = time.perf_counter()
             ai.start()
-            raw = ai.read(
-                number_of_samples_per_channel=num_samples,
-                timeout=duration_s + 2.0)
-            ai.stop(); ai.close()
-
-            t = np.linspace(0, duration_s, num_samples, dtype=float)
+            if should_stop is None:
+                raw = ai.read(
+                    number_of_samples_per_channel=num_samples,
+                    timeout=duration_s + 2.0)
+                ai.stop(); ai.close()
+                t = np.linspace(0, duration_s, num_samples, dtype=float)
+            else:
+                pieces, collected = [], 0
+                while collected < num_samples:
+                    n = min(int(rate_hz), num_samples - collected)
+                    pieces.append(np.atleast_2d(np.asarray(
+                        ai.read(number_of_samples_per_channel=n, timeout=n / rate_hz + 2.0), dtype=float)))
+                    collected += n
+                    if should_stop():
+                        break
+                ai.stop(); ai.close()
+                raw = np.hstack(pieces)
+                t = np.arange(raw.shape[1], dtype=float) / rate_hz
             rows_by_key, passive_traces = self._split_passive(
                 self._split_rows(raw, task_keys), passive)
             if passive_traces:
-                self._store_passive("holding_protocol", rate_hz, passive_traces)
+                self._store_passive(protocol_tag, rate_hz, passive_traces)
             results = {}
             for key, rows in rows_by_key.items():
                 # Keep unit conversions consistent with other V-clamp protocol paths.
-                state = self.pipette_state(key)
-                state.holding_protocol_data = np.array([
+                results[key] = np.array([
                     t,
                     rows[1] * self.V_CLAMP_VOLT_PER_AMP,
                     rows[0] * self.V_CLAMP_VOLT_PER_VOLT,
                 ])
-                results[key] = state.holding_protocol_data
+                if protocol_tag == HOLDING_TAG:
+                    self.pipette_state(key).holding_protocol_data = results[key]
             return results
 
         finally:
@@ -2513,14 +2542,22 @@ class FakeDAQ(DAQ):
     V_CLAMP_VOLT_PER_VOLT = 1.0
     V_CLAMP_VOLT_PER_AMP = 1.0
 
-    def __init__(self, pipette_keys=None, channels=None):
+    def __init__(self, pipette_keys=None, channels=None, realtime_holding=False, holding_replay=None):
         """
         pipette_keys: selected pipettes in rig order (the rig builder passes
             these). Defaults to one pipette.
         channels: optional list of {"read", "resp", "cmd"} names, one per
             pipette. By default pipette i uses ai{2i} (read), ai{2i+1} (resp)
             and ao{i} (cmd).
+        realtime_holding: holding protocols take their real duration (in
+            1 s steps, honouring ``should_stop``), like the hardware, instead
+            of returning one recorded tick at once.
+        holding_replay: optional holding-protocol CSV (time_s current_A
+            command_V) replayed by realtime holding protocols; looped or cut to
+            the requested duration and resampled to the requested rate.
         """
+        self.realtime_holding = bool(realtime_holding)
+        self.holding_replay = holding_replay
         super().__init__(channel_map=build_channel_map(
             pipette_keys,
             channels=channels,
@@ -2938,11 +2975,13 @@ class FakeDAQ(DAQ):
 
     @multi_pipette_protocol
     def getDataFromHoldingProtocol(self, keys, *, rate_hz: int = 50_000, duration_s: float = 60.0,
-                                   passive=()):
+                                   passive=(), should_stop=None, protocol_tag=HOLDING_TAG):
         passive = self._passive_keys(keys, passive)
+        if self.realtime_holding:
+            return self._realtime_holding(list(keys), passive, rate_hz, duration_s, should_stop, protocol_tag)
         reads = self._read_pipettes(list(keys) + passive, rate_hz, duration_s)
         if passive:
-            self._store_passive("holding_protocol", rate_hz, {key: reads.pop(key) for key in passive})
+            self._store_passive(protocol_tag, rate_hz, {key: reads.pop(key) for key in passive})
         results = {}
         for key, (command, response) in reads.items():
             sample_count = command.size
@@ -2951,12 +2990,52 @@ class FakeDAQ(DAQ):
             if hold_voltage is None:
                 hold_voltage = float(np.mean(command)) if sample_count else 0.0
             command = np.full(sample_count, hold_voltage, dtype=float)
-            state.holding_protocol_data = np.array([
+            results[key] = np.array([
                 self._recorded_time(sample_count, rate_hz),
                 response,
                 command,
             ])
-            results[key] = state.holding_protocol_data
+            if protocol_tag == HOLDING_TAG:
+                state.holding_protocol_data = results[key]
+        return results
+
+    def _realtime_holding(self, keys, passive, rate_hz, duration_s, should_stop, protocol_tag=None):
+        """Realtime fake holding read: waits like hardware, returns the replay
+        file's current (or a quiet noisy baseline) for every pipette."""
+        started = time.monotonic()  # replay clock, shared with TiffReplayCamera
+        self.holding_started_at = time.perf_counter()  # alignment stamp, like NiDAQ
+        elapsed, step = 0.0, 1.0
+        while elapsed < duration_s:
+            time.sleep(min(step, duration_s - elapsed))
+            elapsed = min(elapsed + step, duration_s)
+            if should_stop is not None and should_stop():
+                break
+        n = max(int(round(elapsed * rate_hz)), 2)
+        t = np.arange(n, dtype=float) / rate_hz
+        if self.holding_replay:
+            from patcherbot.fluorescence.ephys import load_holding
+
+            replay = load_holding(self.holding_replay)
+            source_t = replay["t"]
+            # Replay on the absolute monotonic clock, like TiffReplayCamera: a
+            # movie and a holding file of the same length stay in step. The
+            # period is the file's full length (last sample + one interval),
+            # matching the movie's n_frames / fps exactly: the clock is in the
+            # millions of seconds, so any mismatch would add up to whole seconds.
+            period = source_t[-1] + 1.0 / replay["fs"]
+            current = np.interp(np.mod(started + t, period), source_t, replay["current_pA"], period=period) * 1e-12
+        else:
+            current = -20e-12 + 3e-12 * np.random.default_rng().standard_normal(n)
+        results = {}
+        for key in keys:
+            state = self.pipette_state(key)
+            hold = state.holding_voltage if state.holding_voltage is not None else -0.07
+            results[key] = np.array([t, current, np.full(n, float(hold))])
+            if (protocol_tag or HOLDING_TAG) == HOLDING_TAG:
+                state.holding_protocol_data = results[key]
+        if passive:
+            self._store_passive(protocol_tag or HOLDING_TAG, rate_hz,
+                                {key: (np.zeros(n), np.zeros(n)) for key in passive})
         return results
 
     def _membrane_step_mV(self, command, amplitude):

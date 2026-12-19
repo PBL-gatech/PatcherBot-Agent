@@ -1830,6 +1830,30 @@ class AutoPatcher(TaskController):
         self.amplifier.voltage_clamp()
         self.info('finished running holding protocol (E/I PSC test)')
 
+    def run_fluor_connection_protocol(self):
+        self._run_split_protocol(self.prepare_fluor_connection_protocol, self.finish_fluor_connection_protocol)
+
+    def prepare_fluor_connection_protocol(self):
+        """Holding protocol (voltage clamp at vclamp_hold) for the length of
+        the fluorescence recording. The movie is recorded around the DAQ read
+        by MultiPipettePatcher.daq_hooks (patcherbot.fluorescence.protocol)."""
+        self.daq.setCellMode(True)
+        self.info('Running fluorescence connection detection (holding + movie)')
+        self.amplifier.voltage_clamp()
+        self.sleep(0.25)
+        holding = float(self.protocol_config.vclamp_hold)
+        self.amplifier.set_holding(holding)
+        self.info(f'holding at {holding} mV')
+        self.sleep(0.25)
+        # Own tag: the data goes to the fluorescence results, not the Holding
+        # Protocol window (which would only repeat it).
+        return [("getDataFromHoldingProtocol", {"duration_s": float(self.protocol_config.fluor_duration),
+                                                "rate_hz": int(self.protocol_config.fluor_rate),
+                                                "protocol_tag": "fluor_connection"})]
+
+    def finish_fluor_connection_protocol(self):
+        self.finish_holding_protocol()
+
     def run_optogenetic_protocol(self, protocol_params: dict | None = None):
         """
         Run optogenetic protocols based on configuration or explicit parameters.

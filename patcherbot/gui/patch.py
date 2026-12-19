@@ -93,6 +93,8 @@ class PatchGui(ManipulatorGui):
         self._origin_busy = False
         self.patch_interface.origin_saved.connect(self._origin_saved)
         self.patch_interface.task_finished.connect(self._origin_task_finished)
+        self.fluor_windows = []  # open Fluor Connection result windows (kept referenced)
+        self.patch_interface.fluor_connection_ready.connect(self._show_fluor_connection)
         logging.debug("Added config GUI.")
         classic_patching_tab = ClassicPatchButtons(self.patch_interface, pipette_interface, self.start_task, self.interface_signals, self.recording_state_manager)
         self.classic_patching_tab = classic_patching_tab
@@ -246,6 +248,26 @@ class PatchGui(ManipulatorGui):
         box.show()
         self._collision_box = box
 
+    def _show_fluor_connection(self, analysis, session):
+        """Open the results of a Fluor Connection Detection run (GUI thread).
+        Edits saved from the window rewrite the run's folder."""
+        from patcherbot.fluorescence.viewer import make_viewer
+
+        try:
+            window = make_viewer(analysis, analysis.settings, out_dir=session.out_dir,
+                                 status_note=session.status_text(), on_save=session.save)
+        except Exception:
+            logging.exception("Could not open the Fluor Connection results")
+            QtWidgets.QMessageBox.warning(self, "Fluor connections",
+                                          "Analysis finished but the viewer failed to open.\n"
+                                          f"Results are in {session.out_dir}")
+            return
+        window.setWindowTitle(f"Fluor connections - {session.out_dir.name}")
+        window.setAttribute(Qt.WA_DeleteOnClose)
+        window.destroyed.connect(lambda *_, w=window: self.fluor_windows.remove(w) if w in self.fluor_windows else None)
+        self.fluor_windows.append(window)
+        window.show()
+
     def _add_protocol_config_gui(self):
         protocol_config = self.patch_interface.protocol_config
         widget = QtWidgets.QWidget()
@@ -260,6 +282,7 @@ class PatchGui(ManipulatorGui):
             ("holding_protocol", "Holding"),
             ("opto_random_wavelength_protocol", "Optogenetic Wavelength"),
             ("opto_random_power_protocol", "Optogenetic Power"),
+            ("fluor_connection_protocol", "Fluor. Connections"),
         )
 
         grid.addWidget(QtWidgets.QLabel("Protocol"), 0, 0)

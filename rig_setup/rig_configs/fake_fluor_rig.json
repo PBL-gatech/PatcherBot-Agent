@@ -1,0 +1,160 @@
+{
+  "name": "Fake Fluorescence Rig",
+  "schema_version": 2,
+  "pipette_count": 3,
+  "calibration_file": "fake_cal.yaml",
+  "patch_file": "fake_patch.yaml",
+  "protocol_file": "fake_protocol.yaml",
+  "calibration": {
+    "pipette_detector_model": "pipetteDetectorNet.pt",
+    "pipette_focuser_model": "WaynesBoroPipetteFocuserNet.onnx"
+  },
+  "ai_features": {
+    "enabled": true
+  },
+  "devices": {
+    "stage_controller": {
+      "class": "patcherbot.devices.manipulator.fakemanipulator.FakeManipulator",
+      "params": {
+        "min": [
+          -240000,
+          50000,
+          280000
+        ],
+        "max": [
+          -230000,
+          60000,
+          290000
+        ],
+        "x": [
+          -235000,
+          55000,
+          285000
+        ]
+      }
+    },
+    "camera": {
+      "class": "patcherbot.devices.camera.tiffreplaycamera.TiffReplayCamera",
+      "params": {
+        "path": "experiments/Data/fluor_test/fluor_test_movie.tif"
+      }
+    },
+    "cell_sorter_controller": {
+      "class": "patcherbot.devices.cellsorter.CellSorter.FakeCellSorterController",
+      "params": {}
+    },
+    "cell_sorter_manipulator": {
+      "class": "patcherbot.devices.cellsorter.CellSorter.FakeCellSorterManip",
+      "params": {}
+    },
+    "lamp": {
+      "class": "patcherbot.devices.lamp.lamp.FakeLamp",
+      "params": {}
+    },
+    "laser": {
+      "class": "patcherbot.devices.laser.laser.FakeLaser",
+      "params": {}
+    },
+    "pipette_controller": [
+      {
+        "class": "patcherbot.devices.manipulator.fakemanipulator.FakeManipulator",
+        "params": {
+          "min": [
+            0,
+            0,
+            0
+          ],
+          "max": [
+            4000,
+            20000,
+            20000
+          ],
+          "x": [
+            560,
+            320,
+            100
+          ]
+        }
+      },
+      {
+        "class": "patcherbot.devices.manipulator.fakemanipulator.FakeManipulator",
+        "params": {
+          "max": [
+            4000,
+            20000,
+            20000
+          ],
+          "min": [
+            0,
+            0,
+            0
+          ],
+          "x": [
+            260,
+            320,
+            100
+          ]
+        }
+      },
+      {
+        "class": "patcherbot.devices.manipulator.fakemanipulator.FakeManipulator",
+        "params": {
+          "max": [
+            4000,
+            20000,
+            20000
+          ],
+          "min": [
+            0,
+            0,
+            0
+          ],
+          "x": [
+            260,
+            500,
+            100
+          ]
+        }
+      }
+    ],
+    "pipette_camera": {
+      "class": "patcherbot.devices.camera.camera.FakeCamera",
+      "params": {}
+    },
+    "pressure": [
+      {
+        "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
+        "params": {}
+      },
+      {
+        "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
+        "params": {}
+      },
+      {
+        "class": "patcherbot.devices.pressurecontroller.BasePressureController.FakePressureController",
+        "params": {}
+      }
+    ],
+    "daq": {
+      "class": "patcherbot.devices.amplifier.DAQ.FakeDAQ",
+      "params": {
+        "realtime_holding": true,
+        "holding_replay": "experiments/Data/fluor_test/HoldingProtocol_fluor_test.csv"
+      }
+    },
+    "amplifier": [
+      {
+        "class": "patcherbot.devices.amplifier.amplifier.FakeAmplifier",
+        "params": {}
+      },
+      {
+        "class": "patcherbot.devices.amplifier.amplifier.FakeAmplifier",
+        "params": {}
+      },
+      {
+        "class": "patcherbot.devices.amplifier.amplifier.FakeAmplifier",
+        "params": {}
+      }
+    ]
+  }
+}

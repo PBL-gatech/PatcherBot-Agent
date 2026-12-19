@@ -40,7 +40,7 @@ DEFAULT_PARAMS = dict(
     tau_s=1.0,               # indicator decay (s): sets the time bin
     threshold_scaling=1.0,   # > 1: fewer, stronger ROIs; < 1: more, weaker
     max_rois=500,
-    highpass_s=10.0,         # temporal high-pass window (s)
+    highpass_s=10.0,         # temporal high-pass window (s); capped at 1/3 of the recording
     spatial_hp_px=None,      # spatial high-pass sigma; None = 2 x diameter
     max_iterations=None,     # None = 4 x max_rois
     min_bins=200,            # shrink the time bin so short movies keep this many bins
@@ -63,7 +63,15 @@ def preprocess(frames: np.ndarray, fps: float, p: dict) -> tuple:
     if len(mov) < 10:
         raise ValueError(f"Only {len(mov)} time bins; the movie is too short to detect activity")
     bin_fps = fps / bin_frames
-    win = max(3, int(round(p["highpass_s"] * bin_fps)))
+    # The rolling-mean high-pass must be much shorter than the recording:
+    # otherwise its "baseline" is the mean of a busy cell's activity, the cell's
+    # quiet stretches look like strong negative excursions, and they inflate
+    # the noise null (step 4) until real cells fail it.
+    highpass_s = min(float(p["highpass_s"]), n_frames / fps / 3.0)
+    if highpass_s < float(p["highpass_s"]):
+        logger.info("sparsery: %.1f s recording, temporal high-pass shortened to %.1f s",
+                    n_frames / fps, highpass_s)
+    win = max(3, int(round(highpass_s * bin_fps)))
     mov -= ndimage.uniform_filter1d(mov, win, axis=0, mode="nearest")
     sigma = p["spatial_hp_px"] or 2.0 * p["diameter_px"]
     for t in range(len(mov)):  # frame by frame: no second full-size copy

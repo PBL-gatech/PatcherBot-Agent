@@ -22,7 +22,11 @@ def _natural_key(path: Path):
 
 
 def _fps_from_metadata(tif) -> Optional[float]:
-    """Frame rate from ImageJ (finterval / fps) or OME (TimeIncrement) metadata."""
+    """Frame rate from ImageJ (finterval / fps), tifffile 'shaped' (fps, as
+    written by fluorescence.recorder) or OME (TimeIncrement) metadata."""
+    for shaped in tif.shaped_metadata or ():
+        if shaped and shaped.get("fps"):
+            return float(shaped["fps"])
     ij = tif.imagej_metadata or {}
     if ij.get("finterval"):
         return 1.0 / float(ij["finterval"])
@@ -80,12 +84,13 @@ def load_tiff_series(path, channel: Optional[int] = None) -> Tuple[np.ndarray, d
     with tifffile.TiffFile(path) as tif:
         fps = _fps_from_metadata(tif)
         axes = tif.series[0].axes
+        extra = dict((tif.shaped_metadata or ({},))[0] or {})
     try:
         arr, memmapped = tifffile.memmap(path, mode="r"), True
     except ValueError:  # compressed or non-contiguous: read into memory
         arr, memmapped = tifffile.imread(path), False
     frames = _to_tyx(arr, axes, channel)
-    return frames, dict(fps=fps, source=str(path), n_files=1, memmapped=memmapped)
+    return frames, dict(fps=fps, source=str(path), n_files=1, memmapped=memmapped, extra=extra)
 
 
 def save_tiff_stack(path, frames: np.ndarray, fps: Optional[float] = None) -> None:

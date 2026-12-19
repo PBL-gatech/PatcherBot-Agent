@@ -51,8 +51,10 @@ def save_results(out_dir, t: np.ndarray, F_raw: np.ndarray, result: dict, rois: 
     return out_dir
 
 
-def save_correlation(out_dir, t: np.ndarray, binned_pA: np.ndarray, xc: dict, rois: pd.DataFrame) -> Path:
-    """Holding-protocol files (see patcherbot.fluorescence.ephys):
+def save_correlation(out_dir, t: np.ndarray, binned_pA: np.ndarray, xc: dict, rois: pd.DataFrame,
+                     suffix: str = "") -> Path:
+    """Holding-protocol files (see patcherbot.fluorescence.ephys), with
+    ``suffix`` before the extension (e.g. "_pipette_1" for several pipettes):
         holding_binned.csv  time_s, current_pA (mean over each frame, as recorded)
         correlation.csv     roi_id, r0, n, peak_r, peak_lag_s (lag > 0: fluorescence follows)
         xcorr.csv           lag_s, then r per ROI (roi_<id>)
@@ -60,14 +62,14 @@ def save_correlation(out_dir, t: np.ndarray, binned_pA: np.ndarray, xc: dict, ro
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame({"time_s": t, "current_pA": binned_pA}).to_csv(
-        out_dir / "holding_binned.csv", index=False, float_format="%.6g")
+        out_dir / f"holding_binned{suffix}.csv", index=False, float_format="%.6g")
     pd.DataFrame({"roi_id": rois["roi_id"].astype(int).to_numpy(), "r0": xc["r0"], "n": xc["n0"],
                   "peak_r": xc["peak_r"], "peak_lag_s": xc["peak_lag_s"]}).to_csv(
-        out_dir / "correlation.csv", index=False, float_format="%.6g")
+        out_dir / f"correlation{suffix}.csv", index=False, float_format="%.6g")
     lag_table = {"lag_s": xc["lags_s"]}
     for roi_id, row in zip(rois["roi_id"], xc["r_lag"]):
         lag_table[f"roi_{int(roi_id)}"] = row
-    pd.DataFrame(lag_table).to_csv(out_dir / "xcorr.csv", index=False, float_format="%.6g")
+    pd.DataFrame(lag_table).to_csv(out_dir / f"xcorr{suffix}.csv", index=False, float_format="%.6g")
     return out_dir
 
 

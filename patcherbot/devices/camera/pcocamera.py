@@ -1,10 +1,13 @@
 '''
 Camera for a PCO Panda Camera
 '''
+import logging
+import threading
+import warnings
+
 import numpy as np
 
 from . import *
-import warnings
 import pco
 
 
@@ -24,8 +27,15 @@ class PcoCamera(Camera):
 
     PCO_RECORDER_LATEST_IMAGE = 0xFFFFFFFF
 
-    def __init__(self, width: int = 1280, height: int = 1280):
+    def __init__(self, width: int = 1280, height: int = 1280, ring_buffer_images: int = 60):
         super().__init__()
+        # One lock around every pco SDK call: the live-view thread, GUI/worker
+        # threads and a fluorescence recording all read the camera.
+        self._sdk_lock = threading.RLock()
+        # Ring-buffer slots: at 20 fps, 60 slots give a recording 3 s of slack
+        # (each slot is a full 1280 x 1280 16-bit image, ~3.3 MB of SDK memory).
+        self.ring_buffer_images = int(ring_buffer_images)
+        self._index_reads_ok = True  # False once ring-buffer index reads fail: use latest-image polling
 
         self.width = width # update superclass img width / height vars
         self.height = height
@@ -47,7 +57,7 @@ class PcoCamera(Camera):
 
         self.cam.configuration = config
 
-        self.cam.record(number_of_images = 10, mode='ring buffer') #use "ring buffer" mode for continuous streaming from camera
+        self.cam.record(number_of_images=self.ring_buffer_images, mode='ring buffer') #use "ring buffer" mode for continuous streaming from camera
         self.cam.wait_for_first_image()
 
         self.frameno = None
@@ -68,12 +78,14 @@ class PcoCamera(Camera):
         self.start_acquisition() #start thread that updates camera gui
 
     def set_exposure(self, value: float) -> None:
-        self.cam.set_exposure_time(value / 1000)
+        with self._sdk_lock:
+            self.cam.set_exposure_time(value / 1000)
 
     def get_exposure(self):
         '''return the exposure time of the camera in ms
         '''
-        exposure = self.cam.get_exposure_time() # this is in seconds
+        with self._sdk_lock:
+            exposure = self.cam.get_exposure_time() # this is in seconds
         self.currExposure = exposure
         return exposure * 1000 #convert to ms
 
@@ -96,7 +108,7 @@ class PcoCamera(Camera):
                     'binning': (1, 1)}
         self.cam.configuration = config
 
-        self.cam.record(number_of_images=10, mode='ring buffer')
+        self.cam.record(number_of_images=self.ring_buffer_images, mode='ring buffer')
         self.cam.wait_for_first_image()
 
     def normalize(self, img = None) -> None:
@@ -138,14 +150,11 @@ class PcoCamera(Camera):
         #     return self.lastFrame
         # else:
         # print('-----get 16 bit image----- PcoCamera.py')
-        self.frameno = self.cam.rec.get_status()['dwProcImgCount']
-        # self.get_frame_rate()
-        
         try:
-            # print(f"IMAGE NUMBER: {PcoCamera.PCO_RECORDER_LATEST_IMAGE}")
-            # img, meta = self.cam.image(PcoCamera.PCO_RECORDER_LATEST_IMAGE)
-            # this is the line that is causing an error if pco <= 2.1.2
-            img, meta = self.cam.image(image_number=PcoCamera.PCO_RECORDER_LATEST_IMAGE)
+            with self._sdk_lock:
+                self.frameno = self.cam.rec.get_status()['dwProcImgCount']
+                # this is the line that is causing an error if pco <= 2.1.2
+                img, meta = self.cam.image(image_number=PcoCamera.PCO_RECORDER_LATEST_IMAGE)
             self.lastFrame = img
             # logging.debug(f"Got image from camera: {datetime.now()}")
             # print(meta)
@@ -154,6 +163,40 @@ class PcoCamera(Camera):
             return self.lastFrame # there was an error grabbing the most recent frame
 
         return img
+
+    def read_new_frames(self, last_number=None):
+        '''Every frame recorded after frame number ``last_number``, oldest first,
+        as [(frame_number, uint16 image)], read from the ring buffer.
+
+        Frame n (1-based count, dwProcImgCount) sits in slot (n - 1) % slots.
+        If more than ``ring_buffer_images`` frames arrived since the last call,
+        the oldest were overwritten: only the newest are returned, and the gap
+        in the numbers marks the loss. If index reads fail (older pco, or the
+        SDK's own image number disagrees with the slot arithmetic), this falls
+        back for good to latest-image polling (Camera.read_new_frames), which
+        loses frames between calls but stays correct.
+        '''
+        if not self._index_reads_ok:
+            return super().read_new_frames(last_number)
+        with self._sdk_lock:
+            count = int(self.cam.rec.get_status()['dwProcImgCount'])
+            if last_number is None:
+                last_number = count - 1  # start: just the newest frame
+            first = max(int(last_number) + 1, count - self.ring_buffer_images + 1, 1)
+            frames = []
+            try:
+                for number in range(first, count + 1):
+                    img, meta = self.cam.image(image_number=(number - 1) % self.ring_buffer_images)
+                    sdk_number = (meta or {}).get('recorder image number') if isinstance(meta, dict) else None
+                    if sdk_number is not None and int(sdk_number) != number:
+                        raise RuntimeError(f"slot for frame {number} holds frame {sdk_number}")
+                    frames.append((number, img))
+            except Exception as exc:
+                logging.warning("PcoCamera: ring-buffer index reads unavailable (%s); "
+                                "recording falls back to latest-image polling", exc)
+                self._index_reads_ok = False
+                return super().read_new_frames(last_number)
+        return frames
 
     def raw_snap(self):
         '''

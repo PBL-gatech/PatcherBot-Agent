@@ -64,7 +64,8 @@ class AcquisitionThread(threading.Thread):
             retrieval_started_at = time.monotonic()
             try:
                 raw, processed = self.camera.snap()
-                time.sleep(0.02)  # Simulate processing time
+                # 20 ms between live frames; longer while a recording owns the camera
+                time.sleep(max(0.02, self.camera.live_interval_s or 0.0))
                 # logging.debug(f"frame captured")
             except Exception as ex:
                 print('something went wrong acquiring an image, waiting for 100ms: ')
@@ -134,6 +135,10 @@ class Camera(object):
 
         self.Cellseg = None
         self._cellseg_error = None
+        # Seconds between live-view frames while something else (a fluorescence
+        # recording) needs the camera; None = full speed. See set_live_throttle.
+        self.live_interval_s = None
+        self._dedupe_signature = None
         # testing flag
         
 
@@ -403,6 +408,38 @@ class Camera(object):
 
     def get_frame_no(self):
         raise NotImplementedError('get_frame_no not implemented for this camera')
+
+    # --- frame-accurate reading, for recordings (patcherbot.fluorescence.recorder) ---
+    def set_live_throttle(self, interval_s=None):
+        """Slow the live-view acquisition loop to one frame per ``interval_s``
+        (None restores full speed), so a recording gets the camera and the CPU."""
+        self.live_interval_s = interval_s
+
+    def read_new_frames(self, last_number=None):
+        """Frames acquired after frame number ``last_number``, oldest first, as
+        [(frame_number, image)] with unnormalized sensor data.
+
+        This base version only sees the latest image: frames that arrive
+        between two calls are lost, which shows up as gaps in the numbers.
+        Cameras that buffer frames (PcoCamera) return every one. Cameras without
+        frame numbers are numbered here, and a repeated image is skipped."""
+        img = self.get_16bit_image()
+        if img is None:
+            return []
+        try:
+            number = self.get_frame_no()
+        except NotImplementedError:
+            number = None
+        if number is None:
+            signature = (img.shape, float(np.asarray(img)[::17, ::13].sum()))
+            if signature == self._dedupe_signature:
+                return []
+            self._dedupe_signature = signature
+            number = (last_number or 0) + 1
+        number = int(number)
+        if last_number is not None and number <= last_number:
+            return []
+        return [(number, img)]
 
 class FakeCamera(Camera):
     def __init__(self, manipulator=None, image_z=0, paramecium=False):

@@ -12,6 +12,8 @@ class ProtocolConfig(Config):
     voltage_sweep_protocol = Boolean(default=False, doc='Run the Voltage Sweep Protocol automatically')
     opto_random_wavelength_protocol = Boolean(default=False, doc='Run randomized wavelength optogenetic protocol')
     opto_random_power_protocol = Boolean(default=False, doc='Run randomized power optogenetic protocol')
+    fluor_connection_protocol = Boolean(default=False, doc='Record the fluorescence FOV during a holding protocol and '
+                                                           'correlate every detected cell with the PSCs')
     enable_neutralization_capacitance = Boolean(default=True, doc='Enable pipette neutralization capacitance for current clamp')
     enable_bridge_balance = Boolean(default=True, doc='Enable auto bridge balance for current clamp')
 
@@ -43,6 +45,23 @@ class ProtocolConfig(Config):
         doc='Wavelength for randomized power protocol',
     )
 
+    # Fluor Connection Detection: holding protocol + fluorescence movie + ROI correlation.
+    # Switch to the fluorescence cube yourself before running it.
+    fluor_duration = NumberWithUnit(300, bounds=(5, 600), doc='Recording duration', unit='s')
+    fluor_rate = NumberWithUnit(10000, bounds=(1000, 50000), doc='Ephys sample rate', unit='Hz')
+    fluor_exposure = NumberWithUnit(50, bounds=(1, 1000), doc='Camera exposure while recording (sets fps)', unit='ms')
+    fluor_binning = NumberWithUnit(2, bounds=(1, 8), doc='Spatial binning of the saved movie', unit='px')
+    fluor_headroom = NumberWithUnit(1.0, bounds=(0, 10), doc='8-bit scale headroom above the starting brightness', unit='x')
+    fluor_dark_offset = NumberWithUnit(100, bounds=(0, 65535), doc='Camera dark offset', unit='counts')
+    fluor_diameter = NumberWithUnit(10, bounds=(2, 200), doc='Cell diameter in the saved (binned) movie', unit='px')
+    fluor_tau = NumberWithUnit(1.0, bounds=(0.05, 10), doc='Indicator decay time', unit='s')
+    fluor_threshold = NumberWithUnit(1.0, bounds=(0.1, 10), doc='Detection threshold (>1: fewer ROIs)', unit='x')
+    fluor_max_lag = NumberWithUnit(2.0, bounds=(0, 30), doc='Cross-correlation max lag', unit='s')
+    fluor_detrend = NumberWithUnit(10, bounds=(0, 600), doc='High-pass the current before correlating (0 = off)', unit='s')
+    fluor_tip_radius = NumberWithUnit(60, bounds=(0, 1000), doc='Flag ROIs within this distance of a pipette tip', unit='px')
+    fluor_neuropil = Boolean(default=True, doc='Neuropil subtraction')
+    fluor_keep_movie = Boolean(default=True, doc='Keep the movie TIFF after analysis')
+
     categories = [
         ('Compensation', ['enable_neutralization_capacitance', 'enable_bridge_balance']),
         ('Current Clamp', ['custom_cclamp_protocol', 'cclamp_step', 'cclamp_start', 'cclamp_end', 'cclamp_hold',
@@ -51,6 +70,10 @@ class ProtocolConfig(Config):
         ('Holding Protocol', ['hclamp_duration']),
         ('Optogenetic Protocol', ['opto_stabilize_time', 'opto_off_time', 'opto_on_time', 'opto_replicates',
                                   'opto_wavelength_power', 'opto_power_wavelength']),
+        ('Fluor Connection Detection', ['fluor_duration', 'fluor_rate', 'fluor_exposure', 'fluor_binning',
+                                        'fluor_headroom', 'fluor_dark_offset', 'fluor_diameter', 'fluor_tau',
+                                        'fluor_threshold', 'fluor_max_lag', 'fluor_detrend', 'fluor_tip_radius',
+                                        'fluor_neuropil', 'fluor_keep_movie']),
     ]
 
     logging.getLogger().info("ProtocolConfig initialized successfully.")

@@ -27,11 +27,17 @@ class MultiPipettePatcher(TaskController):
         "holding_protocol": "holding_protocol",
         "opto_random_wavelength_protocol": "optogenetic_protocol",
         "opto_random_power_protocol": "optogenetic_protocol",
+        "fluor_connection_protocol": "fluor_connection_protocol",
     }
 
     def __init__(self, autopatchers, daq):
         self.autopatchers = dict(autopatchers)
         self.daq = daq
+        # protocol_name -> hook(run_daq, info) wrapping that protocol's DAQ
+        # acquisition (e.g. recording a movie during it). ``run_daq(**extra)``
+        # runs the DAQ steps, adding ``extra`` kwargs, and returns their results;
+        # ``info`` names the protocol, its pipettes and this controller.
+        self.daq_hooks = {}
         super().__init__()
 
     @classmethod
@@ -222,10 +228,22 @@ class MultiPipettePatcher(TaskController):
                     self.autopatchers[key].daq.pipette_key for key in selected))
                 passive_daq_keys = [key for key in passive_daq_keys if key not in daq_keys]
                 extra = {"passive": passive_daq_keys} if passive_daq_keys else {}
-                for index, (method_name, kwargs) in enumerate(steps):
-                    if index:
-                        self.sleep(0.25)
-                    getattr(self.daq, method_name)(pipettes=daq_keys, **kwargs, **extra)
+
+                def run_daq(**hook_kwargs):
+                    results = []
+                    for index, (method_name, kwargs) in enumerate(steps):
+                        if index:
+                            self.sleep(0.25)
+                        results.append(getattr(self.daq, method_name)(
+                            pipettes=daq_keys, **kwargs, **extra, **hook_kwargs))
+                    return results
+
+                hook = getattr(self, "daq_hooks", {}).get(protocol_name)
+                if hook is None:
+                    run_daq()
+                else:
+                    hook(run_daq, dict(protocol=protocol_name, pipettes=list(selected), daq_keys=daq_keys,
+                                       passive_daq_keys=passive_daq_keys, controller=self))
             finally:
                 # Every selected pipette is cleaned up, including one whose
                 # setup failed partway (it may already be in the protocol's mode).

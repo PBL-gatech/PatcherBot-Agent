@@ -16,7 +16,9 @@ from patcherbot.devices.lamp import Lamp
 from patcherbot.configs.PatchConfig import PatchConfig
 from patcherbot.configs.ExperimentBookConfig import ExperimentBookConfig
 from patcherbot.configs.ProtocolConfig import ProtocolConfig
+from patcherbot.fluorescence.protocol import FluorConnectionRun
 from PyQt5 import QtCore
+from pathlib import Path
 import time
 
 __all__ = ['AutoPatchInterface']
@@ -30,6 +32,9 @@ class AutoPatchInterface(TaskInterface):
     # (pipette_key, state): Locate cell / Break in / Escape cell was pressed
     # for that pipette (state is one of PATCH_BUTTON_STATES).
     patch_button_changed = QtCore.pyqtSignal(str, str)
+    # (Analysis, FluorConnectionSession): a Fluor Connection Detection run has
+    # been analysed (emitted from the analysis thread; the GUI opens the viewer)
+    fluor_connection_ready = QtCore.pyqtSignal(object, object)
 
     def __init__(
         self,
@@ -80,6 +85,15 @@ class AutoPatchInterface(TaskInterface):
             collision_guard=self.pipette_controller.collision_guard,
         )
         self.autopatchers = self.multi_patcher.autopatchers
+        # Fluor Connection Detection records the camera around its holding read.
+        self.fluor_connection = FluorConnectionRun(
+            camera=self.pipette_controller.calibrated_stage.camera,
+            protocol_config=self.protocol_config,
+            output_dir=self._fluor_connection_dir,
+            tip_positions=self._pipette_tip_pixels,
+            on_result=self.fluor_connection_ready.emit,
+        )
+        self.multi_patcher.daq_hooks["fluor_connection_protocol"] = self.fluor_connection
         # Commands act on the pipette selected in the PipetteInterface; don't
         # let it switch pipettes while a patch task is running.
         self.pipette_controller.busy_checks.append(lambda: self._current_controller is not None)
@@ -107,6 +121,28 @@ class AutoPatchInterface(TaskInterface):
     @property
     def active_pipette(self):
         return self.pipette_controller.active_pipette
+
+    def _fluor_connection_dir(self):
+        """patch_clamp_data/<session>/FluorConnection/FluorConnection_<sample>[_n]/,
+        next to the CellMetadata and HoldingProtocol folders of the session."""
+        base = Path(self.ephys_logger.folder_path).parent / "FluorConnection"
+        name = f"FluorConnection_{self.recording_state_manager.sample_number}"
+        folder, n = base / name, 2
+        while folder.exists():
+            folder, n = base / f"{name}_{n}", n + 1
+        return folder
+
+    def _pipette_tip_pixels(self, pipette_keys):
+        """{pipette_key: (x, y)} tip positions in camera (sensor) pixels; an
+        uncalibrated pipette is left out."""
+        tips = {}
+        for key in pipette_keys:
+            try:
+                x, y = self.autopatchers[key].calibrated_unit.reference_position()[:2]
+                tips[key] = (float(x), float(y))
+            except Exception:
+                continue
+        return tips
 
     @property
     def current_autopatcher(self):
